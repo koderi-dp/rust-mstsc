@@ -38,21 +38,25 @@ Four crates under `crates/`:
 
 Verify with `just check`, `just test`, `just e2e`.
 
-## In progress when this was written
+## Second fix pass (done)
 
-A second fix pass was running. Check `git log` for these; anything missing is
-still to do:
-
-1. Idle-session false reconnects: the 20-second silence watchdog in
-   `crates/rmstsc-session/src/ironrdp_engine.rs` would reconnect a session
-   whose desktop is static. To be replaced by a probe the server answers, or
-   made opt-in.
-2. Certificate pinning (`--cert-sha256`) so self-signed hosts do not need
-   `--insecure-accept-any-certificate`.
-3. Unit tests that feed a real logon-error event through the adapter.
-4. Retrying transient server-initiated disconnects, if IronRDP exposes the
-   server's error code.
-5. Wiping the password from memory; realistic client identity values.
+- The silence watchdog is now opt-in (`--silence-timeout <seconds>`, default
+  off). IronRDP at the pinned commit offers no client-initiated probe a server
+  must answer, so a fixed timeout cannot tell a dead link from a static
+  desktop. With it off, a silently dead link is noticed only when TCP gives
+  up, which can take minutes. Plan 4 must solve this properly (own the
+  socket for TCP keepalive, or add a probe upstream).
+- Certificate pinning was NOT added. IronRDP's validation callback works only
+  with its rustls backend, which does not build for ARM64 here. Self-signed
+  hosts need the certificate imported into the Windows store, or
+  `--insecure-accept-any-certificate`. Open decision: install `clang-cl` and
+  switch to rustls, or wait for upstream.
+- Transient server disconnects (crashes, out of memory, shutdown, reboot,
+  protocol errors) are retried; logoff, admin disconnect, replaced
+  connection, timeouts, licensing and policy denials are final.
+- Logon-error events are unit-tested through a pure mapping function.
+- The password is zeroed on drop; it is not removed from the process
+  environment (that needs `unsafe`, which is forbidden).
 
 ## Not done, needs a person or hardware
 
@@ -84,7 +88,7 @@ a failing test first for each finding.
 
 ## Next
 
-1. Finish and verify the second fix pass; run the real-host check.
+1. Run the real-host check from `README.md`.
 2. Merge `feat/resilient-client-core` into `master`.
 3. Write the task-level plan for plan 2 (windowed client with GPU
    presentation). Plans 4 and 5 do not depend on plan 2 and can run in
