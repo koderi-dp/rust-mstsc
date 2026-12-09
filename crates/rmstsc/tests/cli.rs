@@ -125,6 +125,27 @@ fn malformed_cert_sha256_is_a_cli_error() {
 }
 
 #[test]
+fn log_graphics_raises_only_the_graphics_pipeline_to_debug() {
+    use rmstsc::logging::log_filter;
+    use tracing::Level;
+
+    let args = Args::try_parse_from(["rmstsc", "h", "--user", "u"]).unwrap();
+    assert!(!args.log_graphics);
+    let quiet = log_filter(args.log_graphics);
+    assert!(quiet.would_enable("rmstsc", &Level::INFO));
+    assert!(!quiet.would_enable("ironrdp_egfx::client", &Level::DEBUG));
+
+    let args = Args::try_parse_from(["rmstsc", "h", "--user", "u", "--log-graphics"]).unwrap();
+    let graphics = log_filter(args.log_graphics);
+    assert!(graphics.would_enable("ironrdp_egfx::client", &Level::DEBUG));
+    assert!(!graphics.would_enable("ironrdp_egfx::client", &Level::TRACE));
+    // Authentication and connection crates stay at info: their debug output is not audited for secrets.
+    for target in ["sspi", "ironrdp_connector", "ironrdp_client", "ironrdp_tokio", "rmstsc_session"] {
+        assert!(!graphics.would_enable(target, &Level::DEBUG), "{target} must stay at info");
+    }
+}
+
+#[test]
 fn cert_sha256_conflicts_with_accepting_any_certificate() {
     let hex = "ab".repeat(32);
     assert!(Args::try_parse_from(["rmstsc", "h", "--user", "u", "--cert-sha256", &hex, "--insecure-accept-any-certificate"]).is_err());

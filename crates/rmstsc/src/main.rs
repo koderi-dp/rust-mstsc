@@ -28,7 +28,14 @@ fn main() -> ExitCode {
         eprintln!("RMSTSC_PASSWORD is not set");
         return ExitCode::from(EXIT_NO_PASSWORD);
     };
-    tracing_subscriber::fmt().with_writer(std::io::stderr).init();
+    {
+        use tracing_subscriber::layer::SubscriberExt;
+        use tracing_subscriber::util::SubscriberInitExt;
+        tracing_subscriber::registry()
+            .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+            .with(rmstsc::logging::log_filter(args.log_graphics))
+            .init();
+    }
 
     let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(rt) => rt,

@@ -37,6 +37,10 @@ pub struct Args {
     /// Write metrics JSON here on exit.
     #[arg(long)]
     pub metrics: Option<PathBuf>,
+    /// Log the graphics pipeline at debug level, including the codecs (AVC420, AVC444) the
+    /// client advertises and the server confirms. Other crates stay at info.
+    #[arg(long)]
+    pub log_graphics: bool,
 }
 
 pub fn target_from(args: &Args, password: String) -> Target {

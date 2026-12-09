@@ -26,7 +26,7 @@ $env:RMSTSC_PASSWORD = '<password>'
 cargo run -p rmstsc -- <host> --user <name> --duration 60 --metrics metrics.json
 ```
 
-Options: `--port` (3389), `--domain`, `--width` (1280), `--height` (720), `--duration` seconds (0 = until Ctrl+C), `--silence-timeout` seconds (0 = off), `--cert-sha256` fingerprint, `--metrics` path for a JSON summary written on exit.
+Options: `--port` (3389), `--domain`, `--width` (1280), `--height` (720), `--duration` seconds (0 = until Ctrl+C), `--silence-timeout` seconds (0 = off), `--cert-sha256` fingerprint, `--metrics` path for a JSON summary written on exit, `--log-graphics` to log the graphics pipeline at debug level (including the codecs the client advertises and the server confirms, such as `avc420=true avc444=true`; all other logging stays at info).
 
 Liveness: input keepalive is sent every 10 s so that a dead TCP link fails on write, and a connection attempt that produces no event for 15 s is abandoned. `--silence-timeout <seconds>` (0 = off, the default) additionally treats an established session as lost when the server sends nothing at all for that long. It is off by default because an idle remote desktop sends nothing, and at the pinned IronRDP commit there is no client request that makes a healthy server answer (no Refresh Rect or Suppress Output input, no client-initiated echo), so a quiet-but-healthy session cannot be told from a silently dead link. Turn it on (for example `--silence-timeout 60`) only for links that drop packets without closing the connection, and accept that a session with a static desktop is then reconnected after that time. Without it, a silently dead link is only noticed when TCP gives up, which can take minutes.
 
