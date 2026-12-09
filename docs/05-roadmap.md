@@ -38,6 +38,25 @@ on IronRDP's engine and spend our effort where it is weak.
    by the display handler but capture and hardware encode are the
    embedder's job. The Windows TermService provider is marked experimental.
 
+## Platforms (decided 2026-12-09)
+
+The client is portable. Windows (x64 and ARM64) and Linux now; macOS later,
+built and tested on GitHub Actions macOS runners. The server (plans 5 and 6)
+stays Windows-only. Consequences for the client:
+
+- Window and input: `winit`. Rendering: `wgpu` (DirectX 12 on Windows, Vulkan
+  on Linux, Metal on macOS) with WGSL shaders. Connection dialog and settings:
+  `egui` on the same renderer. Clipboard `arboard`, audio `cpal`.
+- Raw Direct3D 11 presentation was considered and rejected: it would suit a
+  Windows-only client, but not a portable one.
+- Hardware decode is per platform behind one decoder interface: Media
+  Foundation with a D3D11 device on Windows (frames shared into DirectX 12),
+  VA-API or Vulkan Video on Linux, VideoToolbox on macOS. Software decode
+  (Media Foundation without a device, or OpenH264) uploaded to a wgpu texture
+  is the fallback everywhere.
+- Platform code that needs `unsafe` (decode, texture sharing, system-key
+  capture) lives in one platform crate with one module per OS.
+
 ## Plans
 
 Each plan produces working, testable software on its own.
@@ -45,8 +64,8 @@ Each plan produces working, testable software on its own.
 | # | Plan | Result | Depends on |
 |---|---|---|---|
 | 1 | **Resilient client core** (`docs/superpowers/plans/2026-12-09-resilient-client-core.md`) | Headless client that survives link drops with backoff, credential fallback and correct stop rules; fault-injection tests; builds for x64 and ARM64 | none |
-| 2 | Windowed client with GPU presentation | Window, input, clipboard, audio; frames uploaded to a wgpu (DirectX 12) texture; scaling in a shader | 1 |
-| 3 | Zero-copy hardware decode | Media Foundation decodes to GPU textures that are presented without CPU readback; NV12, AVC444 and deblock shaders from doc 03. The decoder is the same Microsoft H.264 MFT IronRDP already uses, given a D3D11 device manager (verified on Snapdragon, see `verification.md`). Lives in one dedicated crate, the only one allowed `unsafe`. Needs an extension to IronRDP's `H264Decoder` trait, and a way for the embedder to see which codec each update uses, both proposed upstream | 2 |
+| 2 | Portable windowed client | Runs on Windows and Linux: `winit` window, keyboard (scancodes) and mouse, clipboard, audio; software-decoded frames uploaded to a `wgpu` texture; scaling in a shader; `egui` connection dialog. CI on GitHub Actions for Windows and Linux builds and tests | 1 |
+| 3 | Zero-copy hardware decode | Per platform, Windows first: Media Foundation decodes to D3D11 textures shared into wgpu's DirectX 12 device, presented without CPU readback; NV12, AVC444 and deblock shaders from doc 03 in WGSL. On Windows the decoder is the same Microsoft H.264 MFT IronRDP already uses, given a D3D11 device manager (verified on Snapdragon, see `verification.md`). Then Linux (VA-API or Vulkan Video), then macOS (VideoToolbox). Platform code in the one crate allowed `unsafe`. Needs an extension to IronRDP's `H264Decoder` trait, and a way for the embedder to see which codec each update uses, both proposed upstream | 2 |
 | 4 | Transport resilience II | Heartbeat-driven drop detection, short per-phase connect timeouts, network-change detection, UDP enabled and measured, server error codes exposed (upstream change) | 1 |
 | 5 | Standalone server | `ironrdp-server` with Windows screen capture, Media Foundation H.264 encode over the graphics pipeline, input injection, clipboard, audio | 1 for test client |
 | 6 | Server on real Windows sessions | Evaluate and harden IronRDP's TermService provider and display driver | 5 |
@@ -63,5 +82,13 @@ work, and its fault-injection harness is reused by every later plan.
 - Plan 3 depends on a trait change in IronRDP. If upstream declines it we
   carry a fork.
 - Plan 1 has run and passed on Snapdragon X2 Elite hardware (see
-  `verification.md`). GPU decode behaviour on Snapdragon is still from web research
-  and dxdiag only; plan 3 must confirm a hardware Media Foundation decoder.
+  `verification.md`). The Media Foundation decoders there accept a D3D11
+  device; no frame has yet been decoded on the GPU.
+- Sharing D3D11 decoder output into wgpu's DirectX 12 device uses wgpu's HAL
+  API (`create_texture_from_hal`), which changes between wgpu releases. Pin
+  wgpu and treat each upgrade as a task.
+- Capturing system keys (Windows key, Alt+Tab) differs per platform: a
+  keyboard hook on Windows, an event tap with the Accessibility permission on
+  macOS, and separate X11 and Wayland mechanisms on Linux.
+- Linux is not yet built anywhere. The development laptop's WSL (Ubuntu
+  24.04, ARM64) has no build tools installed; CI is the primary Linux build.
