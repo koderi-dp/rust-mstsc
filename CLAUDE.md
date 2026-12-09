@@ -89,13 +89,11 @@ just e2e     # end-to-end reconnect tests (host architecture only)
 
 ## State and next
 
-Branch `feat/resilient-client-core` holds plan 1 (nine tasks, two review fix
-passes). `master` holds only the docs; nothing is merged yet.
+Plan 1 (nine tasks, two review fix passes) is merged into `master`
+(2026-12-09). It is verified on x64, on native ARM64, and against a real
+Windows host, including a 75 s Wi-Fi drop with one reconnect
+(`docs/verification.md`). Start each new plan on its own branch from `master`.
 
-Plan 1 is verified on x64, on native ARM64, and against a real Windows host,
-including a 75 s Wi-Fi drop with one reconnect (`docs/verification.md`).
-
-1. Merge `feat/resilient-client-core` into `master`.
-2. Write the task-level plan for plan 2 (windowed client with GPU
-   presentation). Plans 4 and 5 do not depend on plan 2 and can run in
-   parallel with it.
+Next: write the task-level plan for plan 2 (windowed client with GPU
+presentation). Plans 4 and 5 do not depend on plan 2 and can run in parallel
+with it.
