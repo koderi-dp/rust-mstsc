@@ -1,0 +1,75 @@
+# Verification log
+
+What has been run, where, and with what result. Newest first within each
+section.
+
+## Plan 1 on native ARM64 (2026-12-09)
+
+Machine: Snapdragon X2 Elite Extreme (X2E94100), Windows 11 ARM64. Toolchain
+`1.94.1-aarch64-pc-windows-msvc`, clang-cl 23.1.7 (winget `LLVM.LLVM`, native
+ARM64 build), MSVC from Visual Studio 2026 Community.
+
+| Command | Result |
+|---|---|
+| `just check` (x64 and ARM64 check, clippy `-D warnings`) | pass |
+| `just test` | pass, 70 tests |
+| `just e2e` | pass, 12 of 12, about 40 s; run three times, no flakes |
+| `cargo build --release -p rmstsc` | pass; PE machine `0xAA64` (native ARM64, not ARM64EC or x64) |
+
+No code changes were needed. Documentation and build fixes from this run: the
+README's scoop path held literal BEL and backspace bytes; the README now names
+the x64 target and winget LLVM; the justfile calls Git Bash by full path on
+Windows because WSL's `bash` shadows it on PATH.
+
+## Plan 1 on x64
+
+Plan 1 was built and tested on x64 while it was written (`just check`,
+`just test`, `just e2e`). No detailed record of those runs was kept.
+
+## Real Windows host (2026-12-09, partly done)
+
+Client: the ARM64 machine above. Host: a Windows test VM on the LAN, reached
+over Wi-Fi (the laptop's only active adapter). NLA (`HYBRID_EX`), self-signed
+certificate.
+
+- First connect without `--cert-sha256` stopped with exit 3 before any
+  credential was sent and logged the leaf's SHA-256, as designed.
+- With the logged fingerprint pinned, a 10 s session connected in 178 ms and
+  closed cleanly (exit 0). The password did not appear in logs or metrics.
+- Wi-Fi drop: a 90 s session with Wi-Fi off from 20:42:53 to 20:43:04 UTC
+  (about 11 s, by the WLAN and NetworkProfile event logs; same DHCP address
+  afterwards). Result: **no reconnect**, `outages_ms` empty, exit 0. The
+  server acknowledged the close 20 ms after `--duration` expired, so the TCP
+  connection survived the outage. This is TCP retransmission riding through a
+  short drop while the address stays the same, not a client fault, but a
+  short drop does not exercise the reconnect path.
+
+Still open: prove the reconnect path on a real host with an outage longer than
+TCP's retransmission timeout (60 to 90 s), or by resetting the connection
+(address change, or a server-side kill).
+
+## Hardware inventory
+
+For plans 2, 3 and 8. Reported only; no code uses it yet.
+
+### Snapdragon X2 Elite Extreme laptop (2026-12-09)
+
+- GPU: Qualcomm Adreno X2-90, driver 32.0.181.0 (2026-06-10), WDDM 3.2,
+  D3D feature level 12_2. Hardware-accelerated GPU scheduling is supported
+  but off.
+- DXVA decode modes (dxdiag): H.264 (`DXVA2_ModeH264_VLD_NoFGT`), HEVC Main
+  and Main10, VP9 profile 0 and 10-bit profile 2, AV1 profile 0.
+- Media Foundation: `MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER,
+  MFT_ENUM_FLAG_ALL | SORTANDFILTER)`, run once from a throwaway PowerShell
+  script (not in the repo), returns no hardware MFT for any codec:
+
+  | Codec | Decoder MFT | Flags |
+  |---|---|---|
+  | H.264 | Microsoft H264 Video Decoder MFT | synchronous, software-registered |
+  | HEVC | HEVCVideoExtension (Store package 2.5.48, ARM64) | synchronous, software-registered |
+  | VP9 | VP9VideoExtensionDecoder | synchronous, software-registered |
+  | AV1 | none (AV1 Video Extension not installed) | |
+
+  So on this machine GPU decode is reachable only by giving the Microsoft
+  decoders a D3D11 device manager (DXVA). Plan 3 must not look for a vendor
+  MFT, and AV1 needs the Store's AV1 Video Extension.

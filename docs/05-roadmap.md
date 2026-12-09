@@ -63,5 +63,5 @@ work, and its fault-injection harness is reused by every later plan.
 - Plan 3 depends on a trait change in IronRDP. If upstream declines it we
   carry a fork.
 - Plan 1 has run and passed on Snapdragon X2 Elite hardware (see
-  `HANDOFF.md`). GPU decode behaviour on Snapdragon is still from web research
+  `verification.md`). GPU decode behaviour on Snapdragon is still from web research
   and dxdiag only; plan 3 must confirm a hardware Media Foundation decoder.

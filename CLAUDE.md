@@ -1,0 +1,89 @@
+# rust-mstsc
+
+A Rust replacement for the Windows Remote Desktop client (`mstsc`), and later
+the server, built on IronRDP. Priorities: resistance to disconnects, then
+stability and speed. Targets Windows x64 and ARM64 on NVIDIA, Intel and
+Snapdragon.
+
+## Where things are
+
+- `docs/05-roadmap.md`: the eight plans and why we build on IronRDP. Read first.
+- `docs/superpowers/plans/2026-12-09-resilient-client-core.md`: plan 1, task level.
+- `README.md`: prerequisites, build, run, flags, exit codes, manual host check.
+- `docs/verification.md`: what has been run where, with results, and the
+  hardware inventory of the machines tested.
+- Background, only when needed: `docs/01-mstsc-reverse-engineering.md`,
+  `docs/03-mstsc-gpu-pipeline.md` (plans 2 and 3), `docs/04-spec-digest.md`,
+  `docs/02-rust-building-blocks-survey.md` (its "gaps" list is stale; the
+  roadmap corrects it).
+
+Crates under `crates/`:
+
+| Crate | Role |
+|---|---|
+| `rmstsc-resilience` | Pure reconnect policy: backoff, retry-or-stop rules, budgets. Std only. |
+| `rmstsc-session` | Supervisor, IronRDP adapter, end-to-end tests. |
+| `rmstsc-chaos` | TCP fault-injection proxy for tests. |
+| `rmstsc` | Headless command-line client with metrics. |
+
+## Verify
+
+```
+just check   # cargo check for x64 and ARM64, clippy -D warnings
+just test    # unit and supervisor tests
+just e2e     # end-to-end reconnect tests (host architecture only)
+```
+
+## Rules
+
+- A wrong password must never be retried; retries can lock the account.
+- The password comes only from `RMSTSC_PASSWORD` and must never reach
+  arguments, logs, metrics or debug output.
+- The reconnect cookie stays inside IronRDP's memory. Never log or store it.
+- No `unsafe` code (the workspace forbids it).
+- IronRDP is pinned to commit `5f0c63d7db4e93ec759afaef003a968358e7eec2`.
+  Never depend on a branch; an upgrade is a deliberate task. Its source is in
+  cargo's git checkout cache.
+- Do not weaken or delete tests to make them pass. Fix bugs with a failing
+  test first.
+
+## Easy to get wrong
+
+- Building for ARM64 needs `clang-cl` on PATH, because the rustls crypto
+  provider (`aws-lc-sys`) is built from C (`winget install LLVM.LLVM`, then
+  add `C:\Program Files\LLVM\bin` to PATH). `just check` fails early without it.
+- `just check` needs both `x86_64-pc-windows-msvc` and
+  `aarch64-pc-windows-msvc` added to the pinned toolchain (1.94.1).
+- Where WSL is installed, `bash` on PATH is WSL's Linux shell. The justfile
+  therefore names `C:/Program Files/Git/bin/bash.exe` on Windows; with Git
+  elsewhere, use `just --shell <bash.exe> --shell-arg -cu <recipe>`.
+- The TLS backend is IronRDP's `rustls` feature with aws-lc-rs. The test
+  server and the client must use the same provider; enabling `ring` as well
+  makes rustls panic on an ambiguous default provider.
+- Trust roots for strict validation come from the current user's Windows
+  `Root` store through `rustls-native-certs`. `--cert-sha256` is an exception
+  to strict validation, not a restriction: IronRDP consults it only after
+  strict validation fails.
+- IronRDP's `RdpClient::run()` is not `Send`. The adapter runs it on its own
+  thread with a single-threaded runtime.
+
+## Known limits (for plan 4)
+
+- IronRDP at the pinned commit has no client-initiated probe a server must
+  answer, so the silence watchdog (`--silence-timeout`) is off by default. A
+  silently dead link is noticed only when TCP gives up, which can take
+  minutes. Plan 4 must fix this (own the socket for TCP keepalive, or add a
+  probe upstream).
+- A short drop with an unchanged address does not break TCP, so it causes no
+  reconnect; see `docs/verification.md`.
+
+## State and next
+
+Branch `feat/resilient-client-core` holds plan 1 (nine tasks, two review fix
+passes). `master` holds only the docs; nothing is merged yet.
+
+1. Prove the reconnect path on a real host (long drop, see `README.md`).
+2. Merge `feat/resilient-client-core` into `master`.
+3. Write the task-level plan for plan 2 (windowed client with GPU
+   presentation). Plans 4 and 5 do not depend on plan 2 and can run in
+   parallel with it.

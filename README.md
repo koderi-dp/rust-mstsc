@@ -54,6 +54,6 @@ Shutdown: Ctrl+C (or `--duration` expiring) asks the session to close and waits 
 ## Manual check against a real Windows host
 
 1. Start a session with `--metrics metrics.json` and no `--duration`.
-2. Disable the host's network adapter (or yours) for about 5 seconds, then re-enable it.
+2. Disable the host's network adapter (or yours) for about 75 seconds, then re-enable it. A shorter drop usually does not break the TCP connection when the address stays the same, so the session rides through it without a reconnect (see [docs/verification.md](docs/verification.md)).
 3. Confirm the log shows `reconnecting` followed by `connected`.
 4. Press Ctrl+C and confirm `metrics.json` has exactly one entry in `outages_ms`.
