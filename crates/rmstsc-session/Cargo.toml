@@ -23,7 +23,7 @@ zeroize = "1"
 # ARM64 Windows, so the e2e target is x86_64-only (see tests/e2e_reconnect.rs).
 [target.'cfg(target_arch = "x86_64")'.dev-dependencies]
 rmstsc-chaos = { path = "../rmstsc-chaos" }
-ironrdp-server = { workspace = true, features = ["helper", "rustls-ring"] }
+ironrdp-server = { workspace = true, features = ["helper"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 async-trait = "0.1"
 
