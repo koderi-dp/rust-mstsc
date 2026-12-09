@@ -1,4 +1,6 @@
+use std::collections::HashMap;
 use std::fmt;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use ironrdp_client::config::{Config, ConfigBuilder, Destination};
@@ -7,6 +9,7 @@ use ironrdp_client::rdp::{AutoReconnectDecision, RdpClient, RdpOutputEvent};
 use ironrdp_connector::{ConnectorError, ConnectorErrorKind};
 use ironrdp_tls::CertificateValidation;
 use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
+use ironrdp_pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode};
 use ironrdp_pdu::rdp::session_info::LogonErrorNotificationType;
 use ironrdp_session::GracefulDisconnectReason;
 use rmstsc_resilience::{ConnectFailure, SessionEnd};
@@ -192,12 +195,59 @@ pub(crate) fn is_logon_failure(kind: LogonErrorNotificationType) -> bool {
     }
 }
 
+/// Classifies a server's Set Error Info code ([MS-RDPBCGR] 2.2.5.1.1).
+///
+/// Deliberate server-side endings (logoff, administrative disconnect, replaced by another
+/// connection, session timeouts, access/licensing/policy denials, broker decisions) are final.
+/// Out-of-memory, crashed session components, shutdown/reboot and RDP protocol or stack errors
+/// are transient or recoverable by reconnecting, so they count as a lost transport.
+pub(crate) fn classify_error_info(info: ErrorInfo) -> SessionEnd {
+    use ProtocolIndependentCode as P;
+    match info {
+        ErrorInfo::ProtocolIndependentCode(
+            P::OutOfMemory
+            | P::CloseStackOnDriverNotReady
+            | P::ServerDwmCrash
+            | P::CloseStackOnDriverFailure
+            | P::CloseStackOnDriverIfaceFailure
+            | P::ServerWinlogonCrash
+            | P::ServerCsrssCrash
+            | P::ServerShutdown
+            | P::ServerReboot,
+        )
+        | ErrorInfo::RdpSpecificCode(_) => SessionEnd::TransportLost,
+        ErrorInfo::ProtocolIndependentCode(_)
+        | ErrorInfo::ProtocolIndependentLicensingCode(_)
+        | ErrorInfo::ProtocolIndependentConnectionBrokerCode(_) => SessionEnd::ServerClosed,
+    }
+}
+
+/// IronRDP at the pinned commit reports a Set Error Info disconnect only as
+/// `GracefulDisconnectReason::Other(ErrorInfo::description())`; the numeric code is dropped on the
+/// way. The description is fixed text per code, so the code is recovered by looking the text up in a
+/// table built from IronRDP's own descriptions. Anything not found (including MCS disconnect
+/// reasons) is treated as a deliberate server decision and is final.
+pub(crate) fn classify_disconnect_description(description: &str) -> SessionEnd {
+    use num_traits::FromPrimitive as _;
+    static TABLE: OnceLock<HashMap<String, SessionEnd>> = OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let mut table = HashMap::new();
+        // Set Error Info codes span 0x0 to about 0x1200.
+        for code in 0..0x2000u32 {
+            if let Some(info) = ErrorInfo::from_u32(code) {
+                table.entry(info.description()).or_insert_with(|| classify_error_info(info));
+            }
+        }
+        table
+    });
+    table.get(description).copied().unwrap_or(SessionEnd::ServerClosed)
+}
+
 pub(crate) fn classify_termination(result: &Result<GracefulDisconnectReason, impl Sized>) -> SessionEnd {
     match result {
         Ok(GracefulDisconnectReason::UserInitiated) => SessionEnd::UserClosed,
-        Ok(GracefulDisconnectReason::ServerInitiated | GracefulDisconnectReason::Other(_)) => {
-            SessionEnd::ServerClosed
-        }
+        Ok(GracefulDisconnectReason::ServerInitiated) => SessionEnd::ServerClosed,
+        Ok(GracefulDisconnectReason::Other(description)) => classify_disconnect_description(description),
         Err(_) => SessionEnd::TransportLost,
     }
 }
@@ -513,5 +563,56 @@ mod tests {
         let (tx, _rx) = oneshot::channel();
         let prompt = RdpOutputEvent::AutoReconnecting { disconnect_reason: 0, attempt: 2, maximum_attempts: 20, response: tx };
         assert!(matches!(map_output_event(prompt), Action::Prompt { attempt: 2, .. }));
+    }
+    #[test] fn error_info_descriptions_are_classified() {
+        use ironrdp_pdu::rdp::server_error_info::{
+            ErrorInfo as E, ProtocolIndependentCode as P, ProtocolIndependentLicensingCode as L, RdpSpecificCode as S,
+        };
+        use ironrdp_session::GracefulDisconnectReason as R;
+        let ended = |info: E| classify_termination(&Ok::<_, ()>(R::Other(info.description())));
+        // Deliberate, final: logoff, admin action, replaced, timeouts, denials, licensing.
+        for info in [
+            E::ProtocolIndependentCode(P::LogoffByUser),
+            E::ProtocolIndependentCode(P::RpcInitiatedLogoff),
+            E::ProtocolIndependentCode(P::RpcInitiatedDisconnect),
+            E::ProtocolIndependentCode(P::RpcInitiatedDisconnectByuser),
+            E::ProtocolIndependentCode(P::DisconnectedByOtherconnection),
+            E::ProtocolIndependentCode(P::IdleTimeout),
+            E::ProtocolIndependentCode(P::LogonTimeout),
+            E::ProtocolIndependentCode(P::ServerDeniedConnection),
+            E::ProtocolIndependentCode(P::ServerInsufficientPrivileges),
+            E::ProtocolIndependentCode(P::ServerFreshCredentialsRequired),
+            E::ProtocolIndependentLicensingCode(L::NoLicense),
+            E::ProtocolIndependentLicensingCode(L::NoLicenseServer),
+        ] {
+            assert_eq!(ended(info), SessionEnd::ServerClosed, "{info:?}");
+        }
+        // Transient server-side trouble: retry.
+        for info in [
+            E::ProtocolIndependentCode(P::OutOfMemory),
+            E::ProtocolIndependentCode(P::ServerDwmCrash),
+            E::ProtocolIndependentCode(P::ServerWinlogonCrash),
+            E::ProtocolIndependentCode(P::CloseStackOnDriverFailure),
+            E::ProtocolIndependentCode(P::ServerReboot),
+            E::ProtocolIndependentCode(P::ServerShutdown),
+            E::RdpSpecificCode(S::UnknownPduType),
+            E::RdpSpecificCode(S::GraphicsSubsystemResetFailed),
+        ] {
+            assert_eq!(ended(info), SessionEnd::TransportLost, "{info:?}");
+        }
+        // Unknown text and a bare MCS provider disconnect stay final.
+        assert_eq!(classify_termination(&Ok::<_, ()>(R::Other("who knows".into()))), SessionEnd::ServerClosed);
+        assert_eq!(classify_termination(&Ok::<_, ()>(R::ServerInitiated)), SessionEnd::ServerClosed);
+    }
+    #[test] fn every_decodable_error_info_code_is_classified_consistently() {
+        use ironrdp_pdu::rdp::server_error_info::ErrorInfo as E;
+        use num_traits::FromPrimitive as _;
+        let mut seen = 0;
+        for code in 0..0x2000u32 {
+            let Some(info) = E::from_u32(code) else { continue };
+            seen += 1;
+            assert_eq!(classify_error_info(info), classify_disconnect_description(&info.description()), "code {code:#x}: {info:?}");
+        }
+        assert!(seen > 100, "expected the full set of Set Error Info codes, found {seen}");
     }
 }

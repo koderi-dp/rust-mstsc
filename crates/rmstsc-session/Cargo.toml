@@ -16,6 +16,7 @@ tokio-util.workspace = true
 tracing.workspace = true
 fastrand = "2"
 anyhow = "1"
+num-traits = "0.2"
 
 # The test RDP server needs a rustls crypto provider; `ring` and `aws-lc-sys` both need clang-cl on
 # ARM64 Windows, so the e2e target is x86_64-only (see tests/e2e_reconnect.rs).

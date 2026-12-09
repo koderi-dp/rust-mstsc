@@ -2875,6 +2875,7 @@ dependencies = [
  "ironrdp-server",
  "ironrdp-session",
  "ironrdp-tls",
+ "num-traits",
  "rcgen",
  "rmstsc-chaos",
  "rmstsc-resilience",
