@@ -5052,6 +5052,8 @@ name = "rmstsc-input"
 version = "0.1.0"
 dependencies = [
  "ironrdp-input",
+ "ironrdp-pdu",
+ "smallvec",
  "winit",
 ]
 

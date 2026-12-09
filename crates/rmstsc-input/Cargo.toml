@@ -7,7 +7,10 @@ description = "Translates winit keyboard and mouse events into RDP input (pure, 
 
 [dependencies]
 ironrdp-input.workspace = true
+ironrdp-pdu.workspace = true
 winit.workspace = true
+# Same major version as IronRDP's input events use.
+smallvec = "1.15"
 
 [lints]
 workspace = true
