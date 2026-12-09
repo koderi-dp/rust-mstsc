@@ -1,4 +1,5 @@
 use std::fmt;
+use std::time::Duration;
 
 use ironrdp_client::config::{Config, ConfigBuilder, Destination};
 use ironrdp_client::output_channel::output_channel;
@@ -11,6 +12,7 @@ use ironrdp_session::GracefulDisconnectReason;
 use rmstsc_resilience::{ConnectFailure, SessionEnd};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::engine::{Engine, EngineEvent, Frame};
@@ -18,6 +20,15 @@ use crate::engine::{Engine, EngineEvent, Frame};
 /// IronRDP's own cookie-reconnect budget; our supervisor applies the real policy
 /// on every prompt, so this only bounds IronRDP's internal counter.
 const IRONRDP_RECONNECT_ATTEMPTS: u32 = 20;
+
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// A connection attempt (TCP, TLS, NLA, capability exchange) that produces no event for this long is abandoned.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// An established session that produces no event at all for this long (keepalive input is sent
+/// every 10 s) is treated as lost. A real server whose desktop is completely idle sends nothing,
+/// so this also bounds how long a fully idle session lives before it is re-established.
+const SILENCE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Holds a password. `Debug` and `Display` print `"***"`.
 pub struct Secret(String);
@@ -91,7 +102,10 @@ impl IronRdpEngine {
             .with_client_dir(r"C:\")
             .with_platform(MajorPlatformType::WINDOWS)
             .with_client_name("rmstsc")
-            .with_graphics_pipeline(true);
+            .with_graphics_pipeline(true)
+            // Periodic synthetic input makes a dead TCP link fail on write instead of idling forever.
+            .with_input_keepalive_interval(KEEPALIVE_INTERVAL)
+            .with_tcp_connect_attempt_timeout(TCP_CONNECT_TIMEOUT);
         if let Some(domain) = &target.domain {
             builder = builder.with_domain(domain.clone());
         }
@@ -214,6 +228,12 @@ async fn drive(config: Config, events: mpsc::Sender<EngineEvent>, close: Cancell
     let input = client.input_sender();
     let run = tokio::task::spawn_local(client.run());
     let mut close_sent = false;
+    // Liveness watchdog. A link that silently drops packets makes no socket call fail, so IronRDP
+    // never reports it; if nothing at all comes from the engine before the deadline, treat the
+    // link as lost. `None` while a reconnect prompt is waiting for our answer.
+    let mut connected = false;
+    let mut deadline = Some(Instant::now() + CONNECT_TIMEOUT);
+    let (answered_tx, mut answered_rx) = mpsc::unbounded_channel::<()>();
 
     let end = loop {
         let event = tokio::select! {
@@ -222,13 +242,39 @@ async fn drive(config: Config, events: mpsc::Sender<EngineEvent>, close: Cancell
                 close_sent = true;
                 continue;
             }
+            Some(()) = answered_rx.recv() => {
+                // The prompt was answered; IronRDP now reconnects, which gets the connect budget.
+                deadline = Some(Instant::now() + CONNECT_TIMEOUT);
+                continue;
+            }
+            () = async {
+                match deadline {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            }, if !close_sent => {
+                tracing::warn!(connected, "no sign of life from the server, treating the link as lost");
+                run.abort();
+                break if connected {
+                    SessionEnd::TransportLost
+                } else {
+                    SessionEnd::ConnectFailed(ConnectFailure::Network)
+                };
+            }
             ev = out_rx.recv() => ev,
         };
+        if event.is_some() && deadline.is_some() {
+            deadline = Some(Instant::now() + if connected { SILENCE_TIMEOUT } else { CONNECT_TIMEOUT });
+        }
         let Some(event) = event else {
             break if close_sent { SessionEnd::UserClosed } else { SessionEnd::TransportLost };
         };
         let forwarded = match event {
-            RdpOutputEvent::Connected => Some(EngineEvent::Connected),
+            RdpOutputEvent::Connected => {
+                connected = true;
+                deadline = Some(Instant::now() + SILENCE_TIMEOUT);
+                Some(EngineEvent::Connected)
+            }
             RdpOutputEvent::AutoReconnected => Some(EngineEvent::Reconnected),
             RdpOutputEvent::Image { buffer, width, height } => Some(EngineEvent::Frame(Frame {
                 width: width.get(),
@@ -237,6 +283,8 @@ async fn drive(config: Config, events: mpsc::Sender<EngineEvent>, close: Cancell
             })),
             RdpOutputEvent::AutoReconnecting { response, attempt, .. } => {
                 let (tx, rx) = oneshot::channel();
+                deadline = None;
+                let answered_tx = answered_tx.clone();
                 tokio::task::spawn_local(async move {
                     let decision = if rx.await.unwrap_or(false) {
                         AutoReconnectDecision::Continue
@@ -244,6 +292,7 @@ async fn drive(config: Config, events: mpsc::Sender<EngineEvent>, close: Cancell
                         AutoReconnectDecision::Stop
                     };
                     let _ = response.send(decision);
+                    let _ = answered_tx.send(());
                 });
                 Some(EngineEvent::ReconnectPrompt { attempt, respond: tx })
             }

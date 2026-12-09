@@ -165,3 +165,30 @@ async fn wrong_password_against_tls_only_server_is_not_retried() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn recovers_after_link_goes_silent() {
+    limit(async {
+        let mut r = rig("pass").await;
+        wait_for(&mut r.rx, |e| matches!(e, SessionEvent::Connected)).await;
+        wait_for(&mut r.rx, |e| matches!(e, SessionEvent::Frame(_))).await;
+        // The link keeps accepting bytes but nothing reaches either side: no error ever surfaces
+        // from the socket, so only the client's own liveness check can notice.
+        r.proxy.set_blackhole(true);
+        timeout(
+            Duration::from_secs(30),
+            wait_for(&mut r.rx, |e| matches!(e, SessionEvent::Reconnecting { .. })),
+        )
+        .await
+        .expect("silent link not detected within 30 s");
+        r.proxy.set_blackhole(false);
+        timeout(
+            Duration::from_secs(30),
+            wait_for(&mut r.rx, |e| matches!(e, SessionEvent::Connected)),
+        )
+        .await
+        .expect("no reconnect after the link came back");
+        r.close.cancel();
+    })
+    .await;
+}
