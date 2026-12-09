@@ -1,13 +1,13 @@
 # rust-mstsc
 
-A headless Rust RDP client built on IronRDP's client engine. It survives link drops with backoff, falls back to a credential reconnect when the server's reconnect cookie is gone, and stops for the right reasons (wrong password, server logoff, attempts exhausted). It is proven by fault-injection tests on x64 and ARM64 Windows. See [docs/05-roadmap.md](docs/05-roadmap.md) for the plan.
+A headless Rust RDP client built on IronRDP's client engine. It survives link drops with backoff, falls back to a credential reconnect when the server's reconnect cookie is gone, and stops for the right reasons (wrong password, server logoff, attempts exhausted). It builds for x64 and ARM64 Windows; the unit and supervisor tests run on both, and the end-to-end fault-injection tests run on x64 only. See [docs/05-roadmap.md](docs/05-roadmap.md) for the plan.
 
 ## Build
 
 ```powershell
 just check   # cargo check on x64 and ARM64, plus clippy
-just test    # unit and supervisor tests
-just e2e     # end-to-end reconnect tests against the chaos proxy
+just test    # unit and supervisor tests (all crates)
+just e2e     # end-to-end reconnect tests against the chaos proxy (x86_64 only: the test server's crypto provider needs clang-cl on ARM64)
 ```
 
 ## Run
@@ -21,6 +21,8 @@ cargo run -p rmstsc -- <host> --user <name> --duration 60 --metrics metrics.json
 
 Options: `--port` (3389), `--domain`, `--width` (1280), `--height` (720), `--duration` seconds (0 = until Ctrl+C), `--metrics` path for a JSON summary written on exit.
 
+Liveness: input keepalive is sent every 10 s, and a session that produces no event from the server for 20 s (15 s while connecting) is treated as lost and re-established. A completely idle remote desktop that sends nothing can therefore be reconnected after 20 s.
+
 Security options (both off by default; each logs a warning when used):
 
 - By default the server certificate is validated against the Windows trust store and only NLA (CredSSP) security is offered, so a man-in-the-middle cannot capture the password. Connect by the name in the server's certificate.
@@ -32,6 +34,7 @@ Security options (both off by default; each logs a warning when used):
 | Code | Meaning |
 |------|---------|
 | 0 | Closed by the user (Ctrl+C) or `--duration` reached |
+| 1 | Engine construction or runtime error (invalid configuration, cannot start the runtime); the message is printed to stderr |
 | 2 | Authentication failed (not retried) |
 | 3 | Protocol negotiation failed, certificate rejected, or the server rejected the login without a clear authentication error (not retried before a first successful connection) |
 | 4 | Server closed the session |
