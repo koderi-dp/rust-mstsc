@@ -26,6 +26,7 @@ Liveness: input keepalive is sent every 10 s so that a dead TCP link fails on wr
 Security options (both off by default; each logs a warning when used):
 
 - By default the server certificate is validated against the Windows trust store and only NLA (CredSSP) security is offered, so a man-in-the-middle cannot capture the password. Connect by the name in the server's certificate.
+- Self-signed servers: prefer trusting that one certificate in the Windows store (`Import-Certificate -FilePath server.cer -CertStoreLocation Cert:\CurrentUser\Root`, then connect by a name in the certificate) over `--insecure-accept-any-certificate`. Pinning by fingerprint (`--cert-sha256`) is not available: IronRDP's certificate-validation callback only works with its rustls backend, which needs a C-built crypto provider (`ring` or `aws-lc`), while this client uses the native Windows TLS stack (`native-tls`/SChannel) so that it builds for ARM64 without a C toolchain.
 - `--insecure-accept-any-certificate` skips certificate validation (needed for servers with self-signed certificates). The password can then be stolen by anyone on the network path.
 - `--allow-tls-only` also offers plain TLS security without NLA, for servers that do not support NLA. The password is then sent in the graphical login after the TLS handshake.
 
