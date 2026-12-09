@@ -6,6 +6,7 @@ use ironrdp_client::rdp::{AutoReconnectDecision, RdpClient, RdpOutputEvent};
 use ironrdp_connector::{ConnectorError, ConnectorErrorKind};
 use ironrdp_tls::CertificateValidation;
 use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
+use ironrdp_pdu::rdp::session_info::LogonErrorNotificationType;
 use ironrdp_session::GracefulDisconnectReason;
 use rmstsc_resilience::{ConnectFailure, SessionEnd};
 use tokio::sync::{mpsc, oneshot};
@@ -107,18 +108,58 @@ fn context_of(error: &ConnectorError) -> String {
         .to_owned()
 }
 
+/// Finds an `io::Error` anywhere in the error's source chain.
+fn io_error_in_chain(error: &ConnectorError) -> Option<&std::io::Error> {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(error);
+    while let Some(e) = source {
+        if let Some(io) = e.downcast_ref::<std::io::Error>() {
+            return Some(io);
+        }
+        source = e.source();
+    }
+    None
+}
+
+/// Maps a connection-phase failure. Only clear network failures are `Network` (retryable);
+/// anything the server answered with or that is unknown is `Rejected`, which the controller
+/// stops on until a connection has succeeded once. Error text is never inspected beyond the
+/// static context, because it could carry user data.
 pub(crate) fn classify_connect_error(error: &ConnectorError) -> ConnectFailure {
     use ConnectorErrorKind as K;
-    // A failed TLS handshake (untrusted or mismatched certificate) must never be retried blindly.
-    if matches!(error.kind(), K::Custom) && context_of(error) == "TLS upgrade" {
-        return ConnectFailure::Negotiation;
-    }
+    use std::io::ErrorKind as Io;
     match error.kind() {
-        K::Credssp(_) | K::AccessDenied | K::EntraAuth(_) | K::Rdstls(_) => ConnectFailure::Auth,
-        K::Negotiation(_) => ConnectFailure::Negotiation,
-        K::Encode(_) | K::Decode(_) => ConnectFailure::Protocol,
-        // `ConnectorErrorKind` is #[non_exhaustive]; Reason/General/Custom and anything new are treated as retryable.
-        _ => ConnectFailure::Network,
+        K::Credssp(_) | K::AccessDenied | K::EntraAuth(_) | K::Rdstls(_) => return ConnectFailure::Auth,
+        K::Negotiation(_) => return ConnectFailure::Negotiation,
+        _ => {}
+    }
+    let context = context_of(error);
+    if context == "TLS upgrade" {
+        return ConnectFailure::Tls;
+    }
+    match io_error_in_chain(error) {
+        // Could not even reach the server.
+        Some(_) if context == "TCP connect" => ConnectFailure::Network,
+        // The server accepted the connection and then closed it during the handshake: a rejection.
+        Some(io) if matches!(
+            io.kind(),
+            Io::UnexpectedEof | Io::ConnectionReset | Io::ConnectionAborted | Io::BrokenPipe
+        ) => ConnectFailure::Rejected,
+        Some(_) => ConnectFailure::Network,
+        // `ConnectorErrorKind` is #[non_exhaustive]: Encode/Decode/Reason/General/Custom without
+        // an I/O cause, and anything new, are protocol-level rejections.
+        None => ConnectFailure::Rejected,
+    }
+}
+
+/// Whether a Save Session Info logon error means the login was refused (as opposed to a
+/// session-busy or reconnect notification). NTSTATUS error values have both severity bits set
+/// (`0xC000_0000`), e.g. `STATUS_LOGON_FAILURE` 0xC000006D or `STATUS_ACCOUNT_LOCKED_OUT` 0xC0000234.
+pub(crate) fn is_logon_failure(kind: LogonErrorNotificationType) -> bool {
+    use LogonErrorNotificationType as T;
+    match kind {
+        T::AccessDenied | T::NoPermission => true,
+        T::NtStatus(status) => status & 0xC000_0000 == 0xC000_0000,
+        _ => false,
     }
 }
 
@@ -206,6 +247,14 @@ async fn drive(config: Config, events: mpsc::Sender<EngineEvent>, close: Cancell
                 });
                 Some(EngineEvent::ReconnectPrompt { attempt, respond: tx })
             }
+            RdpOutputEvent::LogonError(info) => {
+                // Only the type is logged; the notification data can contain user details.
+                tracing::warn!(error_type = ?info.error_type, "server reported a logon error");
+                if is_logon_failure(info.error_type) {
+                    break SessionEnd::ConnectFailed(ConnectFailure::Auth);
+                }
+                None
+            }
             RdpOutputEvent::ConnectionFailure(e) => {
                 break SessionEnd::ConnectFailed(classify_connect_error(&e));
             }
@@ -240,13 +289,29 @@ mod tests {
         use ironrdp_connector::ConnectorErrorKind as K;
         let err = |kind| ConnectorError::new("test", kind);
         assert_eq!(classify_connect_error(&err(K::AccessDenied)), ConnectFailure::Auth);
-        assert_eq!(classify_connect_error(&err(K::General)), ConnectFailure::Network);
-        assert_eq!(classify_connect_error(&err(K::Reason("x".into()))), ConnectFailure::Network);
+        assert_eq!(classify_connect_error(&err(K::General)), ConnectFailure::Rejected);
+        assert_eq!(classify_connect_error(&err(K::Reason("x".into()))), ConnectFailure::Rejected);
+        assert_eq!(classify_connect_error(&err(K::Custom)), ConnectFailure::Rejected);
+        use ironrdp_connector::ConnectorErrorExt as _;
+        let decode = ironrdp_pdu::ironrdp_core::other_err("test", "bad data");
+        assert_eq!(classify_connect_error(&ConnectorError::decode(decode)), ConnectFailure::Rejected);
     }
-    #[test] fn failed_tls_handshake_is_a_negotiation_failure() {
+    #[test] fn only_clear_network_failures_are_retryable() {
+        use ironrdp_connector::ConnectorErrorExt as _;
+        use std::io::{Error, ErrorKind as Io};
+        let tcp = |k| ConnectorError::custom("TCP connect", Error::from(k));
+        assert_eq!(classify_connect_error(&tcp(Io::ConnectionRefused)), ConnectFailure::Network);
+        assert_eq!(classify_connect_error(&tcp(Io::TimedOut)), ConnectFailure::Network);
+        let read = |k| ConnectorError::custom("read frame", Error::from(k));
+        assert_eq!(classify_connect_error(&read(Io::TimedOut)), ConnectFailure::Network);
+        // The server closed the connection during the login handshake.
+        assert_eq!(classify_connect_error(&read(Io::UnexpectedEof)), ConnectFailure::Rejected);
+        assert_eq!(classify_connect_error(&read(Io::ConnectionReset)), ConnectFailure::Rejected);
+    }
+    #[test] fn failed_tls_handshake_is_classified_as_tls() {
         use ironrdp_connector::ConnectorErrorExt as _;
         let e = ConnectorError::custom("TLS upgrade", std::io::Error::other("certificate is not trusted"));
-        assert_eq!(classify_connect_error(&e), ConnectFailure::Negotiation);
+        assert_eq!(classify_connect_error(&e), ConnectFailure::Tls);
     }
     #[test] fn engine_builds_from_a_target() {
         let t = Target { host: "127.0.0.1".into(), port: 3389, username: "u".into(), domain: None,
@@ -273,6 +338,17 @@ mod tests {
         assert_eq!(e.config.certificate_validation(), CertificateValidation::DangerouslyAcceptInvalidCertificate);
         assert!(e.config.connector().enable_tls);
         assert!(e.config.connector().enable_credssp);
+    }
+    #[test] fn logon_errors_are_classified() {
+        use LogonErrorNotificationType as T;
+        assert!(is_logon_failure(T::AccessDenied));
+        assert!(is_logon_failure(T::NoPermission));
+        assert!(is_logon_failure(T::NtStatus(0xC000_006D))); // STATUS_LOGON_FAILURE
+        assert!(is_logon_failure(T::NtStatus(0xC000_0234))); // STATUS_ACCOUNT_LOCKED_OUT
+        assert!(!is_logon_failure(T::NtStatus(0x8000_0001)));
+        assert!(!is_logon_failure(T::SessionBusyOptions));
+        assert!(!is_logon_failure(T::BumpOptions));
+        assert!(!is_logon_failure(T::SessionContinue));
     }
     #[test] fn terminations_are_classified() {
         use ironrdp_session::GracefulDisconnectReason as R;

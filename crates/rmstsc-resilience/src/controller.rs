@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use crate::{Backoff, SessionEnd, StopReason, Verdict, verdict};
+use crate::{Backoff, ConnectFailure, SessionEnd, StopReason, Verdict, verdict};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Limits {
@@ -54,6 +54,14 @@ impl ReconnectController {
     }
 
     pub fn on_end(&mut self, end: SessionEnd, now: Instant, jitter: f64) -> Decision {
+        // Before the first success a rejected login or failed TLS handshake would just repeat
+        // (and may lock the account); afterwards the link itself may have broken the handshake.
+        let end = match end {
+            SessionEnd::ConnectFailed(ConnectFailure::Rejected | ConnectFailure::Tls) if self.ever_connected => {
+                SessionEnd::ConnectFailed(ConnectFailure::Network)
+            }
+            other => other,
+        };
         if let Verdict::Stop(r) = verdict(end) {
             return Decision::Stop(r);
         }
@@ -148,6 +156,25 @@ mod tests {
     #[test] fn stop_verdicts_pass_through() {
         let (mut c, t0) = ctl();
         assert_eq!(c.on_end(SessionEnd::ConnectFailed(ConnectFailure::Auth), t0, 0.0),
+                   Decision::Stop(StopReason::AuthFailed));
+    }
+    #[test] fn rejection_before_first_connection_stops() {
+        let (mut c, t0) = ctl();
+        assert_eq!(c.on_end(SessionEnd::ConnectFailed(ConnectFailure::Rejected), t0, 0.0),
+                   Decision::Stop(StopReason::ConnectRejected));
+        assert_eq!(c.on_end(SessionEnd::ConnectFailed(ConnectFailure::Tls), t0, 0.0),
+                   Decision::Stop(StopReason::NegotiationFailed));
+    }
+    #[test] fn rejection_after_a_connection_is_retried() {
+        let (mut c, t0) = ctl();
+        c.on_connected(t0);
+        assert!(matches!(c.on_end(SessionEnd::TransportLost, t0 + s(60), 0.0), Decision::RetryAfter { attempt: 1, .. }));
+        assert!(matches!(c.on_end(SessionEnd::ConnectFailed(ConnectFailure::Rejected), t0 + s(61), 0.0),
+                         Decision::RetryAfter { attempt: 2, .. }));
+        assert!(matches!(c.on_end(SessionEnd::ConnectFailed(ConnectFailure::Tls), t0 + s(62), 0.0),
+                         Decision::RetryAfter { attempt: 3, .. }));
+        // A wrong password is never retried, even after a connection.
+        assert_eq!(c.on_end(SessionEnd::ConnectFailed(ConnectFailure::Auth), t0 + s(63), 0.0),
                    Decision::Stop(StopReason::AuthFailed));
     }
     #[test] fn delay_never_exceeds_fifteen_seconds() {

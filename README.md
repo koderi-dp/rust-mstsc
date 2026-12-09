@@ -33,7 +33,7 @@ Security options (both off by default; each logs a warning when used):
 |------|---------|
 | 0 | Closed by the user (Ctrl+C) or `--duration` reached |
 | 2 | Authentication failed (not retried) |
-| 3 | Protocol negotiation failed |
+| 3 | Protocol negotiation failed, certificate rejected, or the server rejected the login without a clear authentication error (not retried before a first successful connection) |
 | 4 | Server closed the session |
 | 5 | Reconnect attempts exhausted or outage too long |
 | 64 | `RMSTSC_PASSWORD` is not set |

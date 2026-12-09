@@ -85,6 +85,16 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Hybrid (TLS + CredSSP, so wrong credentials fail authentication) with a self-signed certificate, user "user" / password "pass", 800x600 solid desktop.
 pub async fn spawn_test_server() -> anyhow::Result<TestServer> {
+    spawn_server(false).await
+}
+
+/// Like `spawn_test_server` but offers plain TLS security only (no CredSSP), so a wrong password is
+/// rejected by the server after the TLS handshake instead of during NLA.
+pub async fn spawn_tls_only_test_server() -> anyhow::Result<TestServer> {
+    spawn_server(true).await
+}
+
+async fn spawn_server(tls_only: bool) -> anyhow::Result<TestServer> {
     let dir = std::env::temp_dir().join(format!(
         "rmstsc-e2e-{}-{}",
         std::process::id(),
@@ -113,9 +123,9 @@ pub async fn spawn_test_server() -> anyhow::Result<TestServer> {
             return;
         };
         rt.block_on(async move {
-            let mut server = RdpServer::builder()
-                .with_addr(addr)
-                .with_hybrid(acceptor, pub_key)
+            let builder = RdpServer::builder().with_addr(addr);
+            let builder = if tls_only { builder.with_tls(acceptor) } else { builder.with_hybrid(acceptor, pub_key) };
+            let mut server = builder
                 .with_input_handler(Handler)
                 .with_display_handler(Handler)
                 .with_cliprdr_factory(None)

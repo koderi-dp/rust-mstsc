@@ -3,8 +3,16 @@
 pub enum ConnectFailure {
     Auth,
     Negotiation,
+    /// TCP-level failure (refused, timeout, DNS, link error).
     Network,
-    Protocol,
+    /// The server answered but refused or broke the login in a way that is not a clear
+    /// authentication error (malformed or unexpected protocol data, connection closed
+    /// during the handshake). Retrying is pointless before a first success, because it
+    /// would repeat the same rejected login.
+    Rejected,
+    /// The TLS handshake failed (untrusted or mismatched certificate). Never retried before
+    /// a first success; during recovery it may be a link flap in the middle of the handshake.
+    Tls,
 }
 
 /// How one engine run ended.
@@ -26,6 +34,8 @@ pub enum StopReason {
     ServerClosed,
     AuthFailed,
     NegotiationFailed,
+    /// The server rejected the login without a clear authentication error; see `ConnectFailure::Rejected`.
+    ConnectRejected,
     AttemptsExhausted,
     OutageTooLong,
 }
@@ -36,6 +46,8 @@ pub enum Verdict {
     Retry,
 }
 
+/// Context-free verdict. `Rejected` and `Tls` stop here; `ReconnectController` retries them
+/// once a connection has succeeded before (a flaky link can break any later handshake).
 pub fn verdict(end: SessionEnd) -> Verdict {
     match end {
         SessionEnd::UserClosed => Verdict::Stop(StopReason::UserClosed),
@@ -45,7 +57,9 @@ pub fn verdict(end: SessionEnd) -> Verdict {
         SessionEnd::ConnectFailed(ConnectFailure::Negotiation) => {
             Verdict::Stop(StopReason::NegotiationFailed)
         }
-        SessionEnd::ConnectFailed(ConnectFailure::Network | ConnectFailure::Protocol) => Verdict::Retry,
+        SessionEnd::ConnectFailed(ConnectFailure::Tls) => Verdict::Stop(StopReason::NegotiationFailed),
+        SessionEnd::ConnectFailed(ConnectFailure::Rejected) => Verdict::Stop(StopReason::ConnectRejected),
+        SessionEnd::ConnectFailed(ConnectFailure::Network) => Verdict::Retry,
     }
 }
 
@@ -61,6 +75,7 @@ mod tests {
         assert_eq!(verdict(ConnectFailed(Auth)), Verdict::Stop(StopReason::AuthFailed));
         assert_eq!(verdict(ConnectFailed(Negotiation)), Verdict::Stop(StopReason::NegotiationFailed));
         assert_eq!(verdict(ConnectFailed(Network)), Verdict::Retry);
-        assert_eq!(verdict(ConnectFailed(Protocol)), Verdict::Retry);
+        assert_eq!(verdict(ConnectFailed(Rejected)), Verdict::Stop(StopReason::ConnectRejected));
+        assert_eq!(verdict(ConnectFailed(Tls)), Verdict::Stop(StopReason::NegotiationFailed));
     }
 }

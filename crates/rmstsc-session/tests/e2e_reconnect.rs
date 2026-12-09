@@ -27,6 +27,10 @@ async fn rig(password: &str) -> Rig {
 
 async fn rig_with(password: &str, tweak: impl FnOnce(&mut Target)) -> Rig {
     let server = support::spawn_test_server().await.unwrap();
+    rig_on(server, password, tweak).await
+}
+
+async fn rig_on(server: support::TestServer, password: &str, tweak: impl FnOnce(&mut Target)) -> Rig {
     let proxy = ChaosProxy::start(server.addr).await.unwrap();
     let mut target = support::target(proxy.addr(), password);
     tweak(&mut target);
@@ -142,6 +146,22 @@ async fn self_signed_certificate_is_rejected_by_default() {
         let ev = wait_for(&mut r.rx, |e| matches!(e, SessionEvent::Stopped(_) | SessionEvent::Connected)).await;
         assert!(matches!(ev, SessionEvent::Stopped(StopReason::NegotiationFailed)), "got {ev:?}");
         assert_eq!(r.proxy.connections_accepted(), 1, "a certificate failure must not be retried");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn wrong_password_against_tls_only_server_is_not_retried() {
+    limit(async {
+        let server = support::spawn_tls_only_test_server().await.unwrap();
+        let mut r = rig_on(server, "wrong", |t| t.allow_tls_only = true).await;
+        let ev = wait_for(&mut r.rx, |e| matches!(e, SessionEvent::Stopped(_))).await;
+        println!("stop event: {ev:?}");
+        assert!(
+            matches!(ev, SessionEvent::Stopped(StopReason::AuthFailed | StopReason::ConnectRejected)),
+            "got {ev:?}"
+        );
+        assert_eq!(r.proxy.connections_accepted(), 1, "a rejected login must not be retried");
     })
     .await;
 }

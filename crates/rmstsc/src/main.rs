@@ -16,7 +16,7 @@ fn exit_code(reason: StopReason) -> u8 {
     match reason {
         StopReason::UserClosed => 0,
         StopReason::AuthFailed => 2,
-        StopReason::NegotiationFailed => 3,
+        StopReason::NegotiationFailed | StopReason::ConnectRejected => 3,
         StopReason::ServerClosed => 4,
         StopReason::AttemptsExhausted | StopReason::OutageTooLong => 5,
     }
