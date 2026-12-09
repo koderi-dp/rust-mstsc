@@ -71,3 +71,25 @@ fn insecure_options_are_off_by_default_and_opt_in() {
     assert!(t.accept_invalid_certificate);
     assert!(t.allow_tls_only);
 }
+
+#[test]
+fn no_outage_is_recorded_before_the_first_connection() {
+    let mut m = Metrics::default();
+    m.record(&SessionEvent::Connecting { attempt: 0 }, ms(0));
+    m.record(&SessionEvent::Reconnecting { attempt: 1, delay: Duration::ZERO }, ms(1_000));
+    m.record(&SessionEvent::Reconnecting { attempt: 2, delay: Duration::ZERO }, ms(3_000));
+    m.record(&SessionEvent::Connected, ms(5_000));
+    assert_eq!(m.reconnect_attempts, 2);
+    assert_eq!(m.first_connect_ms, Some(5_000));
+    assert!(m.outages_ms.is_empty(), "failed initial connects are not an outage: {:?}", m.outages_ms);
+}
+
+#[test]
+fn open_outage_is_flushed_when_the_session_stops() {
+    let mut m = Metrics::default();
+    m.record(&SessionEvent::Connected, ms(400));
+    m.record(&SessionEvent::Reconnecting { attempt: 1, delay: Duration::ZERO }, ms(10_000));
+    m.record(&SessionEvent::Stopped(StopReason::AttemptsExhausted), ms(13_000));
+    assert_eq!(m.outages_ms, vec![3_000]);
+    assert_eq!(m.stop_reason.as_deref(), Some("AttemptsExhausted"));
+}

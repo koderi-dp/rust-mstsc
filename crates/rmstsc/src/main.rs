@@ -88,10 +88,10 @@ async fn run(args: Args, password: String) -> anyhow::Result<u8> {
             SessionEvent::Stopped(reason) => tracing::info!(?reason, "stopped"),
         }
     }
-    let reason = sup.await?;
-
+    // Write the metrics even if the supervisor task failed.
+    let joined = sup.await;
     if let Some(path) = &args.metrics {
         std::fs::write(path, serde_json::to_string_pretty(&metrics)?)?;
     }
-    Ok(exit_code(reason))
+    Ok(exit_code(joined?))
 }

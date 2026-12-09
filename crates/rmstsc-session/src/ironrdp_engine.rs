@@ -134,6 +134,16 @@ fn io_error_in_chain(error: &ConnectorError) -> Option<&std::io::Error> {
     None
 }
 
+/// A log-safe description of a connection failure: the static context, the error kind and, for
+/// I/O causes, only the `io::ErrorKind`. Source messages are left out because they could carry
+/// user-supplied data.
+pub(crate) fn describe_connect_error(error: &ConnectorError) -> String {
+    match io_error_in_chain(error) {
+        Some(io) => format!("{error} (io: {:?})", io.kind()),
+        None => error.to_string(),
+    }
+}
+
 /// Maps a connection-phase failure. Only clear network failures are `Network` (retryable);
 /// anything the server answered with or that is unknown is `Rejected`, which the controller
 /// stops on until a connection has succeeded once. Error text is never inspected beyond the
@@ -312,9 +322,18 @@ async fn drive(config: Config, events: mpsc::Sender<EngineEvent>, close: Cancell
                 None
             }
             RdpOutputEvent::ConnectionFailure(e) => {
-                break SessionEnd::ConnectFailed(classify_connect_error(&e));
+                let failure = classify_connect_error(&e);
+                tracing::warn!(error = %describe_connect_error(&e), ?failure, "connection attempt failed");
+                break SessionEnd::ConnectFailed(failure);
             }
-            RdpOutputEvent::Terminated(result) => break classify_termination(&result),
+            RdpOutputEvent::Terminated(result) => {
+                let end = classify_termination(&result);
+                match &result {
+                    Err(e) => tracing::warn!(error = %e, ?end, "session ended with an error"),
+                    Ok(reason) => tracing::info!(?reason, ?end, "session ended"),
+                }
+                break end;
+            }
             _ => None,
         };
         if let Some(ev) = forwarded
@@ -394,6 +413,16 @@ mod tests {
         assert_eq!(e.config.certificate_validation(), CertificateValidation::DangerouslyAcceptInvalidCertificate);
         assert!(e.config.connector().enable_tls);
         assert!(e.config.connector().enable_credssp);
+    }
+    #[test] fn error_descriptions_carry_kind_and_context_but_not_source_text() {
+        use ironrdp_connector::ConnectorErrorExt as _;
+        let e = ConnectorError::custom("TCP connect", std::io::Error::other("secret-sentinel"));
+        let text = describe_connect_error(&e);
+        assert!(text.contains("TCP connect"), "{text}");
+        assert!(text.contains("Other"), "{text}");
+        assert!(!text.contains("secret-sentinel"), "{text}");
+        let e = ConnectorError::new("CredSSP step", ConnectorErrorKind::AccessDenied);
+        assert!(describe_connect_error(&e).contains("access denied"));
     }
     #[test] fn logon_errors_are_classified() {
         use LogonErrorNotificationType as T;
