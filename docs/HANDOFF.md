@@ -57,20 +57,56 @@ Verify with `just check`, `just test`, `just e2e`.
 - The password is zeroed on drop; it is not removed from the process
   environment (that needs `unsafe`, which is forbidden).
 
+## ARM64 verification (done 2026-12-09)
+
+Run natively on a Snapdragon X2 Elite Extreme (X2E94100) laptop, Windows 11
+ARM64, toolchain `1.94.1-aarch64-pc-windows-msvc`, clang-cl 23.1.7 (winget
+`LLVM.LLVM`, native ARM64 build), MSVC from Visual Studio 2026 Community.
+
+| Command | Result |
+|---|---|
+| `just check` (x64 and ARM64 check, clippy `-D warnings`) | pass |
+| `just test` | pass, 70 tests |
+| `just e2e` | pass, 12 of 12, about 40 s; run three times, no flakes |
+| `cargo build --release -p rmstsc` | pass; PE machine `0xAA64` (native ARM64, not ARM64EC or x64) |
+
+No code changes were needed: nothing failed on ARM64. Fixed in docs: the
+README's scoop path held literal BEL and backspace bytes where `\apps` and
+`\bin` belonged; the README now names the x64 target, winget LLVM, and the
+WSL `bash` trap below.
+
+Machine notes for plans 2, 3 and 8 (reported, not used by code yet):
+
+- GPU: Qualcomm Adreno X2-90, driver 32.0.181.0 (2026-06-10), WDDM 3.2,
+  D3D feature level 12_2. Hardware-accelerated GPU scheduling is supported
+  but off.
+- DXVA decode modes reported by dxdiag: H.264 (`DXVA2_ModeH264_VLD_NoFGT`),
+  HEVC Main and Main10, VP9 profile 0 and 10-bit profile 2, AV1 profile 0.
+- Media Foundation decoders registered under `HKCR\MediaFoundation\Transforms`
+  are Microsoft's software-registered MFTs only, including the Microsoft H.264
+  decoder, which uses DXVA when given a D3D device manager. No vendor hardware
+  decoder MFT appears there. Codec packages: HEVC Video Extension 2.5.48
+  (ARM64) and VP9 Video Extensions are installed; the AV1 Video Extension is
+  not. Whether `MFTEnumEx` with `MFT_ENUM_FLAG_HARDWARE` returns a Qualcomm
+  hardware decoder was not checked (that needs code); plan 3 should check it
+  first.
+
 ## Not done, needs a person or hardware
 
 - No run against a real Windows host yet. The manual check is in `README.md`.
-- ARM64 is compile-checked only, end-to-end tests included. They cannot run on
-  an x64 machine; run `just e2e` on ARM64 hardware.
-- Nothing has run on Snapdragon hardware.
 
 ## Things that are easy to get wrong
 
 - IronRDP is pinned to commit `5f0c63d7db4e93ec759afaef003a968358e7eec2`.
   Never depend on a branch. Its source is in cargo's git checkout cache.
 - The TLS backend is IronRDP's `rustls` feature (aws-lc-rs). Building for ARM64
-  needs `clang-cl` on PATH (`scoop install llvm`); `just check` fails early
-  without it. Trust roots for strict validation: the current user's Windows
+  needs `clang-cl` on PATH (`winget install LLVM.LLVM` or `scoop install
+  llvm`); `just check` fails early without it.
+- The justfile runs `bash` from PATH. Where WSL is installed that resolves to
+  `C:\Windows\system32\bash.exe`, the Linux shell, and the recipes would not
+  use the Windows toolchain. Put `C:\Program Files\Git\bin` first on PATH.
+- `just check` needs both `x86_64-pc-windows-msvc` and
+  `aarch64-pc-windows-msvc` added to the pinned toolchain. Trust roots for strict validation: the current user's Windows
   `Root` store, through `rustls-native-certs`.
 - The test server and the client must use the same rustls crypto provider
   (aws-lc-rs). Enabling `ring` as well makes rustls panic on an ambiguous

@@ -1,13 +1,13 @@
 # rust-mstsc
 
-A headless Rust RDP client built on IronRDP's client engine. It survives link drops with backoff, falls back to a credential reconnect when the server's reconnect cookie is gone, and stops for the right reasons (wrong password, server logoff, attempts exhausted). It builds for x64 and ARM64 Windows; all tests compile for both targets; they can run only on the machine's own architecture, so the end-to-end fault-injection tests have not run on ARM64. See [docs/05-roadmap.md](docs/05-roadmap.md) for the plan.
+A headless Rust RDP client built on IronRDP's client engine. It survives link drops with backoff, falls back to a credential reconnect when the server's reconnect cookie is gone, and stops for the right reasons (wrong password, server logoff, attempts exhausted). It builds for x64 and ARM64 Windows; all tests compile for both targets; they run only on the machine's own architecture. All tests, end-to-end fault-injection tests included, have run and passed on both x64 and native ARM64 (Snapdragon X2 Elite). See [docs/05-roadmap.md](docs/05-roadmap.md) for the plan.
 
 ## Prerequisites
 
 - Rust 1.94.1, installed automatically through `rust-toolchain.toml` (rustup).
-- The ARM64 target for that toolchain: `rustup target add aarch64-pc-windows-msvc` (run inside the project).
-- LLVM with `clang-cl` on PATH, needed because the rustls crypto provider (`aws-lc-sys`) is built from C for ARM64: `scoop install llvm` (then add `%USERPROFILE%\scooppps\llvm\currentin` to PATH) or the Visual Studio "C++ Clang Compiler for Windows" component. `just check` stops early with a message if `clang-cl` is missing.
-- [`just`](https://github.com/casey/just) and a shell for it (Git Bash).
+- Both Windows targets for that toolchain, because `just check` checks both: `rustup target add aarch64-pc-windows-msvc x86_64-pc-windows-msvc` (run inside the project; the host's own target is already there).
+- LLVM with `clang-cl` on PATH, needed because the rustls crypto provider (`aws-lc-sys`) is built from C for ARM64: `winget install LLVM.LLVM` (installs the native build on ARM64; add `C:\Program Files\LLVM\bin` to PATH), `scoop install llvm` (then add `%USERPROFILE%\scoop\apps\llvm\current\bin` to PATH), or the Visual Studio "C++ Clang Compiler for Windows" component. `just check` stops early with a message if `clang-cl` is missing.
+- [`just`](https://github.com/casey/just) and a shell for it (Git Bash). The justfile runs `bash` from PATH; on a machine with WSL installed that is `C:\Windows\system32\bash.exe` (Linux), which cannot use the Windows toolchain. Put Git Bash first: `$env:PATH = "C:\Program Files\Git\bin;$env:PATH"`.
 
 ## Build
 
