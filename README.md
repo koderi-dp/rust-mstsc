@@ -12,7 +12,7 @@ just e2e     # end-to-end reconnect tests against the chaos proxy (x86_64 only: 
 
 ## Run
 
-The password is read only from the `RMSTSC_PASSWORD` environment variable. It is never a command-line option.
+The password is read only from the `RMSTSC_PASSWORD` environment variable. It is never a command-line option. The client keeps its own copy zeroed on drop, but the variable stays in the process environment (removing it needs `unsafe` in edition 2024, which the workspace forbids) and IronRDP keeps a copy in its configuration for the life of the session.
 
 ```powershell
 $env:RMSTSC_PASSWORD = '<password>'
@@ -29,6 +29,8 @@ Security options (both off by default; each logs a warning when used):
 - `--insecure-accept-any-certificate` skips certificate validation (needed for servers with self-signed certificates). The password can then be stolen by anyone on the network path.
 - `--allow-tls-only` also offers plain TLS security without NLA, for servers that do not support NLA. The password is then sent in the graphical login after the TLS handshake.
 
+Shutdown: Ctrl+C (or `--duration` expiring) asks the session to close and waits at most 5 s for the server to acknowledge. A second Ctrl+C does not force-quit; the process exits on its own after that bound.
+
 ## Exit codes
 
 | Code | Meaning |
@@ -37,7 +39,7 @@ Security options (both off by default; each logs a warning when used):
 | 1 | Engine construction or runtime error (invalid configuration, cannot start the runtime); the message is printed to stderr |
 | 2 | Authentication failed (not retried) |
 | 3 | Protocol negotiation failed, certificate rejected, or the server rejected the login without a clear authentication error (not retried before a first successful connection) |
-| 4 | Server closed the session |
+| 4 | Server ended the session deliberately (logoff, administrative disconnect, replaced by another connection, idle or session timeout, access or licensing denial, or a reason the client does not recognise). Recoverable server-side errors (out of memory, a crashed session component, server shutdown or reboot, RDP protocol errors) are retried like a lost link |
 | 5 | Reconnect attempts exhausted or outage too long |
 | 64 | `RMSTSC_PASSWORD` is not set |
 

@@ -17,6 +17,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
 
 use crate::engine::{Engine, EngineEvent, Frame, offer_frame};
 
@@ -29,12 +30,33 @@ const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// A connection attempt (TCP, TLS, NLA, capability exchange) that produces no event for this long is abandoned.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Holds a password. `Debug` and `Display` print `"***"`.
-pub struct Secret(String);
+/// What mstsc.exe reports about itself in the client info and core data. Servers and brokers log
+/// and sometimes filter on these, so a plausible value beats a placeholder. The build is the
+/// Windows 11 24H2 build number and the directory is the DLL that hosts mstsc's RDP client.
+const CLIENT_BUILD: u32 = 26100;
+const CLIENT_DIR: &str = r"C:\Windows\System32\mstscax.dll";
+/// Used when the local computer name is unavailable.
+const FALLBACK_CLIENT_NAME: &str = "rmstsc";
+/// The client name field of the protocol holds 15 characters plus a terminator.
+const CLIENT_NAME_MAX_CHARS: usize = 15;
+
+/// The client name sent to the server: the computer name (as mstsc does), shortened to fit the field.
+fn client_name_from(computer_name: Option<String>) -> String {
+    let name = computer_name.unwrap_or_default();
+    let name = name.trim();
+    if name.is_empty() {
+        FALLBACK_CLIENT_NAME.to_owned()
+    } else {
+        name.chars().take(CLIENT_NAME_MAX_CHARS).collect()
+    }
+}
+
+/// Holds a password; its memory is zeroed on drop. `Debug` and `Display` print `"***"`.
+pub struct Secret(Zeroizing<String>);
 
 impl Secret {
     pub fn new(s: String) -> Self {
-        Self(s)
+        Self(Zeroizing::new(s))
     }
     pub fn expose(&self) -> &str {
         &self.0
@@ -106,10 +128,10 @@ impl IronRdpEngine {
             .with_password(target.password.expose())
             .with_desktop_width(target.width)
             .with_desktop_height(target.height)
-            .with_client_build(1)
-            .with_client_dir(r"C:\")
+            .with_client_build(CLIENT_BUILD)
+            .with_client_dir(CLIENT_DIR)
             .with_platform(MajorPlatformType::WINDOWS)
-            .with_client_name("rmstsc")
+            .with_client_name(client_name_from(std::env::var("COMPUTERNAME").ok()))
             .with_graphics_pipeline(true)
             // Periodic synthetic input makes a dead TCP link fail on write instead of idling forever.
             .with_input_keepalive_interval(KEEPALIVE_INTERVAL)
@@ -614,5 +636,21 @@ mod tests {
             assert_eq!(classify_error_info(info), classify_disconnect_description(&info.description()), "code {code:#x}: {info:?}");
         }
         assert!(seen > 100, "expected the full set of Set Error Info codes, found {seen}");
+    }
+    #[test] fn secret_is_zeroized_on_drop() {
+        fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>(_: &T) {}
+        let s = Secret::new("hunter2".into());
+        assert_zeroize_on_drop(&s.0);
+    }
+    #[test] fn client_identity_looks_like_mstsc() {
+        assert_eq!(client_name_from(Some("WORKSTATION-01".into())), "WORKSTATION-01");
+        // The protocol field holds 15 characters.
+        assert_eq!(client_name_from(Some("A-VERY-LONG-COMPUTER-NAME".into())), "A-VERY-LONG-COM");
+        assert_eq!(client_name_from(Some("  ".into())), "rmstsc");
+        assert_eq!(client_name_from(None), "rmstsc");
+        let e = IronRdpEngine::new(&secure_target()).unwrap();
+        assert_eq!(e.config.connector().client_build, CLIENT_BUILD);
+        assert_eq!(e.config.connector().client_dir, CLIENT_DIR);
+        assert!(!e.config.connector().client_name.is_empty());
     }
 }
