@@ -19,6 +19,8 @@ anyhow = "1"
 num-traits = "0.2"
 zeroize = "1"
 sha2 = "0.10"
+# Same major version as IronRDP's input events use.
+smallvec = "1.15"
 
 # The test RDP server uses ironrdp-server's default rustls provider (aws-lc-rs) and rcgen's default
 # (aws-lc-rs) crypto, the same provider as the client; both need clang-cl on PATH on ARM64 Windows.
@@ -27,6 +29,7 @@ rmstsc-chaos = { path = "../rmstsc-chaos" }
 ironrdp-server = { workspace = true, features = ["helper"] }
 rcgen = { version = "0.14", features = ["pem"] }
 async-trait = "0.1"
+ironrdp-input.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]

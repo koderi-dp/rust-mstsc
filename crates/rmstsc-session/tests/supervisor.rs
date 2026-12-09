@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use rmstsc_resilience::{Backoff, ConnectFailure, Limits, ReconnectController, SessionEnd};
 use rmstsc_resilience::StopReason;
-use rmstsc_session::{Engine, EngineEvent, Frame, SessionEvent, Supervisor};
+use rmstsc_session::{Engine, EngineEvent, Frame, InputHandle, SessionEvent, SessionInput, Supervisor, input_channel};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -23,15 +23,33 @@ enum Step {
     WaitForClose,
 }
 
+/// Input received by the fake engine: (zero-based engine run, resize width used as a marker).
+type Received = Arc<Mutex<Vec<(u32, u16)>>>;
+
 struct ScriptedEngine {
     scripts: Arc<Mutex<VecDeque<Vec<Step>>>>,
     starts: Arc<AtomicU32>,
     answers: Arc<Mutex<Vec<bool>>>,
+    received: Received,
 }
 
 impl Engine for ScriptedEngine {
-    fn start(&self, events: mpsc::Sender<EngineEvent>, close: CancellationToken) -> JoinHandle<()> {
-        self.starts.fetch_add(1, Ordering::SeqCst);
+    fn start(
+        &self,
+        events: mpsc::Sender<EngineEvent>,
+        mut input: mpsc::Receiver<SessionInput>,
+        close: CancellationToken,
+    ) -> JoinHandle<()> {
+        let run = self.starts.fetch_add(1, Ordering::SeqCst);
+        let received = self.received.clone();
+        tokio::spawn(async move {
+            while let Some(i) = input.recv().await {
+                if let SessionInput::Resize { width, .. } = i {
+                    #[allow(clippy::unwrap_used)]
+                    received.lock().unwrap().push((run, width));
+                }
+            }
+        });
         #[allow(clippy::unwrap_used)]
         let script = self.scripts.lock().unwrap().pop_front().unwrap_or_default();
         let answers = self.answers.clone();
@@ -75,6 +93,8 @@ impl Engine for ScriptedEngine {
 struct Harness {
     starts: Arc<AtomicU32>,
     answers: Arc<Mutex<Vec<bool>>>,
+    received: Received,
+    input: InputHandle,
     close: CancellationToken,
     rx: mpsc::Receiver<SessionEvent>,
     task: tokio::task::JoinHandle<StopReason>,
@@ -87,26 +107,60 @@ fn setup(scripts: Vec<Vec<Step>>) -> Harness {
 fn setup_with(backoff: Backoff, scripts: Vec<Vec<Step>>) -> Harness {
     let starts = Arc::new(AtomicU32::new(0));
     let answers = Arc::new(Mutex::new(Vec::new()));
+    let received = Arc::new(Mutex::new(Vec::new()));
     let engine = ScriptedEngine {
         scripts: Arc::new(Mutex::new(scripts.into())),
         starts: starts.clone(),
         answers: answers.clone(),
+        received: received.clone(),
     };
-    let sup = Supervisor::new(engine, ReconnectController::new(backoff, Limits::default()));
+    let (input, source) = input_channel(16);
+    let sup = Supervisor::new(engine, ReconnectController::new(backoff, Limits::default())).with_input(source);
     let (tx, rx) = mpsc::channel(64);
     let close = CancellationToken::new();
     let task = tokio::spawn(sup.run(tx, close.clone()));
-    Harness { starts, answers, close, rx, task }
+    Harness { starts, answers, received, input, close, rx, task }
 }
 
+/// Labels for the control events. `InputReset` is left out here (tests about it use `label_all`),
+/// so the plan 1 sequences stay as they were.
 fn label(e: &SessionEvent) -> Option<String> {
+    match e {
+        SessionEvent::InputReset => None,
+        other => label_all(other),
+    }
+}
+
+fn label_all(e: &SessionEvent) -> Option<String> {
     Some(match e {
         SessionEvent::Connecting { attempt } => format!("connecting:{attempt}"),
         SessionEvent::Connected => "connected".into(),
+        SessionEvent::InputReset => "input_reset".into(),
         SessionEvent::Reconnecting { attempt, .. } => format!("reconnecting:{attempt}"),
         SessionEvent::Frame(_) => return None,
         SessionEvent::Stopped(r) => format!("stopped:{r:?}"),
     })
+}
+
+fn resize(width: u16) -> SessionInput {
+    SessionInput::Resize { width, height: 600, scale_factor: 100 }
+}
+
+/// Waits for the next event whose `label_all` equals `want`.
+async fn next_labelled(h: &mut Harness, want: &str) {
+    while let Some(e) = h.rx.recv().await {
+        if label_all(&e).as_deref() == Some(want) {
+            return;
+        }
+    }
+    panic!("event stream ended before {want}");
+}
+
+/// Lets spawned tasks run (the fake engine forwards input on its own task).
+async fn settle() {
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
 }
 
 /// Collects labels until the channel closes. Cancels `close` after the
@@ -251,6 +305,97 @@ async fn close_during_prompt_wait_answers_false() {
     let last = labels.last().unwrap();
     assert_eq!(last, "stopped:UserClosed");
     assert_eq!(h.starts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn input_reaches_the_current_engine_run() {
+    let mut h = setup(vec![vec![Step::Connected, Step::WaitForClose]]);
+    next_labelled(&mut h, "connected").await;
+    assert!(h.input.send(resize(1)));
+    settle().await;
+    h.close.cancel();
+    collect(&mut h, None).await;
+    #[allow(clippy::unwrap_used)]
+    let received = h.received.lock().unwrap().clone();
+    assert_eq!(received, [(0, 1)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn input_while_disconnected_is_discarded() {
+    // Input sent before the first connection and during the backoff after a drop must never be
+    // replayed into a session: stale keystrokes would type into whatever has focus remotely.
+    let mut h = setup(vec![
+        vec![Step::Wait(s(1)), Step::Connected, Step::Wait(s(60)), Step::Ended(SessionEnd::TransportLost)],
+        vec![Step::Wait(s(1)), Step::Connected, Step::WaitForClose],
+    ]);
+    assert!(h.input.send(resize(1))); // before the first connection
+    next_labelled(&mut h, "connected").await;
+    next_labelled(&mut h, "reconnecting:1").await;
+    assert!(h.input.send(resize(2))); // during the backoff
+    next_labelled(&mut h, "connected").await;
+    assert!(h.input.send(resize(3))); // connected again
+    settle().await;
+    h.close.cancel();
+    collect(&mut h, None).await;
+    #[allow(clippy::unwrap_used)]
+    let received = h.received.lock().unwrap().clone();
+    assert_eq!(received, [(1, 3)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn input_while_a_reconnect_prompt_waits_is_discarded() {
+    // After the prompt is answered the engine needs 5 s to resume with the cookie; the link is down
+    // for that whole time.
+    let mut h = setup(vec![vec![
+        Step::Connected,
+        Step::Wait(s(60)),
+        Step::Prompt(1),
+        Step::Wait(s(5)),
+        Step::Reconnected,
+        Step::WaitForClose,
+    ]]);
+    next_labelled(&mut h, "connected").await;
+    next_labelled(&mut h, "reconnecting:1").await;
+    assert!(h.input.send(resize(2))); // the link is down while the cookie reconnect runs
+    next_labelled(&mut h, "connected").await;
+    assert!(h.input.send(resize(3)));
+    settle().await;
+    h.close.cancel();
+    collect(&mut h, None).await;
+    #[allow(clippy::unwrap_used)]
+    let received = h.received.lock().unwrap().clone();
+    assert_eq!(received, [(0, 3)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn input_releases_all_keys_after_reconnect() {
+    // Every connection, including a cookie reconnect inside one engine run, is preceded by
+    // InputReset, so the window clears its held keys and buttons before sending new input.
+    let mut h = setup(vec![
+        vec![Step::Connected, Step::Wait(s(60)), Step::Prompt(1), Step::Reconnected, Step::Wait(s(60)),
+             Step::Ended(SessionEnd::TransportLost)],
+        vec![Step::Connected, Step::WaitForClose],
+    ]);
+    let mut labels = Vec::new();
+    while let Some(e) = h.rx.recv().await {
+        if let Some(l) = label_all(&e) {
+            let third_connect = l == "connected" && labels.iter().filter(|x| *x == "connected").count() == 2;
+            labels.push(l);
+            if third_connect {
+                h.close.cancel();
+            }
+        }
+    }
+    assert_eq!(
+        labels,
+        [
+            "connecting:0", "input_reset", "connected",
+            "reconnecting:1", "input_reset", "connected",
+            // The cookie session was stable for 60 s, so the attempt count starts over.
+            "reconnecting:1", "connecting:1", "input_reset", "connected",
+            "stopped:UserClosed",
+        ]
+    );
 }
 
 #[tokio::test(start_paused = true)]

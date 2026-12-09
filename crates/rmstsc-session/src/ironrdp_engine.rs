@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use ironrdp_client::config::{Config, ConfigBuilder, Destination};
 use ironrdp_client::output_channel::output_channel;
-use ironrdp_client::rdp::{AutoReconnectDecision, RdpClient, RdpOutputEvent};
+use ironrdp_client::rdp::{AutoReconnectDecision, RdpClient, RdpInputEvent, RdpOutputEvent};
 use ironrdp_connector::{ConnectorError, ConnectorErrorKind};
 use ironrdp_tls::CertificateValidation;
 use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use crate::engine::{Engine, EngineEvent, Frame, offer_frame};
+use crate::input::SessionInput;
 
 /// IronRDP's own cookie-reconnect budget; our supervisor applies the real policy
 /// on every prompt, so this only bounds IronRDP's internal counter.
@@ -288,7 +289,12 @@ pub(crate) fn classify_termination(result: &Result<GracefulDisconnectReason, imp
 }
 
 impl Engine for IronRdpEngine {
-    fn start(&self, events: mpsc::Sender<EngineEvent>, close: CancellationToken) -> JoinHandle<()> {
+    fn start(
+        &self,
+        events: mpsc::Sender<EngineEvent>,
+        input: mpsc::Receiver<SessionInput>,
+        close: CancellationToken,
+    ) -> JoinHandle<()> {
         let config = self.config.clone();
         let silence_timeout = self.silence_timeout;
         let (done_tx, done_rx) = oneshot::channel::<()>();
@@ -299,7 +305,7 @@ impl Engine for IronRdpEngine {
             match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                 Ok(rt) => {
                     let local = tokio::task::LocalSet::new();
-                    local.block_on(&rt, drive(config, silence_timeout, thread_events, close));
+                    local.block_on(&rt, drive(config, silence_timeout, thread_events, input, close));
                 }
                 Err(e) => {
                     tracing::error!("cannot build runtime for IronRDP engine: {e}");
@@ -368,9 +374,25 @@ pub(crate) fn map_output_event(event: RdpOutputEvent) -> Action {
     }
 }
 
-/// Runs one IronRDP client to completion, translating its output events.
+/// Translates one input item for IronRDP.
+pub(crate) fn map_input(input: SessionInput) -> RdpInputEvent {
+    match input {
+        SessionInput::FastPath(events) => RdpInputEvent::FastPath(events),
+        SessionInput::Resize { width, height, scale_factor } => {
+            RdpInputEvent::Resize { width, height, scale_factor, physical_size: None }
+        }
+    }
+}
+
+/// Runs one IronRDP client to completion, translating its output events and forwarding input.
 /// Must be called inside a `LocalSet`.
-async fn drive(config: Config, silence_timeout: Option<Duration>, events: mpsc::Sender<EngineEvent>, close: CancellationToken) {
+async fn drive(
+    config: Config,
+    silence_timeout: Option<Duration>,
+    events: mpsc::Sender<EngineEvent>,
+    mut input_rx: mpsc::Receiver<SessionInput>,
+    close: CancellationToken,
+) {
     let (out_tx, mut out_rx) = output_channel(64);
     let client = RdpClient::new(config, out_tx).with_auto_reconnect(IRONRDP_RECONNECT_ATTEMPTS);
     let input = client.input_sender();
@@ -391,6 +413,13 @@ async fn drive(config: Config, silence_timeout: Option<Duration>, events: mpsc::
             () = close.cancelled(), if !close_sent => {
                 input.request_close();
                 close_sent = true;
+                continue;
+            }
+            Some(item) = input_rx.recv(), if !close_sent => {
+                // Input is not a sign of life from the server, so the deadline is left alone.
+                if input.try_send(map_input(item)).is_err() {
+                    tracing::debug!("IronRDP input queue full or closed; input dropped");
+                }
                 continue;
             }
             Some(()) = answered_rx.recv() => {
@@ -483,6 +512,20 @@ mod tests {
                          password: s, width: 800, height: 600,
                          accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, silence_timeout: None };
         assert!(!format!("{t:?}").contains("hunter2"));
+    }
+    #[test] fn input_is_mapped_to_ironrdp_events() {
+        let resize = map_input(SessionInput::Resize { width: 1920, height: 1080, scale_factor: 150 });
+        assert!(matches!(
+            resize,
+            RdpInputEvent::Resize { width: 1920, height: 1080, scale_factor: 150, physical_size: None }
+        ));
+        let mut db = ironrdp_input::Database::new();
+        let events = db.apply([ironrdp_input::Operation::KeyPressed(ironrdp_input::Scancode::from_u8(false, 0x1E))]);
+        let expected = events.clone();
+        let RdpInputEvent::FastPath(sent) = map_input(SessionInput::FastPath(events)) else {
+            panic!("fast-path input must stay fast-path input");
+        };
+        assert_eq!(sent, expected);
     }
     #[test] fn connect_errors_are_classified() {
         use ironrdp_connector::ConnectorErrorKind as K;

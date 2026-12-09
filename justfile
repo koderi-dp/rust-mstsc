@@ -27,7 +27,7 @@ test:
     cargo test -p rmstsc-session --lib --test supervisor
 
 e2e:
-    cargo test -p rmstsc-session --test e2e_reconnect -- --test-threads=1
+    cargo test -p rmstsc-session --test e2e_reconnect --test e2e_input -- --test-threads=1
 
 # Run the windowed client, for example: just gui <host> --user <name>
 gui *args:

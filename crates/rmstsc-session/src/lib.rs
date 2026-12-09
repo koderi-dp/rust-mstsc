@@ -1,7 +1,9 @@
 mod engine;
+mod input;
 mod supervisor;
 
 pub use engine::{Engine, EngineEvent, Frame};
+pub use input::{InputHandle, InputSource, SessionInput, input_channel};
 pub use supervisor::{SessionEvent, Supervisor};
 mod ironrdp_engine;
 mod pinning;

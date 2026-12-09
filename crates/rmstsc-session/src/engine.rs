@@ -1,4 +1,6 @@
 use rmstsc_resilience::SessionEnd;
+
+use crate::input::SessionInput;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -25,9 +27,15 @@ pub enum EngineEvent {
 
 /// One call = one connection attempt (plus any cookie reconnects the engine
 /// performs itself). The task ends after sending `Ended`. Cancelling `close`
-/// must make it send `Ended(SessionEnd::UserClosed)` promptly.
+/// must make it send `Ended(SessionEnd::UserClosed)` promptly. `input` carries the
+/// window's input for this run only; the supervisor sends on it only while connected.
 pub trait Engine: Send + Sync + 'static {
-    fn start(&self, events: mpsc::Sender<EngineEvent>, close: CancellationToken) -> JoinHandle<()>;
+    fn start(
+        &self,
+        events: mpsc::Sender<EngineEvent>,
+        input: mpsc::Receiver<SessionInput>,
+        close: CancellationToken,
+    ) -> JoinHandle<()>;
 }
 
 /// Slots kept free in a channel so control events always fit even when frames flood it.
