@@ -87,7 +87,7 @@ async fn run(args: Args, password: String) -> anyhow::Result<u8> {
         metrics.record(&event, start.elapsed());
         match &event {
             // The headless client sends no input, so there is no input state to reset.
-            SessionEvent::Frame(_) | SessionEvent::InputReset => {}
+            SessionEvent::FrameReady | SessionEvent::InputReset => {}
             SessionEvent::Connecting { attempt } => tracing::info!(attempt, "connecting"),
             SessionEvent::Connected => tracing::info!("connected"),
             SessionEvent::Reconnecting { attempt, delay } => {

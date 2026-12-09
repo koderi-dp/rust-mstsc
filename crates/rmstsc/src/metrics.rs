@@ -40,7 +40,7 @@ impl Metrics {
                     self.outage_started.get_or_insert(elapsed_since_start);
                 }
             }
-            SessionEvent::Frame(_) => self.frames += 1,
+            SessionEvent::FrameReady => self.frames += 1,
             SessionEvent::Stopped(reason) => {
                 self.stop_reason = Some(format!("{reason:?}"));
                 // An outage still open at the end counts up to the stop.

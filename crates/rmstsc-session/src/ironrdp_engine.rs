@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use ironrdp_client::config::{Config, ConfigBuilder, Destination};
 use ironrdp_client::output_channel::output_channel;
-use ironrdp_client::rdp::{AutoReconnectDecision, RdpClient, RdpInputEvent, RdpOutputEvent};
+use ironrdp_client::rdp::{AutoReconnectDecision, DesktopUpdate, RdpClient, RdpInputEvent, RdpOutputEvent};
+use ironrdp_pdu::geometry::InclusiveRectangle;
 use ironrdp_connector::{ConnectorError, ConnectorErrorKind};
 use ironrdp_tls::CertificateValidation;
 use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
@@ -19,7 +20,8 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
-use crate::engine::{Engine, EngineEvent, Frame, offer_frame};
+use crate::engine::{Engine, EngineEvent, offer_frame};
+use crate::framebuffer::SharedFramebuffer;
 use crate::input::SessionInput;
 
 /// IronRDP's own cookie-reconnect budget; our supervisor applies the real policy
@@ -108,6 +110,8 @@ pub struct Target {
 pub struct IronRdpEngine {
     config: Config,
     silence_timeout: Option<Duration>,
+    /// Shared with the window and kept across engine runs, so the picture survives reconnects.
+    framebuffer: SharedFramebuffer,
 }
 
 impl IronRdpEngine {
@@ -153,7 +157,17 @@ impl IronRdpEngine {
         if validation == CertificateValidation::Strict {
             builder = builder.with_certificate_validation_callback(crate::pinning::validation_callback(target.pinned_cert_sha256));
         }
-        Ok(Self { config: builder.build()?, silence_timeout: target.silence_timeout })
+        Ok(Self {
+            config: builder.build()?,
+            silence_timeout: target.silence_timeout,
+            framebuffer: SharedFramebuffer::new(),
+        })
+    }
+
+    /// The framebuffer every engine run draws into. Clone it before handing the engine to the
+    /// supervisor; `SessionEvent::FrameReady` says when to read it.
+    pub fn framebuffer(&self) -> SharedFramebuffer {
+        self.framebuffer.clone()
     }
 }
 
@@ -297,6 +311,7 @@ impl Engine for IronRdpEngine {
     ) -> JoinHandle<()> {
         let config = self.config.clone();
         let silence_timeout = self.silence_timeout;
+        let framebuffer = self.framebuffer.clone();
         let (done_tx, done_rx) = oneshot::channel::<()>();
         // `RdpClient::run` is not `Send`, so each run lives on its own thread with a
         // current-thread runtime and a `LocalSet`.
@@ -305,7 +320,7 @@ impl Engine for IronRdpEngine {
             match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                 Ok(rt) => {
                     let local = tokio::task::LocalSet::new();
-                    local.block_on(&rt, drive(config, silence_timeout, thread_events, input, close));
+                    local.block_on(&rt, drive(config, silence_timeout, framebuffer, thread_events, input, close));
                 }
                 Err(e) => {
                     tracing::error!("cannot build runtime for IronRDP engine: {e}");
@@ -332,7 +347,8 @@ pub(crate) enum Action {
     Ignore,
     Connected,
     Reconnected,
-    Frame(Frame),
+    /// A changed part of the remote desktop, to apply to the framebuffer.
+    Update(DesktopUpdate),
     /// IronRDP asks whether to resume with the reconnect cookie; `response` carries our answer back.
     Prompt { attempt: u32, response: oneshot::Sender<AutoReconnectDecision> },
     /// The engine run is over.
@@ -344,9 +360,16 @@ pub(crate) fn map_output_event(event: RdpOutputEvent) -> Action {
     match event {
         RdpOutputEvent::Connected => Action::Connected,
         RdpOutputEvent::AutoReconnected => Action::Reconnected,
+        // The client is built with desktop updates, so full images should not come; if one does, it
+        // is an update covering the whole desktop.
         RdpOutputEvent::Image { buffer, width, height } => {
-            Action::Frame(Frame { width: width.get(), height: height.get(), pixels: buffer })
+            let whole = InclusiveRectangle { left: 0, top: 0, right: width.get() - 1, bottom: height.get() - 1 };
+            match DesktopUpdate::new(buffer, width, height, whole) {
+                Some(update) => Action::Update(update),
+                None => Action::Ignore,
+            }
         }
+        RdpOutputEvent::DesktopUpdate(update) => Action::Update(update),
         RdpOutputEvent::AutoReconnecting { response, attempt, .. } => Action::Prompt { attempt, response },
         RdpOutputEvent::LogonError(info) => {
             // Only the type is logged; the notification data can contain user details.
@@ -389,12 +412,17 @@ pub(crate) fn map_input(input: SessionInput) -> RdpInputEvent {
 async fn drive(
     config: Config,
     silence_timeout: Option<Duration>,
+    framebuffer: SharedFramebuffer,
     events: mpsc::Sender<EngineEvent>,
     mut input_rx: mpsc::Receiver<SessionInput>,
     close: CancellationToken,
 ) {
     let (out_tx, mut out_rx) = output_channel(64);
-    let client = RdpClient::new(config, out_tx).with_auto_reconnect(IRONRDP_RECONNECT_ATTEMPTS);
+    // Desktop updates carry only the changed region, which the framebuffer accumulates; full-image
+    // events would copy the whole desktop for every change.
+    let client = RdpClient::new(config, out_tx)
+        .with_auto_reconnect(IRONRDP_RECONNECT_ATTEMPTS)
+        .with_desktop_updates();
     let input = client.input_sender();
     let run = tokio::task::spawn_local(client.run());
     let mut close_sent = false;
@@ -461,9 +489,11 @@ async fn drive(
                 Some(EngineEvent::Connected)
             }
             Action::Reconnected => Some(EngineEvent::Reconnected),
-            Action::Frame(frame) => {
-                // Droppable: control events must never queue behind frames.
-                offer_frame(&events, EngineEvent::Frame(frame));
+            Action::Update(update) => {
+                // Never dropped: the framebuffer keeps every region. Only the notification is
+                // droppable, so control events never queue behind frames.
+                framebuffer.apply(&update);
+                offer_frame(&events, EngineEvent::FrameReady);
                 if events.is_closed() {
                     run.abort();
                     return;
@@ -649,7 +679,18 @@ mod tests {
             width: core::num::NonZeroU16::new(3).unwrap(),
             height: core::num::NonZeroU16::new(2).unwrap(),
         };
-        assert!(matches!(map_output_event(image), Action::Frame(f) if (f.width, f.height, f.pixels.len()) == (3, 2, 6)));
+        assert!(matches!(
+            map_output_event(image),
+            Action::Update(u) if (u.width().get(), u.height().get(), u.buffer().len()) == (3, 2, 6)
+                && u.region() == InclusiveRectangle { left: 0, top: 0, right: 2, bottom: 1 }
+        ));
+        let region = InclusiveRectangle { left: 1, top: 0, right: 1, bottom: 1 };
+        let update = DesktopUpdate::new(vec![7, 8], core::num::NonZeroU16::new(3).unwrap(),
+                                        core::num::NonZeroU16::new(2).unwrap(), region.clone()).unwrap();
+        assert!(matches!(
+            map_output_event(RdpOutputEvent::DesktopUpdate(update)),
+            Action::Update(u) if u.region() == region && u.buffer() == [7, 8]
+        ));
         let (tx, _rx) = oneshot::channel();
         let prompt = RdpOutputEvent::AutoReconnecting { disconnect_reason: 0, attempt: 2, maximum_attempts: 20, response: tx };
         assert!(matches!(map_output_event(prompt), Action::Prompt { attempt: 2, .. }));

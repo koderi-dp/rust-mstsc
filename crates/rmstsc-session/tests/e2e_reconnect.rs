@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 struct Rig {
     _server: support::TestServer,
     proxy: ChaosProxy,
+    framebuffer: rmstsc_session::SharedFramebuffer,
     rx: mpsc::Receiver<SessionEvent>,
     close: CancellationToken,
     task: tokio::task::JoinHandle<StopReason>,
@@ -33,11 +34,12 @@ async fn rig_on(server: support::TestServer, password: &str, tweak: impl FnOnce(
     let mut target = support::target(proxy.addr(), password);
     tweak(&mut target);
     let engine = IronRdpEngine::new(&target).unwrap();
+    let framebuffer = engine.framebuffer();
     let (tx, rx) = mpsc::channel(256);
     let close = CancellationToken::new();
     let supervisor = Supervisor::new(engine, ReconnectController::new(Backoff::default(), Limits::default()));
     let task = tokio::spawn(supervisor.run(tx, close.clone()));
-    Rig { _server: server, proxy, rx, close, task }
+    Rig { _server: server, proxy, framebuffer, rx, close, task }
 }
 
 /// Consumes events until `pred` matches one; returns it.
@@ -50,6 +52,11 @@ async fn wait_for(rx: &mut mpsc::Receiver<SessionEvent>, pred: impl Fn(&SessionE
     panic!("event stream ended before the expected event");
 }
 
+/// The largest per-channel difference between two `0x00RRGGBB` pixels.
+fn channel_distance(a: u32, b: u32) -> u32 {
+    (0..3).map(|i| ((a >> (8 * i)) & 0xFF).abs_diff((b >> (8 * i)) & 0xFF)).max().unwrap_or(0)
+}
+
 async fn limit<F: std::future::Future>(f: F) -> F::Output {
     timeout(Duration::from_secs(60), f).await.expect("test timed out")
 }
@@ -59,10 +66,21 @@ async fn connects_and_receives_a_frame() {
     limit(async {
         let mut r = rig("pass").await;
         wait_for(&mut r.rx, |e| matches!(e, SessionEvent::Connected)).await;
-        let SessionEvent::Frame(f) = wait_for(&mut r.rx, |e| matches!(e, SessionEvent::Frame(_))).await else {
-            unreachable!()
-        };
-        assert_eq!((f.width, f.height), (800, 600));
+        wait_for(&mut r.rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+        // The test server paints its whole 800x600 desktop in one colour, sent as BGRA bytes
+        // 80 40 20 FF, which is 0x00204080 in IronRDP's 0x00RRGGBB form. It encodes with RemoteFX,
+        // which is lossy: measured 2026-12-10, 99.7% of pixels are within 2 of the colour per
+        // channel and a few tile-edge pixels stray further. A black or wrong picture fails this.
+        let (size, close_enough, dirty) = r
+            .framebuffer
+            .take_dirty(|s| {
+                let near = s.pixels.iter().filter(|p| channel_distance(**p, 0x0020_4080) <= 4).count();
+                ((s.width, s.height), near * 100 >= s.pixels.len() * 99, s.dirty)
+            })
+            .expect("FrameReady without a changed framebuffer");
+        assert_eq!(size, (800, 600));
+        assert!(close_enough, "framebuffer does not hold the server's picture");
+        assert_eq!(dirty, rmstsc_session::Rect { x: 0, y: 0, width: 800, height: 600 });
         r.close.cancel();
     })
     .await;
@@ -73,7 +91,7 @@ async fn recovers_after_connection_is_killed() {
     limit(async {
         let mut r = rig("pass").await;
         wait_for(&mut r.rx, |e| matches!(e, SessionEvent::Connected)).await;
-        wait_for(&mut r.rx, |e| matches!(e, SessionEvent::Frame(_))).await;
+        wait_for(&mut r.rx, |e| matches!(e, SessionEvent::FrameReady)).await;
         r.proxy.kill_connections();
         wait_for(&mut r.rx, |e| matches!(e, SessionEvent::Reconnecting { .. })).await;
         timeout(
@@ -159,7 +177,7 @@ async fn pinned_self_signed_certificate_is_accepted() {
         })
         .await;
         wait_for(&mut r.rx, |e| matches!(e, SessionEvent::Connected)).await;
-        wait_for(&mut r.rx, |e| matches!(e, SessionEvent::Frame(_))).await;
+        wait_for(&mut r.rx, |e| matches!(e, SessionEvent::FrameReady)).await;
         r.close.cancel();
     })
     .await;
@@ -202,7 +220,7 @@ async fn recovers_after_link_goes_silent() {
         // The silence watchdog is opt-in; this is a link that really does drop silently.
         let mut r = rig_with("pass", |t| t.silence_timeout = Some(Duration::from_secs(5))).await;
         wait_for(&mut r.rx, |e| matches!(e, SessionEvent::Connected)).await;
-        wait_for(&mut r.rx, |e| matches!(e, SessionEvent::Frame(_))).await;
+        wait_for(&mut r.rx, |e| matches!(e, SessionEvent::FrameReady)).await;
         // The link keeps accepting bytes but nothing reaches either side: no error ever surfaces
         // from the socket, so only the client's own liveness check can notice.
         r.proxy.set_blackhole(true);
@@ -232,7 +250,7 @@ async fn idle_session_is_not_reconnected() {
         let server = support::spawn_static_test_server().await.unwrap();
         let mut r = rig_on(server, "pass", |_| {}).await;
         wait_for(&mut r.rx, |e| matches!(e, SessionEvent::Connected)).await;
-        wait_for(&mut r.rx, |e| matches!(e, SessionEvent::Frame(_))).await;
+        wait_for(&mut r.rx, |e| matches!(e, SessionEvent::FrameReady)).await;
         let quiet = timeout(Duration::from_secs(25), async {
             while let Some(ev) = r.rx.recv().await {
                 match ev {
@@ -256,7 +274,7 @@ async fn recovers_via_reconnect_cookie() {
         let server = support::spawn_cookie_test_server().await.unwrap();
         let mut r = rig_on(server, "pass", |_| {}).await;
         wait_for(&mut r.rx, |e| matches!(e, SessionEvent::Connected)).await;
-        wait_for(&mut r.rx, |e| matches!(e, SessionEvent::Frame(_))).await;
+        wait_for(&mut r.rx, |e| matches!(e, SessionEvent::FrameReady)).await;
         // Give the server time to deliver the cookie (it is sent with the logon notification).
         tokio::time::sleep(Duration::from_secs(1)).await;
         r.proxy.kill_connections();

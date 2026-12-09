@@ -26,7 +26,10 @@ smallvec = "1.15"
 # (aws-lc-rs) crypto, the same provider as the client; both need clang-cl on PATH on ARM64 Windows.
 [dev-dependencies]
 rmstsc-chaos = { path = "../rmstsc-chaos" }
-ironrdp-server = { workspace = true, features = ["helper"] }
+# Without its default `qoi`/`qoiz` features: QOIZ is IronRDP's own codec, which Cargo feature
+# unification would make the client advertise in tests although it cannot decode it, so the test
+# server's picture never arrived. Real Windows servers do not use QOI.
+ironrdp-server = { workspace = true, default-features = false, features = ["helper", "rayon", "rustls-aws-lc-rs"] }
 rcgen = { version = "0.14", features = ["pem"] }
 async-trait = "0.1"
 ironrdp-input.workspace = true

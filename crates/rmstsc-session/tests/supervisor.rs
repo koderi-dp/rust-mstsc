@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use rmstsc_resilience::{Backoff, ConnectFailure, Limits, ReconnectController, SessionEnd};
 use rmstsc_resilience::StopReason;
-use rmstsc_session::{Engine, EngineEvent, Frame, InputHandle, SessionEvent, SessionInput, Supervisor, input_channel};
+use rmstsc_session::{Engine, EngineEvent, InputHandle, SessionEvent, SessionInput, Supervisor, input_channel};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -60,9 +60,8 @@ impl Engine for ScriptedEngine {
                     Step::Reconnected => drop(events.send(EngineEvent::Reconnected).await),
                     Step::Frames(n) => {
                         for _ in 0..n {
-                            let frame = Frame { width: 1, height: 1, pixels: vec![0] };
-                            // Frames are droppable: a full channel must not stall the engine.
-                            drop(events.try_send(EngineEvent::Frame(frame)));
+                            // Frame notifications are droppable: a full channel must not stall the engine.
+                            drop(events.try_send(EngineEvent::FrameReady));
                             tokio::task::yield_now().await;
                         }
                     }
@@ -137,7 +136,7 @@ fn label_all(e: &SessionEvent) -> Option<String> {
         SessionEvent::Connected => "connected".into(),
         SessionEvent::InputReset => "input_reset".into(),
         SessionEvent::Reconnecting { attempt, .. } => format!("reconnecting:{attempt}"),
-        SessionEvent::Frame(_) => return None,
+        SessionEvent::FrameReady => return None,
         SessionEvent::Stopped(r) => format!("stopped:{r:?}"),
     })
 }

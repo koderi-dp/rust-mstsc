@@ -5,7 +5,7 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::engine::{Engine, EngineEvent, Frame, offer_frame};
+use crate::engine::{Engine, EngineEvent, offer_frame};
 use crate::input::{InputSource, SessionInput, input_channel};
 
 /// IronRDP adds its own fixed one-second delay after we answer a reconnect prompt.
@@ -26,7 +26,9 @@ pub enum SessionEvent {
     InputReset,
     Connected,
     Reconnecting { attempt: u32, delay: Duration },
-    Frame(Frame),
+    /// The framebuffer changed; read it with `SharedFramebuffer::take_dirty`. Notifications are
+    /// dropped when the consumer is slow, which loses nothing.
+    FrameReady,
     Stopped(StopReason),
 }
 
@@ -105,9 +107,9 @@ impl<E: Engine> Supervisor<E> {
                         drop(out.send(SessionEvent::Connected).await);
                         connected = true;
                     }
-                    Some(EngineEvent::Frame(f)) => {
+                    Some(EngineEvent::FrameReady) => {
                         // Droppable: never let a slow consumer delay control events.
-                        offer_frame(out, SessionEvent::Frame(f));
+                        offer_frame(out, SessionEvent::FrameReady);
                     }
                     Some(EngineEvent::ReconnectPrompt { attempt, respond }) => {
                         // The link is down until the engine reports `Reconnected`.

@@ -15,7 +15,7 @@ ironrdp-connector = { git = "https://github.com/Devolutions/IronRDP", rev = "5f0
 ironrdp-session = { git = "https://github.com/Devolutions/IronRDP", rev = "5f0c63d7db4e93ec759afaef003a968358e7eec2" }
 ironrdp-pdu = { git = "https://github.com/Devolutions/IronRDP", rev = "5f0c63d7db4e93ec759afaef003a968358e7eec2" }
 ironrdp-tls = { git = "https://github.com/Devolutions/IronRDP", rev = "5f0c63d7db4e93ec759afaef003a968358e7eec2" }
-ironrdp-server = { git = "https://github.com/Devolutions/IronRDP", rev = "5f0c63d7db4e93ec759afaef003a968358e7eec2" }
+ironrdp-server = { git = "https://github.com/Devolutions/IronRDP", rev = "5f0c63d7db4e93ec759afaef003a968358e7eec2", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
 tokio-util = "0.7"
 tracing = "0.1"
