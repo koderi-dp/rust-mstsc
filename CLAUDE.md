@@ -2,8 +2,10 @@
 
 A Rust replacement for the Windows Remote Desktop client (`mstsc`), and later
 the server, built on IronRDP. Priorities: resistance to disconnects, then
-stability and speed. The client is portable: Windows (x64 and ARM64), Linux
-and macOS; macOS is built and tested only on GitHub Actions. Hardware
+stability and speed. The client is portable. Windows (x64 and ARM64) is the
+focus and is verified by hand; Linux is built and tested in CI and gets its
+features after the Windows work; macOS comes later, built and tested only on
+GitHub Actions. Hardware
 targets NVIDIA, Intel and Snapdragon. The server is Windows-only. Stack and per-platform
 decode: see "Platforms" in `docs/05-roadmap.md`.
 
@@ -39,8 +41,11 @@ just e2e     # end-to-end reconnect tests (host architecture only)
 ## Rules
 
 - A wrong password must never be retried; retries can lock the account.
-- The password comes only from `RMSTSC_PASSWORD` and must never reach
-  arguments, logs, metrics or debug output.
+- The password must never reach arguments, logs, metrics or debug output.
+  The CLI (`rmstsc`) reads it only from `RMSTSC_PASSWORD`. The window
+  (`rmstsc-gui`, plan 2) takes it from its dialog, holds it only in a
+  `Secret`, and stores it only if the user ticks "Remember password", then
+  only in Windows Credential Manager.
 - The reconnect cookie stays inside IronRDP's memory. Never log or store it.
 - No `unsafe` code (the workspace forbids it). One planned exception, decided
   2026-12-09: a single platform crate, with one module per OS, holds the code
@@ -50,7 +55,7 @@ just e2e     # end-to-end reconnect tests (host architecture only)
   `unsafe_code = "forbid"`.
 - Keep platform-specific code behind `cfg(target_os)` in that platform crate
   (and the IronRDP adapter where IronRDP requires it); everything else must
-  build on Windows, Linux and macOS.
+  build and pass its tests on Windows and Linux (macOS later).
 - No general log-level option: the debug output of the authentication and
   connection crates is not audited for secrets. `--log-graphics` raises only
   `ironrdp_egfx` to debug.
@@ -107,6 +112,6 @@ Plan 1 (nine tasks, two review fix passes) is merged into `master`
 Windows host, including a 75 s Wi-Fi drop with one reconnect
 (`docs/verification.md`). Start each new plan on its own branch from `master`.
 
-Next: write the task-level plan for plan 2 (portable windowed client on
-Windows, Linux and macOS, with CI on all three). Plans 4 and 5 do not depend on plan 2 and can run in parallel
+Next: implement plan 2 on branch `feat/windowed-client` (windowed client,
+Windows first, Linux in CI; `docs/superpowers/plans/2026-12-09-windowed-client.md`). Plans 4 and 5 do not depend on plan 2 and can run in parallel
 with it.
