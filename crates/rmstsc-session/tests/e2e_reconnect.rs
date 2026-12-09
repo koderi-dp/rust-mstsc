@@ -1,5 +1,3 @@
-//! x86_64 only: the test server's rustls crypto provider (`ring`) needs clang-cl to build on ARM64 Windows.
-#![cfg(target_arch = "x86_64")]
 #![allow(clippy::unwrap_used)]
 
 mod support;

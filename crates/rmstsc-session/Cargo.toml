@@ -20,15 +20,13 @@ num-traits = "0.2"
 zeroize = "1"
 sha2 = "0.10"
 
-# The test RDP server needs a rustls crypto provider; `ring` and `aws-lc-sys` both need clang-cl on
-# ARM64 Windows, so the e2e target is x86_64-only (see tests/e2e_reconnect.rs).
-[target.'cfg(target_arch = "x86_64")'.dev-dependencies]
+# The test RDP server uses ironrdp-server's default rustls provider (aws-lc-rs) and rcgen's default
+# (aws-lc-rs) crypto, the same provider as the client; both need clang-cl on PATH on ARM64 Windows.
+[dev-dependencies]
 rmstsc-chaos = { path = "../rmstsc-chaos" }
 ironrdp-server = { workspace = true, features = ["helper"] }
-rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+rcgen = { version = "0.14", features = ["pem"] }
 async-trait = "0.1"
-
-[dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
