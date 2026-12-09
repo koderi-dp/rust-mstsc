@@ -72,11 +72,45 @@ Each plan produces working, testable software on its own.
 | 4 | Transport resilience II | Heartbeat-driven drop detection, short per-phase connect timeouts, network-change detection, UDP enabled and measured, server error codes exposed (upstream change) | 1 |
 | 5 | Standalone server | `ironrdp-server` with Windows screen capture, Media Foundation H.264 encode over the graphics pipeline, input injection, clipboard, audio | 1 for test client |
 | 6 | Server on real Windows sessions | Evaluate and harden IronRDP's TermService provider and display driver | 5 |
-| 7 | Extensions between our client and our server | Move channels back to TCP when UDP fails instead of disconnecting; evaluate AV1 | 4, 5 |
-| 8 | Benchmarks against mstsc | Reconnect time, input-to-photon latency, frame rate, CPU and GPU load on NVIDIA, Intel and Snapdragon | 2, 3 |
+| 7 | Own transport between our client and our server | A QUIC connection (see "Plan 7 direction" below): video as unreliable datagrams that skip stale frames, input and clipboard on reliable streams, bitrate driven by the congestion signal, connection migration so a network change needs no reconnect; fall back to plain RDP over TCP when UDP is blocked; evaluate AV1 | 4, 5 |
+| 8 | Benchmarks against mstsc and Moonlight | Reconnect time, input-to-photon latency, frame rate, CPU and GPU load on NVIDIA, Intel and Snapdragon; mstsc as the RDP baseline, Moonlight (with a Sunshine host) as the low-latency streaming baseline | 2, 3 (7 for the transport comparison) |
 
 Plan 1 is first because resilience is the stated priority, it needs no GPU
 work, and its fault-injection harness is reused by every later plan.
+
+## Plan 7 direction: own transport (draft, 2026-12-10)
+
+Against a Windows RDP server we can only use what RDP offers: TCP, MS-RDPEUDP (IronRDP's client
+uses only the reliable mode) and the server's frame-acknowledge pacing (doc 03, section 3).
+Between our own client and our own server (plan 5) we can do more. Two low-latency systems show
+how:
+
+- **Parsec** (proprietary): its own UDP protocol ("BUD") adapts the bitrate in real time and skips
+  stale frames instead of waiting for retransmission, so the picture stays current; peer-to-peer
+  connections with STUN-based NAT traversal, no relay in the path.
+- **Sunshine and Moonlight** (open source, GameStream protocol): RTSP for setup, RTP over UDP for
+  video and audio with forward error correction, ENet (reliable UDP) for input and control,
+  hardware encoding on the host (NVENC, AMF, QSV, VA-API; H.264, HEVC, AV1), PIN pairing.
+
+Direction for plan 7, to be decided when the plan is written:
+
+- Build on QUIC (`quinn`) rather than a new UDP protocol: unreliable datagrams (RFC 9221) for
+  video frames, reliable streams for input, clipboard and control.
+- Connection migration: a QUIC connection survives a changed IP address or network (Wi-Fi to
+  Ethernet, a new DHCP lease) without a reconnect. On the real host a 75 s Wi-Fi drop cost a 64 s
+  outage and a full reconnect (`verification.md`); with migration the session pauses and resumes.
+- Feed the congestion controller's estimate to the server's encoder as the target bitrate; drop
+  frames that are already stale instead of queueing them.
+- Desktop work needs sharp text, unlike games: after a lossy period, resend or refresh regions
+  until the picture is exact again.
+- Later: ICE with STUN for peer-to-peer connections through NAT, with a relay (TURN) as fallback.
+- If UDP is blocked, fall back to plain RDP over TCP.
+
+Constraints: Parsec's protocol is closed, so only its ideas can be used. Sunshine, Moonlight
+(moonlight-qt, moonlight-android) and moonlight-common-c are GPL-3.0 (checked on GitHub
+2026-12-10); this project is MIT/Apache, so their code may be studied but not copied or linked.
+GameStream itself is documented only by that code; speaking it to a Sunshine host would be a
+separate client mode without RDP's sessions, clipboard and drives, and is not planned.
 
 ## Open risks
 
