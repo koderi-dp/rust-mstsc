@@ -1,0 +1,13 @@
+[package]
+name = "rmstsc-input"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Translates winit keyboard and mouse events into RDP input (pure, no window needed)."
+
+[dependencies]
+ironrdp-input.workspace = true
+winit.workspace = true
+
+[lints]
+workspace = true
