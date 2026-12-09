@@ -83,14 +83,19 @@ just e2e     # end-to-end reconnect tests (host architecture only)
   probe upstream).
 - A short drop with an unchanged address does not break TCP, so it causes no
   reconnect; see `docs/verification.md`.
+- After a long drop, reconnecting waits on backoff (up to about 15 s) even
+  once the network is back; on the real host this added 16.8 s. Plan 4's
+  network-change detection should retry immediately.
 
 ## State and next
 
 Branch `feat/resilient-client-core` holds plan 1 (nine tasks, two review fix
 passes). `master` holds only the docs; nothing is merged yet.
 
-1. Prove the reconnect path on a real host (long drop, see `README.md`).
-2. Merge `feat/resilient-client-core` into `master`.
-3. Write the task-level plan for plan 2 (windowed client with GPU
+Plan 1 is verified on x64, on native ARM64, and against a real Windows host,
+including a 75 s Wi-Fi drop with one reconnect (`docs/verification.md`).
+
+1. Merge `feat/resilient-client-core` into `master`.
+2. Write the task-level plan for plan 2 (windowed client with GPU
    presentation). Plans 4 and 5 do not depend on plan 2 and can run in
    parallel with it.

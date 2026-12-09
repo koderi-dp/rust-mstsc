@@ -26,7 +26,7 @@ Windows because WSL's `bash` shadows it on PATH.
 Plan 1 was built and tested on x64 while it was written (`just check`,
 `just test`, `just e2e`). No detailed record of those runs was kept.
 
-## Real Windows host (2026-12-09, partly done)
+## Real Windows host (2026-12-09)
 
 Client: the ARM64 machine above. Host: a Windows test VM on the LAN, reached
 over Wi-Fi (the laptop's only active adapter). NLA (`HYBRID_EX`), self-signed
@@ -51,9 +51,30 @@ certificate.
   update used is not visible: IronRDP logs it only for AVC444 at trace level
   and does not expose its graphics handler to the embedder.
 
-Still open: prove the reconnect path on a real host with an outage longer than
-TCP's retransmission timeout (60 to 90 s), or by resetting the connection
-(address change, or a server-side kill).
+- Long Wi-Fi drop (**passed**): a 180 s session; the Wi-Fi radio was switched
+  off for 75 s by a throwaway script (Windows.Devices.Radios, the Quick
+  Settings switch), off at 20:56:42.5 and on at 20:57:58.3 UTC.
+
+  | Time (UTC) | Event |
+  |---|---|
+  | 20:56:11.5 | connected (174 ms) |
+  | 20:56:42.5 | Wi-Fi off |
+  | 20:57:10.8 | `TransportLost` (28 s after the drop), reconnecting |
+  | 20:57:10.8 to 20:58:03.2 | attempts 1 to 11 fail at TCP connect (`failure=Network`), backoff growing to about 12 s |
+  | 20:57:58.3 | Wi-Fi on |
+  | 20:58:15.1 | attempt 12 connects (pin accepted, AVC420 and AVC444 confirmed again) |
+  | 20:59:11.4 | `--duration` reached, exit 0 |
+
+  `metrics.json`: `connects` 2, `reconnect_attempts` 12, `outages_ms`
+  `[64309]`, `stop_reason` `UserClosed`. The password did not appear in the
+  log or metrics.
+
+  Findings for plan 4: (1) the dead link was noticed 28 s after the drop,
+  through input keepalive writes failing; (2) after the network returned it
+  took 16.8 s to reconnect, because attempt 11 ran 5 s after the radio came
+  on (before the Wi-Fi association and DHCP finished) and the next attempt
+  waited out a 12 s backoff. Network-change detection would retry as soon as
+  the network is back.
 
 ## Hardware inventory
 
