@@ -151,6 +151,38 @@ async fn self_signed_certificate_is_rejected_by_default() {
 }
 
 #[tokio::test]
+async fn pinned_self_signed_certificate_is_accepted() {
+    limit(async {
+        let server = support::spawn_test_server().await.unwrap();
+        let pin = server.cert_sha256;
+        let mut r = rig_on(server, "pass", |t| {
+            t.accept_invalid_certificate = false;
+            t.pinned_cert_sha256 = Some(pin);
+        })
+        .await;
+        wait_for(&mut r.rx, |e| matches!(e, SessionEvent::Connected)).await;
+        wait_for(&mut r.rx, |e| matches!(e, SessionEvent::Frame(_))).await;
+        r.close.cancel();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn wrong_pin_is_rejected_without_retry() {
+    limit(async {
+        let mut r = rig_with("pass", |t| {
+            t.accept_invalid_certificate = false;
+            t.pinned_cert_sha256 = Some([0xAB; 32]);
+        })
+        .await;
+        let ev = wait_for(&mut r.rx, |e| matches!(e, SessionEvent::Stopped(_) | SessionEvent::Connected)).await;
+        assert!(matches!(ev, SessionEvent::Stopped(StopReason::NegotiationFailed)), "got {ev:?}");
+        assert_eq!(r.proxy.connections_accepted(), 1, "a certificate failure must not be retried");
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn wrong_password_against_tls_only_server_is_not_retried() {
     limit(async {
         let server = support::spawn_tls_only_test_server().await.unwrap();

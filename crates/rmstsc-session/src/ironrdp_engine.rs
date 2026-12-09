@@ -90,6 +90,10 @@ pub struct Target {
     /// Also offer plain TLS security (no NLA/CredSSP). The server then sees the password
     /// in a graphical login after the TLS handshake; default `false` (NLA only).
     pub allow_tls_only: bool,
+    /// Trust the server certificate whose DER bytes hash to this SHA-256 even if strict validation
+    /// fails (self-signed or private CA). The pin only adds an exception: a certificate that strict
+    /// validation accepts is still accepted. Cannot be combined with `accept_invalid_certificate`.
+    pub pinned_cert_sha256: Option<[u8; 32]>,
     /// Treat an established session as lost when the server sends nothing at all for this long
     /// (`None` = never, the default). A silently dropped link raises no socket error, so this is the
     /// only way to notice it quickly, but a real server whose desktop is idle also sends nothing and
@@ -112,6 +116,9 @@ impl IronRdpEngine {
         }
         if target.allow_tls_only {
             tracing::warn!("plain TLS security (without NLA) is allowed; this weakens authentication");
+        }
+        if target.accept_invalid_certificate && target.pinned_cert_sha256.is_some() {
+            anyhow::bail!("a pinned certificate fingerprint cannot be combined with accepting any certificate");
         }
         let validation = if target.accept_invalid_certificate {
             CertificateValidation::DangerouslyAcceptInvalidCertificate
@@ -138,6 +145,12 @@ impl IronRdpEngine {
             .with_tcp_connect_attempt_timeout(TCP_CONNECT_TIMEOUT);
         if let Some(domain) = &target.domain {
             builder = builder.with_domain(domain.clone());
+        }
+        // IronRDP runs strict validation first and consults the callback only when that fails, and a
+        // callback forces strict validation, so it is installed only when validation is not disabled.
+        // It adds the pin exception and logs the fingerprint of every rejected leaf.
+        if validation == CertificateValidation::Strict {
+            builder = builder.with_certificate_validation_callback(crate::pinning::validation_callback(target.pinned_cert_sha256));
         }
         Ok(Self { config: builder.build()?, silence_timeout: target.silence_timeout })
     }
@@ -468,7 +481,7 @@ mod tests {
         assert_eq!(s.expose(), "hunter2");
         let t = Target { host: "h".into(), port: 3389, username: "u".into(), domain: None,
                          password: s, width: 800, height: 600,
-                         accept_invalid_certificate: false, allow_tls_only: false, silence_timeout: None };
+                         accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, silence_timeout: None };
         assert!(!format!("{t:?}").contains("hunter2"));
     }
     #[test] fn connect_errors_are_classified() {
@@ -502,19 +515,31 @@ mod tests {
     #[test] fn engine_builds_from_a_target() {
         let t = Target { host: "127.0.0.1".into(), port: 3389, username: "u".into(), domain: None,
                          password: Secret::new("p".into()), width: 800, height: 600,
-                         accept_invalid_certificate: false, allow_tls_only: false, silence_timeout: None };
+                         accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, silence_timeout: None };
         assert!(IronRdpEngine::new(&t).is_ok());
     }
     fn secure_target() -> Target {
         Target { host: "h".into(), port: 3389, username: "u".into(), domain: None,
                  password: Secret::new("p".into()), width: 800, height: 600,
-                 accept_invalid_certificate: false, allow_tls_only: false, silence_timeout: None }
+                 accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, silence_timeout: None }
     }
     #[test] fn engine_defaults_to_strict_certificates_and_nla_only() {
         let e = IronRdpEngine::new(&secure_target()).unwrap();
         assert_eq!(e.config.certificate_validation(), CertificateValidation::Strict);
         assert!(!e.config.connector().enable_tls, "plain TLS must not be offered by default");
         assert!(e.config.connector().enable_credssp);
+    }
+    #[test] fn strict_default_installs_the_logging_callback_and_insecure_mode_does_not() {
+        assert!(IronRdpEngine::new(&secure_target()).unwrap().config.certificate_validation_callback().is_some());
+        let mut t = secure_target();
+        t.accept_invalid_certificate = true;
+        assert!(IronRdpEngine::new(&t).unwrap().config.certificate_validation_callback().is_none());
+    }
+    #[test] fn pin_cannot_be_combined_with_accept_any_certificate() {
+        let mut t = secure_target();
+        t.accept_invalid_certificate = true;
+        t.pinned_cert_sha256 = Some([1; 32]);
+        assert!(IronRdpEngine::new(&t).is_err());
     }
     #[test] fn opt_outs_relax_the_defaults() {
         let mut t = secure_target();

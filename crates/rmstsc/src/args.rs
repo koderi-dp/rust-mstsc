@@ -22,6 +22,11 @@ pub struct Args {
     /// Do NOT validate the server certificate. Exposes the password to a man-in-the-middle.
     #[arg(long)]
     pub insecure_accept_any_certificate: bool,
+    /// Trust the server certificate with this SHA-256 fingerprint (64 hex digits, optional colons or
+    /// spaces, any case) even if it is self-signed. Safer than --insecure-accept-any-certificate.
+    /// A rejected certificate's fingerprint is logged at warn level.
+    #[arg(long, value_name = "HEX", value_parser = rmstsc_session::parse_sha256_hex, conflicts_with = "insecure_accept_any_certificate")]
+    pub cert_sha256: Option<[u8; 32]>,
     /// Also offer plain TLS security (no NLA). Weaker authentication; only for servers without NLA.
     #[arg(long)]
     pub allow_tls_only: bool,
@@ -45,6 +50,7 @@ pub fn target_from(args: &Args, password: String) -> Target {
         height: args.height,
         accept_invalid_certificate: args.insecure_accept_any_certificate,
         allow_tls_only: args.allow_tls_only,
+        pinned_cert_sha256: args.cert_sha256,
         silence_timeout: (args.silence_timeout > 0).then(|| std::time::Duration::from_secs(args.silence_timeout)),
     }
 }

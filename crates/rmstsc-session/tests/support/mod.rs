@@ -7,6 +7,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Context as _;
+use sha2::Digest as _;
 use ironrdp_server::{
     BitmapUpdate, Credentials, DesktopSize, DisplayUpdate, PixelFormat, RdpServer, RdpServerDisplay,
     RdpServerDisplayUpdates, RdpServerInputHandler, ServerAutoReconnect, TlsIdentityCtx,
@@ -19,6 +20,8 @@ const HEIGHT: u16 = 600;
 
 pub struct TestServer {
     pub addr: SocketAddr,
+    /// SHA-256 over the DER bytes of the server's (self-signed) leaf certificate.
+    pub cert_sha256: [u8; 32],
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
@@ -127,6 +130,7 @@ async fn spawn_server(tls_only: bool, cookie: bool, static_desktop: bool) -> any
     std::fs::write(&key_path, cert.signing_key.serialize_pem())?;
     let identity = TlsIdentityCtx::init_from_paths(&cert_path, &key_path).context("TLS identity")?;
     let acceptor = identity.make_acceptor().context("TLS acceptor")?;
+    let cert_sha256: [u8; 32] = sha2::Sha256::digest(cert.cert.der().as_ref()).into();
     let pub_key = identity.pub_key.clone();
     drop(std::fs::remove_dir_all(&dir));
 
@@ -164,7 +168,7 @@ async fn spawn_server(tls_only: bool, cookie: bool, static_desktop: bool) -> any
     })?;
     // Give the server a moment to bind.
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    Ok(TestServer { addr, shutdown: Some(shutdown) })
+    Ok(TestServer { addr, cert_sha256, shutdown: Some(shutdown) })
 }
 
 pub fn target(addr: SocketAddr, password: &str) -> Target {
@@ -179,6 +183,7 @@ pub fn target(addr: SocketAddr, password: &str) -> Target {
         // The test server's certificate is self-signed.
         accept_invalid_certificate: true,
         allow_tls_only: false,
+        pinned_cert_sha256: None,
         silence_timeout: None,
     }
 }

@@ -103,3 +103,29 @@ fn silence_watchdog_is_off_by_default_and_opt_in() {
     let args = Args::try_parse_from(["rmstsc", "h", "--user", "u", "--silence-timeout", "45"]).unwrap();
     assert_eq!(target_from(&args, "p".into()).silence_timeout, Some(Duration::from_secs(45)));
 }
+
+#[test]
+fn cert_sha256_is_off_by_default_and_parses_when_given() {
+    let args = Args::try_parse_from(["rmstsc", "h", "--user", "u"]).unwrap();
+    assert_eq!(target_from(&args, "p".into()).pinned_cert_sha256, None);
+    let hex = "AB:CD:".repeat(15) + "AB:CD";
+    let args = Args::try_parse_from(["rmstsc", "h", "--user", "u", "--cert-sha256", &hex]).unwrap();
+    let mut expected = [0xAB; 32];
+    for b in expected.iter_mut().skip(1).step_by(2) {
+        *b = 0xCD;
+    }
+    assert_eq!(target_from(&args, "p".into()).pinned_cert_sha256, Some(expected));
+}
+
+#[test]
+fn malformed_cert_sha256_is_a_cli_error() {
+    let err = Args::try_parse_from(["rmstsc", "h", "--user", "u", "--cert-sha256", "abcd"]).unwrap_err();
+    assert!(err.to_string().contains("64 hex digits"), "{err}");
+    assert!(Args::try_parse_from(["rmstsc", "h", "--user", "u", "--cert-sha256", &"zz".repeat(32)]).is_err());
+}
+
+#[test]
+fn cert_sha256_conflicts_with_accepting_any_certificate() {
+    let hex = "ab".repeat(32);
+    assert!(Args::try_parse_from(["rmstsc", "h", "--user", "u", "--cert-sha256", &hex, "--insecure-accept-any-certificate"]).is_err());
+}
