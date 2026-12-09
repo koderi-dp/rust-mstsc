@@ -2493,6 +2493,7 @@ version = "0.1.0"
 name = "rmstsc-session"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "fastrand",
  "ironrdp-client",
  "ironrdp-connector",

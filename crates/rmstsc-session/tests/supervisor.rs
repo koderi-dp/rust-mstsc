@@ -99,10 +99,11 @@ async fn collect(h: &mut Harness, cancel_on: Option<(&str, usize)>) -> Vec<Strin
     while let Some(e) = h.rx.recv().await {
         if let Some(l) = label(&e) {
             out.push(l.clone());
-            if let Some((want, nth)) = cancel_on {
-                if l == want && out.iter().filter(|x| **x == want).count() == nth {
-                    h.close.cancel();
-                }
+            if let Some((want, nth)) = cancel_on
+                && l == want
+                && out.iter().filter(|x| **x == want).count() == nth
+            {
+                h.close.cancel();
             }
         }
     }

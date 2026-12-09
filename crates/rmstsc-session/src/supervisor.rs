@@ -78,16 +78,16 @@ impl<E: Engine> Supervisor<E> {
                                 tokio::select! {
                                     biased;
                                     () = close.cancelled() => {
-                                        drop(respond.send(false));
+                                        let _ = respond.send(false);
                                         run_close.cancel();
                                         return StopReason::UserClosed;
                                     }
                                     () = tokio::time::sleep(wait) => {}
                                 }
-                                drop(respond.send(true));
+                                let _ = respond.send(true);
                             }
                             Decision::Stop(r) => {
-                                drop(respond.send(false));
+                                let _ = respond.send(false);
                                 run_close.cancel();
                                 return r;
                             }
