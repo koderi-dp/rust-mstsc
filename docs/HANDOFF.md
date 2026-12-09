@@ -88,13 +88,39 @@ Machine notes for plans 2, 3 and 8 (reported, not used by code yet):
   decoder, which uses DXVA when given a D3D device manager. No vendor hardware
   decoder MFT appears there. Codec packages: HEVC Video Extension 2.5.48
   (ARM64) and VP9 Video Extensions are installed; the AV1 Video Extension is
-  not. Whether `MFTEnumEx` with `MFT_ENUM_FLAG_HARDWARE` returns a Qualcomm
-  hardware decoder was not checked (that needs code); plan 3 should check it
-  first.
+  not.
+- `MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_ALL |
+  SORTANDFILTER)`, run once from a throwaway PowerShell script (not in the
+  repo), returns no hardware MFT for any codec. H.264: Microsoft H264 Video
+  Decoder MFT. HEVC: HEVCVideoExtension. VP9: VP9VideoExtensionDecoder. AV1:
+  none. All are flagged synchronous software MFTs. So on this Snapdragon,
+  GPU decode is reachable only by giving the Microsoft decoders a D3D11
+  device manager (DXVA); plan 3 must not look for a vendor MFT, and AV1 needs
+  the Store's AV1 Video Extension.
+
+## Real-host check (2026-12-09, partly done)
+
+Host: a Windows test VM on the LAN, reached over the laptop's Wi-Fi (its only
+active adapter). NLA (`HYBRID_EX`), self-signed certificate.
+
+- First connect without `--cert-sha256` stopped with exit 3 before any
+  credential was sent and logged the leaf's SHA-256, as designed.
+- With the logged fingerprint pinned, a 10 s session connected in 178 ms and
+  closed cleanly (exit 0). The password did not appear in logs or metrics.
+- Wi-Fi drop: a 90 s session with Wi-Fi off from 20:42:53 to 20:43:04 UTC
+  (about 11 s, by the WLAN and NetworkProfile event logs; same DHCP address
+  afterwards). Result: **no reconnect**, `outages_ms` empty, exit 0, and the
+  server acknowledged the close 20 ms after `--duration` expired, so the TCP
+  connection survived the outage. This is TCP retransmission riding through a
+  short drop while the address stays the same, not a client fault, but it
+  means the README's manual check does not exercise the reconnect path with a
+  5 s drop. To force it, the outage must outlast TCP's retransmission timeout
+  (try 60 to 90 s), or the connection must be reset (address change, or a
+  server-side kill).
 
 ## Not done, needs a person or hardware
 
-- No run against a real Windows host yet. The manual check is in `README.md`.
+- The real-host reconnect path is still unproven; see above.
 
 ## Things that are easy to get wrong
 
