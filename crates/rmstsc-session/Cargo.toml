@@ -12,6 +12,7 @@ ironrdp-session.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+fastrand = "2"
 
 [lints]
 workspace = true
