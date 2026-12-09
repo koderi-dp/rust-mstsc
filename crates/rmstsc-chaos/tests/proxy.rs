@@ -128,3 +128,19 @@ async fn counts_accepted_connections() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(proxy.connections_accepted(), 2);
 }
+
+#[tokio::test]
+async fn kill_connections_resets_instead_of_closing_cleanly() {
+    let upstream = echo_server().await;
+    let proxy = ChaosProxy::start(upstream).await.unwrap();
+    let mut client = TcpStream::connect(proxy.addr()).await.unwrap();
+    client.write_all(b"x").await.unwrap();
+    let mut buf = [0u8; 1];
+    timeout(Duration::from_secs(1), client.read_exact(&mut buf)).await.unwrap().unwrap();
+
+    proxy.kill_connections();
+
+    // An abrupt kill is a TCP reset, which the client sees as an error, not as end-of-stream.
+    let result = timeout(Duration::from_secs(2), client.read(&mut buf)).await.unwrap();
+    assert!(result.is_err(), "expected a connection reset, got {result:?}");
+}

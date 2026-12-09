@@ -51,7 +51,7 @@ impl ChaosProxy {
         self.addr
     }
 
-    /// Abruptly closes every open connection (both directions).
+    /// Abruptly closes every open connection (both directions) with a TCP reset (SO_LINGER 0).
     pub fn kill_connections(&self) {
         let mut current = lock(&self.shared.generation);
         current.cancel();
@@ -118,16 +118,24 @@ async fn handle_connection(
     let Ok(server) = TcpStream::connect(upstream).await else {
         return;
     };
-    let (client_read, client_write) = client.into_split();
-    let (server_read, server_write) = server.into_split();
+    let (mut client_read, mut client_write) = client.into_split();
+    let (mut server_read, mut server_write) = server.into_split();
     tokio::select! {
         () = token.cancelled() => {}
         () = async {
             tokio::join!(
-                pump(client_read, server_write, &shared, &token),
-                pump(server_read, client_write, &shared, &token),
+                pump(&mut client_read, &mut server_write, &shared, &token),
+                pump(&mut server_read, &mut client_write, &shared, &token),
             );
         } => {}
+    }
+    // The pumps also return on cancellation, so check the token rather than which branch won.
+    if token.is_cancelled() {
+        // SO_LINGER 0 makes dropping the sockets send a TCP reset instead of a clean FIN.
+        // Dropping a write half would send a FIN first, so reunite the halves before closing.
+        for stream in [client_read.reunite(client_write), server_read.reunite(server_write)].into_iter().flatten() {
+            let _ = stream.set_zero_linger();
+        }
     }
 }
 
