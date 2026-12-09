@@ -14,7 +14,9 @@ pub struct Frame {
 pub enum EngineEvent {
     Connected,
     /// The engine can resume with a reconnect cookie. Answer `true` to let it.
-    ReconnectPrompt { respond: oneshot::Sender<bool> },
+    /// `attempt` is the engine's own one-based count of cookie attempts since the last
+    /// successful connection; a high value means the previous cookie attempts failed.
+    ReconnectPrompt { attempt: u32, respond: oneshot::Sender<bool> },
     Reconnected,
     Frame(Frame),
     /// Always the last event of one engine run.

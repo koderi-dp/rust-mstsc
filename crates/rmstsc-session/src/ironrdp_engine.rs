@@ -194,7 +194,7 @@ async fn drive(config: Config, events: mpsc::Sender<EngineEvent>, close: Cancell
                 height: height.get(),
                 pixels: buffer,
             })),
-            RdpOutputEvent::AutoReconnecting { response, .. } => {
+            RdpOutputEvent::AutoReconnecting { response, attempt, .. } => {
                 let (tx, rx) = oneshot::channel();
                 tokio::task::spawn_local(async move {
                     let decision = if rx.await.unwrap_or(false) {
@@ -204,7 +204,7 @@ async fn drive(config: Config, events: mpsc::Sender<EngineEvent>, close: Cancell
                     };
                     let _ = response.send(decision);
                 });
-                Some(EngineEvent::ReconnectPrompt { respond: tx })
+                Some(EngineEvent::ReconnectPrompt { attempt, respond: tx })
             }
             RdpOutputEvent::ConnectionFailure(e) => {
                 break SessionEnd::ConnectFailed(classify_connect_error(&e));

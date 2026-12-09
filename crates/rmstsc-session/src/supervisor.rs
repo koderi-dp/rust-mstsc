@@ -9,6 +9,8 @@ use crate::engine::{Engine, EngineEvent, Frame};
 
 /// IronRDP adds its own fixed one-second delay after we answer a reconnect prompt.
 const IRONRDP_OWN_DELAY: Duration = Duration::from_secs(1);
+/// One cookie reconnect is tried per outage; see the prompt handling in `run_inner`.
+const MAX_COOKIE_ATTEMPTS: u32 = 1;
 /// How long to wait for an engine to acknowledge a close request.
 const CLOSE_GRACE: Duration = Duration::from_secs(5);
 
@@ -70,7 +72,15 @@ impl<E: Engine> Supervisor<E> {
                         drop(out.send(SessionEvent::Connected).await);
                     }
                     Some(EngineEvent::Frame(f)) => drop(out.send(SessionEvent::Frame(f)).await),
-                    Some(EngineEvent::ReconnectPrompt { respond }) => {
+                    Some(EngineEvent::ReconnectPrompt { attempt, respond }) => {
+                        // IronRDP prompts again after every failed cookie reconnect and hides why it
+                        // failed. A second prompt means the cookie did not work (possibly a wrong
+                        // password, where more tries risk an account lockout). Declining makes IronRDP
+                        // report the real error, which the normal fresh-run path then classifies.
+                        if attempt > MAX_COOKIE_ATTEMPTS {
+                            let _ = respond.send(false);
+                            continue;
+                        }
                         match self.controller.on_end(SessionEnd::TransportLost, now(), fastrand::f64()) {
                             Decision::RetryAfter { attempt, delay } => {
                                 drop(out.send(SessionEvent::Reconnecting { attempt, delay }).await);

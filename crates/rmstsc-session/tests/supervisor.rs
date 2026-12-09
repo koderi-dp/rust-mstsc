@@ -15,7 +15,8 @@ enum Step {
     Reconnected,
     Ended(SessionEnd),
     Wait(Duration),
-    Prompt,
+    /// A reconnect prompt carrying the engine's attempt number.
+    Prompt(u32),
     WaitForClose,
 }
 
@@ -41,9 +42,9 @@ impl Engine for ScriptedEngine {
                         return;
                     }
                     Step::Wait(d) => tokio::time::sleep(d).await,
-                    Step::Prompt => {
+                    Step::Prompt(attempt) => {
                         let (tx, rx) = tokio::sync::oneshot::channel();
-                        drop(events.send(EngineEvent::ReconnectPrompt { respond: tx }).await);
+                        drop(events.send(EngineEvent::ReconnectPrompt { attempt, respond: tx }).await);
                         if let Ok(a) = rx.await {
                             #[allow(clippy::unwrap_used)]
                             answers.lock().unwrap().push(a);
@@ -68,6 +69,10 @@ struct Harness {
 }
 
 fn setup(scripts: Vec<Vec<Step>>) -> Harness {
+    setup_with(Backoff::default(), scripts)
+}
+
+fn setup_with(backoff: Backoff, scripts: Vec<Vec<Step>>) -> Harness {
     let starts = Arc::new(AtomicU32::new(0));
     let answers = Arc::new(Mutex::new(Vec::new()));
     let engine = ScriptedEngine {
@@ -75,7 +80,7 @@ fn setup(scripts: Vec<Vec<Step>>) -> Harness {
         starts: starts.clone(),
         answers: answers.clone(),
     };
-    let sup = Supervisor::new(engine, ReconnectController::new(Backoff::default(), Limits::default()));
+    let sup = Supervisor::new(engine, ReconnectController::new(backoff, Limits::default()));
     let (tx, rx) = mpsc::channel(64);
     let close = CancellationToken::new();
     tokio::spawn(sup.run(tx, close.clone()));
@@ -141,7 +146,7 @@ async fn cookie_prompt_is_answered_true_and_session_continues() {
     let mut h = setup(vec![vec![
         Step::Connected,
         Step::Wait(s(60)),
-        Step::Prompt,
+        Step::Prompt(1),
         Step::Reconnected,
         Step::WaitForClose,
     ]]);
@@ -185,4 +190,53 @@ async fn gives_up_after_three_failed_initial_connects() {
     let last = labels.last().unwrap();
     assert_eq!(last, "stopped:AttemptsExhausted");
     assert_eq!(h.starts.load(Ordering::SeqCst), 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn second_cookie_prompt_is_declined_and_real_error_decides() {
+    // IronRDP re-prompts after every failed cookie reconnect and hides the error; answering
+    // `false` on the second prompt makes it report the real failure (here: wrong password).
+    let mut h = setup(vec![vec![
+        Step::Connected,
+        Step::Wait(s(60)),
+        Step::Prompt(1),
+        Step::Prompt(2),
+        Step::Ended(SessionEnd::ConnectFailed(ConnectFailure::Auth)),
+    ]]);
+    let labels = collect(&mut h, None).await;
+    tokio::task::yield_now().await;
+    #[allow(clippy::unwrap_used)]
+    let answers = h.answers.lock().unwrap().clone();
+    assert_eq!(answers, [true, false]);
+    assert_eq!(labels, ["connecting:0", "connected", "reconnecting:1", "stopped:AuthFailed"]);
+    assert_eq!(h.starts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn close_during_prompt_wait_answers_false() {
+    // The second prompt of the run waits for a real backoff delay (>= 4 s with this backoff).
+    let backoff = Backoff { base: s(10), cap: s(15) };
+    let mut h = setup_with(
+        backoff,
+        vec![vec![
+            Step::Connected,
+            Step::Wait(s(60)),
+            Step::Prompt(1),
+            Step::Reconnected,
+            Step::Wait(s(1)),
+            Step::Prompt(1),
+            Step::WaitForClose,
+        ]],
+    );
+    let labels = collect(&mut h, Some(("reconnecting:2", 1))).await;
+    for _ in 0..3 {
+        tokio::task::yield_now().await;
+    }
+    #[allow(clippy::unwrap_used)]
+    let answers = h.answers.lock().unwrap().clone();
+    assert_eq!(answers, [true, false]);
+    #[allow(clippy::unwrap_used)]
+    let last = labels.last().unwrap();
+    assert_eq!(last, "stopped:UserClosed");
+    assert_eq!(h.starts.load(Ordering::SeqCst), 1);
 }
