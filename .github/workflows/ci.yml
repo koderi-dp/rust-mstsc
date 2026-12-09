@@ -27,6 +27,8 @@ env:
   # No debug info in CI builds: faster compiles and a smaller cache.
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
+  # The offscreen render tests fail instead of skipping when no wgpu adapter is found.
+  RMSTSC_REQUIRE_GPU_ADAPTER: "1"
 
 jobs:
   linux-x64:

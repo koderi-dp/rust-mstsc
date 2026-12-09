@@ -1,6 +1,6 @@
 //! Renders into an offscreen texture on a software adapter (WARP on Windows, llvmpipe or lavapipe
 //! on Linux) and compares the pixels read back. Without any adapter the tests print `SKIPPED` and
-//! return: they are never silently counted as checked on a machine that cannot run them.
+//! return, unless `RMSTSC_REQUIRE_GPU_ADAPTER` is set (as in CI), where they fail instead.
 #![allow(clippy::unwrap_used)]
 
 use rmstsc_render::{DirtyRect, Renderer, Viewport};
@@ -18,6 +18,11 @@ fn gpu(test: &str) -> Option<Gpu> {
     }));
     let adapter = match adapter {
         Ok(a) => a,
+        // CI sets this, so a runner without an adapter fails instead of passing silently (test
+        // output is captured, so a SKIPPED line would not be seen there).
+        Err(e) if std::env::var_os("RMSTSC_REQUIRE_GPU_ADAPTER").is_some() => {
+            panic!("{test}: no wgpu fallback adapter, and RMSTSC_REQUIRE_GPU_ADAPTER is set ({e})")
+        }
         Err(e) => {
             println!("SKIPPED {test}: no wgpu fallback adapter ({e})");
             return None;
