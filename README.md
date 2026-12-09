@@ -1,6 +1,6 @@
 # rust-mstsc
 
-A headless Rust RDP client built on IronRDP's client engine. It survives link drops with backoff, falls back to a credential reconnect when the server's reconnect cookie is gone, and stops for the right reasons (wrong password, server logoff, attempts exhausted). It builds for x64 and ARM64 Windows; all tests compile for both targets; they run only on the machine's own architecture. All tests, end-to-end fault-injection tests included, have run and passed on both x64 and native ARM64 (Snapdragon X2 Elite). See [docs/05-roadmap.md](docs/05-roadmap.md) for the plan.
+A headless Rust RDP client built on IronRDP's client engine. It survives link drops with backoff, falls back to a credential reconnect when the server's reconnect cookie is gone, and stops for the right reasons (wrong password, server logoff, attempts exhausted). It builds for x64 and ARM64 Windows and for Linux; tests run only on the machine's own architecture. All tests, end-to-end fault-injection tests included, have run and passed on Windows x64, Windows ARM64 (Snapdragon X2 Elite) and Linux ARM64 (see [docs/verification.md](docs/verification.md)). See [docs/05-roadmap.md](docs/05-roadmap.md) for the plan.
 
 ## Prerequisites
 
@@ -9,10 +9,16 @@ A headless Rust RDP client built on IronRDP's client engine. It survives link dr
 - LLVM with `clang-cl` on PATH, needed because the rustls crypto provider (`aws-lc-sys`) is built from C for ARM64: `winget install LLVM.LLVM` (installs the native build on ARM64; add `C:\Program Files\LLVM\bin` to PATH), `scoop install llvm` (then add `%USERPROFILE%\scoop\apps\llvm\current\bin` to PATH), or the Visual Studio "C++ Clang Compiler for Windows" component. `just check` stops early with a message if `clang-cl` is missing.
 - [`just`](https://github.com/casey/just) and a shell for it (Git Bash). On Windows the justfile runs `C:/Program Files/Git/bin/bash.exe` by full path, not `bash` from PATH, because on a machine with WSL that name resolves to the Linux shell. If Git is installed elsewhere, pass its bash: `just --shell <path-to-bash.exe> --shell-arg -cu check`.
 
+On Linux (tested on Ubuntu 24.04, including WSL):
+
+- `sudo apt install build-essential pkg-config clang cmake git rustup libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libasound2-dev libvulkan-dev mesa-vulkan-drivers vulkan-tools libva-dev vainfo mesa-utils` (the windowing, audio, Vulkan and VA-API packages are for the windowed client and hardware decode, plans 2 and 3).
+- `rustup default 1.94.1` (`rust-toolchain.toml` selects it inside the project).
+- `just` 1.59 or newer: `cargo install just --locked`. Ubuntu's packaged `just` is too old for this justfile.
+
 ## Build
 
 ```powershell
-just check   # cargo check on x64 and ARM64, plus clippy
+just check   # Windows: cargo check on x64 and ARM64, plus clippy; Linux/macOS: check and clippy for the host
 just test    # unit and supervisor tests (all crates)
 just e2e     # end-to-end reconnect tests against the chaos proxy (run on the host architecture)
 ```

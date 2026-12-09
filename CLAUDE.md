@@ -2,9 +2,9 @@
 
 A Rust replacement for the Windows Remote Desktop client (`mstsc`), and later
 the server, built on IronRDP. Priorities: resistance to disconnects, then
-stability and speed. The client is portable: Windows (x64 and ARM64) and
-Linux now, macOS later through GitHub Actions; hardware targets NVIDIA,
-Intel and Snapdragon. The server is Windows-only. Stack and per-platform
+stability and speed. The client is portable: Windows (x64 and ARM64), Linux
+and macOS; macOS is built and tested only on GitHub Actions. Hardware
+targets NVIDIA, Intel and Snapdragon. The server is Windows-only. Stack and per-platform
 decode: see "Platforms" in `docs/05-roadmap.md`.
 
 ## Where things are
@@ -50,7 +50,7 @@ just e2e     # end-to-end reconnect tests (host architecture only)
   `unsafe_code = "forbid"`.
 - Keep platform-specific code behind `cfg(target_os)` in that platform crate
   (and the IronRDP adapter where IronRDP requires it); everything else must
-  build on Windows and Linux.
+  build on Windows, Linux and macOS.
 - No general log-level option: the debug output of the authentication and
   connection crates is not audited for secrets. `--log-graphics` raises only
   `ironrdp_egfx` to debug.
@@ -77,6 +77,13 @@ just e2e     # end-to-end reconnect tests (host architecture only)
   `Root` store through `rustls-native-certs`. `--cert-sha256` is an exception
   to strict validation, not a restriction: IronRDP consults it only after
   strict validation fails.
+- Linux in WSL: work in a clone on the Linux filesystem
+  (`git clone /mnt/c/<path-to-repo> ~/src/rust-mstsc`, then `git pull`), not
+  under `/mnt/c`: the Windows checkout has CRLF line endings and its
+  `target/` holds Windows builds. WSL's PATH also contains the Windows
+  `cargo.exe`; put `~/.cargo/bin` first. The justfile needs `just` 1.59 or
+  newer (`cargo install just --locked`); Ubuntu's packaged 1.21 cannot parse
+  it. WSLg has no GPU acceleration on the Snapdragon laptop (`llvmpipe`).
 - IronRDP's `RdpClient::run()` is not `Send`. The adapter runs it on its own
   thread with a single-threaded runtime.
 
@@ -101,5 +108,5 @@ Windows host, including a 75 s Wi-Fi drop with one reconnect
 (`docs/verification.md`). Start each new plan on its own branch from `master`.
 
 Next: write the task-level plan for plan 2 (portable windowed client on
-Windows and Linux, with CI). Plans 4 and 5 do not depend on plan 2 and can run in parallel
+Windows, Linux and macOS, with CI on all three). Plans 4 and 5 do not depend on plan 2 and can run in parallel
 with it.

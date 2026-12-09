@@ -21,6 +21,29 @@ README's scoop path held literal BEL and backspace bytes; the README now names
 the x64 target and winget LLVM; the justfile calls Git Bash by full path on
 Windows because WSL's `bash` shadows it on PATH.
 
+## Plan 1 on Linux ARM64 (2026-12-09)
+
+WSL 2, Ubuntu 24.04.4 LTS, aarch64, on the Snapdragon laptop. Toolchain
+`1.94.1-aarch64-unknown-linux-gnu` (Ubuntu `rustup`), `just` 1.59.0, built in
+a clone on the Linux filesystem.
+
+| Command | Result |
+|---|---|
+| `just check` (check and clippy `-D warnings` for the host) | pass |
+| `just test` | pass, 71 tests |
+| `just e2e` | pass, 12 of 12, about 43 s |
+| `cargo build --release -p rmstsc` | pass; ELF 64-bit, ARM aarch64 |
+
+No code changes were needed. The justfile's `check` recipe was split per OS
+(it only knew the Windows targets).
+
+WSLg graphics, for plan 2: X11 (`DISPLAY=:0`) and Wayland (`wayland-0`) are
+available and `/dev/dxg` exists, but Vulkan and OpenGL report only
+`llvmpipe` (Mesa 25.2.8, CPU rendering). Ubuntu's Mesa ships no Dozen
+(Vulkan over D3D12) driver, and OpenGL with `GALLIUM_DRIVER=d3d12` hung at
+startup. So plan 2 can run in WSLg on `llvmpipe` for functional checks, but
+not for GPU performance or VA-API decode.
+
 ## Plan 1 on x64
 
 Plan 1 was built and tested on x64 while it was written (`just check`,

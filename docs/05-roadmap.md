@@ -40,9 +40,11 @@ on IronRDP's engine and spend our effort where it is weak.
 
 ## Platforms (decided 2026-12-09)
 
-The client is portable. Windows (x64 and ARM64) and Linux now; macOS later,
-built and tested on GitHub Actions macOS runners. The server (plans 5 and 6)
-stays Windows-only. Consequences for the client:
+The client is portable: Windows (x64 and ARM64), Linux and macOS. Windows and
+Linux are built and tested locally (Linux in WSL) and in CI; macOS is built
+and tested only on GitHub Actions macOS runners, since there is no Mac for
+development. The server (plans 5 and 6) stays Windows-only. Consequences for
+the client:
 
 - Window and input: `winit`. Rendering: `wgpu` (DirectX 12 on Windows, Vulkan
   on Linux, Metal on macOS) with WGSL shaders. Connection dialog and settings:
@@ -64,7 +66,7 @@ Each plan produces working, testable software on its own.
 | # | Plan | Result | Depends on |
 |---|---|---|---|
 | 1 | **Resilient client core** (`docs/superpowers/plans/2026-12-09-resilient-client-core.md`) | Headless client that survives link drops with backoff, credential fallback and correct stop rules; fault-injection tests; builds for x64 and ARM64 | none |
-| 2 | Portable windowed client | Runs on Windows and Linux: `winit` window, keyboard (scancodes) and mouse, clipboard, audio; software-decoded frames uploaded to a `wgpu` texture; scaling in a shader; `egui` connection dialog. CI on GitHub Actions for Windows and Linux builds and tests | 1 |
+| 2 | Portable windowed client | Runs on Windows, Linux and macOS: `winit` window, keyboard (scancodes) and mouse, clipboard, audio; software-decoded frames uploaded to a `wgpu` texture; scaling in a shader; `egui` connection dialog. CI on GitHub Actions builds and tests on Windows, Linux and macOS | 1 |
 | 3 | Zero-copy hardware decode | Per platform, Windows first: Media Foundation decodes to D3D11 textures shared into wgpu's DirectX 12 device, presented without CPU readback; NV12, AVC444 and deblock shaders from doc 03 in WGSL. On Windows the decoder is the same Microsoft H.264 MFT IronRDP already uses, given a D3D11 device manager (verified on Snapdragon, see `verification.md`). Then Linux (VA-API or Vulkan Video), then macOS (VideoToolbox). Platform code in the one crate allowed `unsafe`. Needs an extension to IronRDP's `H264Decoder` trait, and a way for the embedder to see which codec each update uses, both proposed upstream | 2 |
 | 4 | Transport resilience II | Heartbeat-driven drop detection, short per-phase connect timeouts, network-change detection, UDP enabled and measured, server error codes exposed (upstream change) | 1 |
 | 5 | Standalone server | `ironrdp-server` with Windows screen capture, Media Foundation H.264 encode over the graphics pipeline, input injection, clipboard, audio | 1 for test client |
@@ -90,5 +92,11 @@ work, and its fault-injection harness is reused by every later plan.
 - Capturing system keys (Windows key, Alt+Tab) differs per platform: a
   keyboard hook on Windows, an event tap with the Accessibility permission on
   macOS, and separate X11 and Wayland mechanisms on Linux.
-- Linux is not yet built anywhere. The development laptop's WSL (Ubuntu
-  24.04, ARM64) has no build tools installed; CI is the primary Linux build.
+- No GPU-accelerated Linux is available yet. Plan 1 builds and passes on
+  Linux in WSL (see `verification.md`), but WSLg on the Snapdragon laptop
+  renders on the CPU (`llvmpipe`), and GitHub's hosted Linux runners have no
+  GPU either. Plan 2 can be tested functionally there; Linux GPU performance
+  and VA-API decode (plan 3) need native Linux hardware.
+- macOS is tested only in CI, so anything that needs a person at the machine
+  (the Accessibility permission for system keys, visual checks) cannot be
+  checked until someone runs it on a Mac.

@@ -7,11 +7,19 @@ set shell := ["C:/Program Files/Git/bin/bash.exe", "-cu"]
 [unix]
 set shell := ["bash", "-cu"]
 
-targets := "x86_64-pc-windows-msvc aarch64-pc-windows-msvc"
+windows_targets := "x86_64-pc-windows-msvc aarch64-pc-windows-msvc"
 
+# Windows: check both Windows targets, then clippy for the host.
+[windows]
 check:
-    @command -v clang-cl >/dev/null || { echo "error: clang-cl is not on PATH. The rustls crypto provider (aws-lc-sys) needs it to build for aarch64-pc-windows-msvc. Install LLVM ('scoop install llvm' or the Visual Studio 'C++ Clang Compiler for Windows' component) and put its bin directory on PATH." >&2; exit 1; }
-    for t in {{targets}}; do cargo check --workspace --all-targets --target $t || exit 1; done
+    @command -v clang-cl >/dev/null || { echo "error: clang-cl is not on PATH. The rustls crypto provider (aws-lc-sys) needs it to build for aarch64-pc-windows-msvc. Install LLVM ('winget install LLVM.LLVM', 'scoop install llvm' or the Visual Studio 'C++ Clang Compiler for Windows' component) and put its bin directory on PATH." >&2; exit 1; }
+    for t in {{windows_targets}}; do cargo check --workspace --all-targets --target $t || exit 1; done
+    cargo clippy --workspace --all-targets -- -D warnings
+
+# Linux and macOS: check and clippy for the host target.
+[unix]
+check:
+    cargo check --workspace --all-targets
     cargo clippy --workspace --all-targets -- -D warnings
 
 test:
