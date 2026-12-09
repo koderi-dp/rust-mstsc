@@ -146,5 +146,8 @@ pub fn target(addr: SocketAddr, password: &str) -> Target {
         password: Secret::new(password.to_owned()),
         width: WIDTH,
         height: HEIGHT,
+        // The test server's certificate is self-signed.
+        accept_invalid_certificate: true,
+        allow_tls_only: false,
     }
 }

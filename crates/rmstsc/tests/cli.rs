@@ -55,3 +55,19 @@ fn metrics_and_debug_output_do_not_contain_password() {
 fn password_is_not_a_command_line_option() {
     assert!(Args::try_parse_from(["rmstsc", "h", "--user", "u", "--password", "x"]).is_err());
 }
+
+#[test]
+fn insecure_options_are_off_by_default_and_opt_in() {
+    let args = Args::try_parse_from(["rmstsc", "h", "--user", "u"]).unwrap();
+    let t = target_from(&args, "p".into());
+    assert!(!t.accept_invalid_certificate);
+    assert!(!t.allow_tls_only);
+
+    let args = Args::try_parse_from([
+        "rmstsc", "h", "--user", "u", "--insecure-accept-any-certificate", "--allow-tls-only",
+    ])
+    .unwrap();
+    let t = target_from(&args, "p".into());
+    assert!(t.accept_invalid_certificate);
+    assert!(t.allow_tls_only);
+}

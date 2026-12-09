@@ -19,6 +19,12 @@ pub struct Args {
     /// Stop after this many seconds (0 = run until Ctrl+C).
     #[arg(long, default_value_t = 0)]
     pub duration: u64,
+    /// Do NOT validate the server certificate. Exposes the password to a man-in-the-middle.
+    #[arg(long)]
+    pub insecure_accept_any_certificate: bool,
+    /// Also offer plain TLS security (no NLA). Weaker authentication; only for servers without NLA.
+    #[arg(long)]
+    pub allow_tls_only: bool,
     /// Write metrics JSON here on exit.
     #[arg(long)]
     pub metrics: Option<PathBuf>,
@@ -33,5 +39,7 @@ pub fn target_from(args: &Args, password: String) -> Target {
         password: Secret::new(password),
         width: args.width,
         height: args.height,
+        accept_invalid_certificate: args.insecure_accept_any_certificate,
+        allow_tls_only: args.allow_tls_only,
     }
 }

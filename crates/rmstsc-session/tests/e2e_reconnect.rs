@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use rmstsc_chaos::ChaosProxy;
 use rmstsc_resilience::{Backoff, Limits, ReconnectController, StopReason};
-use rmstsc_session::{IronRdpEngine, SessionEvent, Supervisor};
+use rmstsc_session::{IronRdpEngine, SessionEvent, Supervisor, Target};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -22,9 +22,15 @@ struct Rig {
 }
 
 async fn rig(password: &str) -> Rig {
+    rig_with(password, |_| {}).await
+}
+
+async fn rig_with(password: &str, tweak: impl FnOnce(&mut Target)) -> Rig {
     let server = support::spawn_test_server().await.unwrap();
     let proxy = ChaosProxy::start(server.addr).await.unwrap();
-    let engine = IronRdpEngine::new(&support::target(proxy.addr(), password)).unwrap();
+    let mut target = support::target(proxy.addr(), password);
+    tweak(&mut target);
+    let engine = IronRdpEngine::new(&target).unwrap();
     let (tx, rx) = mpsc::channel(256);
     let close = CancellationToken::new();
     let supervisor = Supervisor::new(engine, ReconnectController::new(Backoff::default(), Limits::default()));
@@ -125,6 +131,17 @@ async fn user_close_stops_cleanly() {
         .await
         .expect("no stop within 5 s");
         assert!(matches!(ev, SessionEvent::Stopped(StopReason::UserClosed)), "got {ev:?}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn self_signed_certificate_is_rejected_by_default() {
+    limit(async {
+        let mut r = rig_with("pass", |t| t.accept_invalid_certificate = false).await;
+        let ev = wait_for(&mut r.rx, |e| matches!(e, SessionEvent::Stopped(_) | SessionEvent::Connected)).await;
+        assert!(matches!(ev, SessionEvent::Stopped(StopReason::NegotiationFailed)), "got {ev:?}");
+        assert_eq!(r.proxy.connections_accepted(), 1, "a certificate failure must not be retried");
     })
     .await;
 }

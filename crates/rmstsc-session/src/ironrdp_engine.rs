@@ -3,7 +3,8 @@ use std::fmt;
 use ironrdp_client::config::{Config, ConfigBuilder, Destination};
 use ironrdp_client::output_channel::output_channel;
 use ironrdp_client::rdp::{AutoReconnectDecision, RdpClient, RdpOutputEvent};
-use ironrdp_connector::ConnectorErrorKind;
+use ironrdp_connector::{ConnectorError, ConnectorErrorKind};
+use ironrdp_tls::CertificateValidation;
 use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
 use ironrdp_session::GracefulDisconnectReason;
 use rmstsc_resilience::{ConnectFailure, SessionEnd};
@@ -50,6 +51,12 @@ pub struct Target {
     pub password: Secret,
     pub width: u16,
     pub height: u16,
+    /// Skip TLS server-certificate validation. Opens the connection to a man-in-the-middle
+    /// that can steal the password; default `false`.
+    pub accept_invalid_certificate: bool,
+    /// Also offer plain TLS security (no NLA/CredSSP). The server then sees the password
+    /// in a graphical login after the TLS handshake; default `false` (NLA only).
+    pub allow_tls_only: bool,
 }
 
 pub struct IronRdpEngine {
@@ -58,7 +65,22 @@ pub struct IronRdpEngine {
 
 impl IronRdpEngine {
     pub fn new(target: &Target) -> anyhow::Result<Self> {
+        if target.accept_invalid_certificate {
+            tracing::warn!("server certificate validation is DISABLED; the connection is open to man-in-the-middle attacks");
+        }
+        if target.allow_tls_only {
+            tracing::warn!("plain TLS security (without NLA) is allowed; this weakens authentication");
+        }
+        let validation = if target.accept_invalid_certificate {
+            CertificateValidation::DangerouslyAcceptInvalidCertificate
+        } else {
+            CertificateValidation::Strict
+        };
         let mut builder = ConfigBuilder::new()
+            .with_certificate_validation(validation)
+            // NLA (CredSSP) is always offered; plain TLS only on explicit opt-in.
+            .with_credssp(true)
+            .with_tls(target.allow_tls_only)
             .with_destination(Destination::from_parts(target.host.clone(), target.port))
             .with_username(target.username.clone())
             .with_password(target.password.expose())
@@ -76,9 +98,22 @@ impl IronRdpEngine {
     }
 }
 
-pub(crate) fn classify_connect_error(kind: &ConnectorErrorKind) -> ConnectFailure {
+/// `ironrdp_error::Error` has no context accessor; its `Display` starts with `[context]`.
+fn context_of(error: &ConnectorError) -> String {
+    let text = error.to_string();
+    text.strip_prefix('[')
+        .and_then(|rest| rest.split(']').next())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+pub(crate) fn classify_connect_error(error: &ConnectorError) -> ConnectFailure {
     use ConnectorErrorKind as K;
-    match kind {
+    // A failed TLS handshake (untrusted or mismatched certificate) must never be retried blindly.
+    if matches!(error.kind(), K::Custom) && context_of(error) == "TLS upgrade" {
+        return ConnectFailure::Negotiation;
+    }
+    match error.kind() {
         K::Credssp(_) | K::AccessDenied | K::EntraAuth(_) | K::Rdstls(_) => ConnectFailure::Auth,
         K::Negotiation(_) => ConnectFailure::Negotiation,
         K::Encode(_) | K::Decode(_) => ConnectFailure::Protocol,
@@ -172,7 +207,7 @@ async fn drive(config: Config, events: mpsc::Sender<EngineEvent>, close: Cancell
                 Some(EngineEvent::ReconnectPrompt { respond: tx })
             }
             RdpOutputEvent::ConnectionFailure(e) => {
-                break SessionEnd::ConnectFailed(classify_connect_error(e.kind()));
+                break SessionEnd::ConnectFailed(classify_connect_error(&e));
             }
             RdpOutputEvent::Terminated(result) => break classify_termination(&result),
             _ => None,
@@ -188,6 +223,7 @@ async fn drive(config: Config, events: mpsc::Sender<EngineEvent>, close: Cancell
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -196,19 +232,47 @@ mod tests {
         assert_eq!(format!("{s:?}"), "***");
         assert_eq!(s.expose(), "hunter2");
         let t = Target { host: "h".into(), port: 3389, username: "u".into(), domain: None,
-                         password: s, width: 800, height: 600 };
+                         password: s, width: 800, height: 600,
+                         accept_invalid_certificate: false, allow_tls_only: false };
         assert!(!format!("{t:?}").contains("hunter2"));
     }
     #[test] fn connect_errors_are_classified() {
         use ironrdp_connector::ConnectorErrorKind as K;
-        assert_eq!(classify_connect_error(&K::AccessDenied), ConnectFailure::Auth);
-        assert_eq!(classify_connect_error(&K::General), ConnectFailure::Network);
-        assert_eq!(classify_connect_error(&K::Reason("x".into())), ConnectFailure::Network);
+        let err = |kind| ConnectorError::new("test", kind);
+        assert_eq!(classify_connect_error(&err(K::AccessDenied)), ConnectFailure::Auth);
+        assert_eq!(classify_connect_error(&err(K::General)), ConnectFailure::Network);
+        assert_eq!(classify_connect_error(&err(K::Reason("x".into()))), ConnectFailure::Network);
+    }
+    #[test] fn failed_tls_handshake_is_a_negotiation_failure() {
+        use ironrdp_connector::ConnectorErrorExt as _;
+        let e = ConnectorError::custom("TLS upgrade", std::io::Error::other("certificate is not trusted"));
+        assert_eq!(classify_connect_error(&e), ConnectFailure::Negotiation);
     }
     #[test] fn engine_builds_from_a_target() {
         let t = Target { host: "127.0.0.1".into(), port: 3389, username: "u".into(), domain: None,
-                         password: Secret::new("p".into()), width: 800, height: 600 };
+                         password: Secret::new("p".into()), width: 800, height: 600,
+                         accept_invalid_certificate: false, allow_tls_only: false };
         assert!(IronRdpEngine::new(&t).is_ok());
+    }
+    fn secure_target() -> Target {
+        Target { host: "h".into(), port: 3389, username: "u".into(), domain: None,
+                 password: Secret::new("p".into()), width: 800, height: 600,
+                 accept_invalid_certificate: false, allow_tls_only: false }
+    }
+    #[test] fn engine_defaults_to_strict_certificates_and_nla_only() {
+        let e = IronRdpEngine::new(&secure_target()).unwrap();
+        assert_eq!(e.config.certificate_validation(), CertificateValidation::Strict);
+        assert!(!e.config.connector().enable_tls, "plain TLS must not be offered by default");
+        assert!(e.config.connector().enable_credssp);
+    }
+    #[test] fn opt_outs_relax_the_defaults() {
+        let mut t = secure_target();
+        t.accept_invalid_certificate = true;
+        t.allow_tls_only = true;
+        let e = IronRdpEngine::new(&t).unwrap();
+        assert_eq!(e.config.certificate_validation(), CertificateValidation::DangerouslyAcceptInvalidCertificate);
+        assert!(e.config.connector().enable_tls);
+        assert!(e.config.connector().enable_credssp);
     }
     #[test] fn terminations_are_classified() {
         use ironrdp_session::GracefulDisconnectReason as R;

@@ -21,6 +21,12 @@ cargo run -p rmstsc -- <host> --user <name> --duration 60 --metrics metrics.json
 
 Options: `--port` (3389), `--domain`, `--width` (1280), `--height` (720), `--duration` seconds (0 = until Ctrl+C), `--metrics` path for a JSON summary written on exit.
 
+Security options (both off by default; each logs a warning when used):
+
+- By default the server certificate is validated against the Windows trust store and only NLA (CredSSP) security is offered, so a man-in-the-middle cannot capture the password. Connect by the name in the server's certificate.
+- `--insecure-accept-any-certificate` skips certificate validation (needed for servers with self-signed certificates). The password can then be stolen by anyone on the network path.
+- `--allow-tls-only` also offers plain TLS security without NLA, for servers that do not support NLA. The password is then sent in the graphical login after the TLS handshake.
+
 ## Exit codes
 
 | Code | Meaning |
