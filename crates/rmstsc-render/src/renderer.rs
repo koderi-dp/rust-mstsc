@@ -1,0 +1,210 @@
+use crate::scale::Viewport;
+
+/// A changed rectangle of the framebuffer, in desktop pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirtyRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+struct DesktopTexture {
+    texture: wgpu::Texture,
+    /// Bind groups for nearest sampling (unscaled) and linear sampling (scaled).
+    nearest: wgpu::BindGroup,
+    linear: wgpu::BindGroup,
+    width: u16,
+    height: u16,
+}
+
+/// Draws the remote desktop: keeps it in one texture, uploads only changed rectangles, and draws it
+/// scaled into a viewport of the current render pass.
+pub struct Renderer {
+    pipeline: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+    nearest_sampler: wgpu::Sampler,
+    linear_sampler: wgpu::Sampler,
+    texture_format: wgpu::TextureFormat,
+    desktop: Option<DesktopTexture>,
+}
+
+impl Renderer {
+    /// `target_format` is the format of the surface or texture the renderer draws into.
+    pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("rmstsc desktop shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
+        });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("rmstsc desktop"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("rmstsc desktop"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("rmstsc desktop"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let sampler = |filter| {
+            device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("rmstsc desktop"),
+                mag_filter: filter,
+                min_filter: filter,
+                ..Default::default()
+            })
+        };
+        Self {
+            pipeline,
+            layout,
+            nearest_sampler: sampler(wgpu::FilterMode::Nearest),
+            linear_sampler: sampler(wgpu::FilterMode::Linear),
+            // The desktop's bytes are sRGB-encoded already. With an sRGB target the texture is read
+            // as sRGB too, so the shader's decode and the target's encode cancel out.
+            texture_format: if target_format.is_srgb() {
+                wgpu::TextureFormat::Bgra8UnormSrgb
+            } else {
+                wgpu::TextureFormat::Bgra8Unorm
+            },
+            desktop: None,
+        }
+    }
+
+    /// The size of the desktop texture, once something was uploaded.
+    pub fn desktop_size(&self) -> Option<(u16, u16)> {
+        self.desktop.as_ref().map(|d| (d.width, d.height))
+    }
+
+    /// Uploads the `dirty` part of a `width` x `height` framebuffer (`pixels`: row-major,
+    /// `0x00RRGGBB`). A new size replaces the texture and uploads all of it, whatever `dirty` says.
+    /// Calls with an empty size or too few pixels are ignored.
+    pub fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u16,
+        height: u16,
+        pixels: &[u32],
+        dirty: DirtyRect,
+    ) {
+        let (w, h) = (u32::from(width), u32::from(height));
+        if w == 0 || h == 0 || pixels.len() < (w * h) as usize {
+            return;
+        }
+        let mut rect = dirty;
+        if self.desktop_size() != Some((width, height)) {
+            self.desktop = Some(self.create_texture(device, width, height));
+            rect = DirtyRect { x: 0, y: 0, width: w, height: h };
+        }
+        // Keep the rectangle inside the framebuffer.
+        let x = rect.x.min(w);
+        let y = rect.y.min(h);
+        let rect_w = rect.width.min(w - x);
+        let rect_h = rect.height.min(h - y);
+        let Some(desktop) = &self.desktop else { return };
+        if rect_w == 0 || rect_h == 0 {
+            return;
+        }
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &desktop.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x, y, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytemuck::cast_slice(pixels),
+            wgpu::TexelCopyBufferLayout {
+                offset: u64::from(y * w + x) * 4,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d { width: rect_w, height: rect_h, depth_or_array_layers: 1 },
+        );
+    }
+
+    /// Draws the desktop into `viewport` of the current pass; the rest of the target keeps whatever
+    /// the pass cleared it to. Nothing is drawn before the first upload or into an empty viewport.
+    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, viewport: Viewport) {
+        let Some(desktop) = &self.desktop else { return };
+        if viewport.width <= 0.0 || viewport.height <= 0.0 {
+            return;
+        }
+        let unscaled = viewport.width == f32::from(desktop.width) && viewport.height == f32::from(desktop.height);
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, if unscaled { &desktop.nearest } else { &desktop.linear }, &[]);
+        pass.set_viewport(viewport.x, viewport.y, viewport.width, viewport.height, 0.0, 1.0);
+        pass.draw(0..3, 0..1);
+    }
+
+    fn create_texture(&self, device: &wgpu::Device, width: u16, height: u16) -> DesktopTexture {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("rmstsc desktop"),
+            size: wgpu::Extent3d { width: u32::from(width), height: u32::from(height), depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.texture_format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = |sampler: &wgpu::Sampler| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("rmstsc desktop"),
+                layout: &self.layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
+                ],
+            })
+        };
+        DesktopTexture {
+            nearest: bind_group(&self.nearest_sampler),
+            linear: bind_group(&self.linear_sampler),
+            texture,
+            width,
+            height,
+        }
+    }
+}

@@ -6,7 +6,13 @@ license.workspace = true
 description = "wgpu renderer for the remote desktop framebuffer."
 
 [dependencies]
+rmstsc-input = { path = "../rmstsc-input" }
 wgpu.workspace = true
+# Safe reinterpretation of the u32 pixels as bytes for upload.
+bytemuck = "1"
+
+[dev-dependencies]
+pollster = "0.4"
 
 [lints]
 workspace = true

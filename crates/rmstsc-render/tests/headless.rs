@@ -1,0 +1,173 @@
+//! Renders into an offscreen texture on a software adapter (WARP on Windows, llvmpipe or lavapipe
+//! on Linux) and compares the pixels read back. Without any adapter the tests print `SKIPPED` and
+//! return: they are never silently counted as checked on a machine that cannot run them.
+#![allow(clippy::unwrap_used)]
+
+use rmstsc_render::{DirtyRect, Renderer, Viewport};
+
+struct Gpu {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+}
+
+fn gpu(test: &str) -> Option<Gpu> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        force_fallback_adapter: true,
+        ..Default::default()
+    }));
+    let adapter = match adapter {
+        Ok(a) => a,
+        Err(e) => {
+            println!("SKIPPED {test}: no wgpu fallback adapter ({e})");
+            return None;
+        }
+    };
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+    Some(Gpu { device, queue })
+}
+
+/// Clears a `width` x `height` target of `format` to black, draws the renderer into `viewport`,
+/// and returns the target's pixels as BGRA bytes packed into `u32` (0xAARRGGBB).
+fn render(gpu: &Gpu, renderer: &Renderer, format: wgpu::TextureFormat, (width, height): (u32, u32), viewport: Viewport) -> Vec<u32> {
+    let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
+    let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("test target"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    // Buffer copies need rows padded to 256 bytes.
+    let padded_row = (width * 4).div_ceil(256) * 256;
+    let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("readback"),
+        size: u64::from(padded_row * height),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("test pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+            })],
+            ..Default::default()
+        });
+        renderer.draw(&mut pass, viewport);
+    }
+    encoder.copy_texture_to_buffer(
+        target.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded_row), rows_per_image: Some(height) },
+        },
+        size,
+    );
+    gpu.queue.submit([encoder.finish()]);
+    let slice = readback.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |r| r.unwrap());
+    gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let bytes = slice.get_mapped_range();
+    let mut pixels = Vec::new();
+    for row in bytes.chunks(padded_row as usize).take(height as usize) {
+        for px in row[..(width * 4) as usize].chunks_exact(4) {
+            pixels.push(u32::from_le_bytes([px[0], px[1], px[2], px[3]]));
+        }
+    }
+    pixels
+}
+
+fn full(width: u32, height: u32) -> DirtyRect {
+    DirtyRect { x: 0, y: 0, width, height }
+}
+
+/// Framebuffer pixels (0x00RRGGBB) as the target shows them: alpha forced to opaque.
+fn opaque(pixels: &[u32]) -> Vec<u32> {
+    pixels.iter().map(|p| p | 0xFF00_0000).collect()
+}
+
+const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
+
+#[test]
+fn bgra_pixels_render_unchanged_at_native_size() {
+    let Some(gpu) = gpu("bgra_pixels_render_unchanged_at_native_size") else { return };
+    let desktop: Vec<u32> = (0..16u32).map(|i| (i * 0x0F) << 16 | (255 - i * 0x0F) << 8 | (i * 7)).collect();
+    let mut renderer = Renderer::new(&gpu.device, FORMAT);
+    renderer.upload(&gpu.device, &gpu.queue, 4, 4, &desktop, full(4, 4));
+    assert_eq!(renderer.desktop_size(), Some((4, 4)));
+    let shown = render(&gpu, &renderer, FORMAT, (4, 4), Viewport { x: 0.0, y: 0.0, width: 4.0, height: 4.0 });
+    assert_eq!(shown, opaque(&desktop));
+}
+
+#[test]
+fn partial_upload_changes_only_the_dirty_rect() {
+    let Some(gpu) = gpu("partial_upload_changes_only_the_dirty_rect") else { return };
+    let mut renderer = Renderer::new(&gpu.device, FORMAT);
+    renderer.upload(&gpu.device, &gpu.queue, 4, 4, &[0x00FF_0000; 16], full(4, 4));
+    // The whole framebuffer turned green, but only the 2x2 centre is reported as changed: the
+    // renderer must upload exactly that rectangle.
+    renderer.upload(&gpu.device, &gpu.queue, 4, 4, &[0x0000_FF00; 16], DirtyRect { x: 1, y: 1, width: 2, height: 2 });
+    let shown = render(&gpu, &renderer, FORMAT, (4, 4), Viewport { x: 0.0, y: 0.0, width: 4.0, height: 4.0 });
+    for y in 0..4 {
+        for x in 0..4 {
+            let inside = (1..3).contains(&x) && (1..3).contains(&y);
+            let expected = if inside { 0xFF00_FF00 } else { 0xFFFF_0000 };
+            assert_eq!(shown[y * 4 + x], expected, "pixel ({x}, {y})");
+        }
+    }
+}
+
+#[test]
+fn a_new_desktop_size_replaces_the_texture() {
+    let Some(gpu) = gpu("a_new_desktop_size_replaces_the_texture") else { return };
+    let mut renderer = Renderer::new(&gpu.device, FORMAT);
+    renderer.upload(&gpu.device, &gpu.queue, 4, 4, &[0x00FF_0000; 16], full(4, 4));
+    // A resize arrives with only part marked dirty; the new texture must still be filled entirely.
+    renderer.upload(&gpu.device, &gpu.queue, 2, 2, &[0x0000_00FF; 4], DirtyRect { x: 0, y: 0, width: 1, height: 1 });
+    assert_eq!(renderer.desktop_size(), Some((2, 2)));
+    let shown = render(&gpu, &renderer, FORMAT, (2, 2), Viewport { x: 0.0, y: 0.0, width: 2.0, height: 2.0 });
+    assert_eq!(shown, [0xFF00_00FF; 4]);
+}
+
+#[test]
+fn letterbox_bars_stay_as_cleared() {
+    let Some(gpu) = gpu("letterbox_bars_stay_as_cleared") else { return };
+    let mut renderer = Renderer::new(&gpu.device, FORMAT);
+    renderer.upload(&gpu.device, &gpu.queue, 2, 2, &[0x00FF_FFFF; 4], full(2, 2));
+    let shown = render(&gpu, &renderer, FORMAT, (4, 2), Viewport { x: 1.0, y: 0.0, width: 2.0, height: 2.0 });
+    assert_eq!(shown, [0xFF00_0000, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFF00_0000, 0xFF00_0000, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFF00_0000]);
+}
+
+#[test]
+fn srgb_targets_keep_the_colours() {
+    // Window surfaces are often sRGB. The desktop's bytes are already sRGB-encoded, so they must
+    // reach the screen unchanged, not be encoded a second time.
+    let Some(gpu) = gpu("srgb_targets_keep_the_colours") else { return };
+    let format = wgpu::TextureFormat::Bgra8UnormSrgb;
+    let desktop = [0x0020_4080, 0x00C0_8040, 0x0000_0000, 0x00FF_FFFF];
+    let mut renderer = Renderer::new(&gpu.device, format);
+    renderer.upload(&gpu.device, &gpu.queue, 2, 2, &desktop, full(2, 2));
+    let shown = render(&gpu, &renderer, format, (2, 2), Viewport { x: 0.0, y: 0.0, width: 2.0, height: 2.0 });
+    for (got, want) in shown.iter().zip(opaque(&desktop)) {
+        let distance = (0..3).map(|i| ((got >> (8 * i)) & 0xFF).abs_diff((want >> (8 * i)) & 0xFF)).max().unwrap();
+        assert!(distance <= 1, "got {got:08x}, want {want:08x}");
+    }
+}
+
+#[test]
+fn nothing_is_drawn_before_the_first_upload() {
+    let Some(gpu) = gpu("nothing_is_drawn_before_the_first_upload") else { return };
+    let renderer = Renderer::new(&gpu.device, FORMAT);
+    assert_eq!(renderer.desktop_size(), None);
+    let shown = render(&gpu, &renderer, FORMAT, (2, 2), Viewport { x: 0.0, y: 0.0, width: 2.0, height: 2.0 });
+    assert_eq!(shown, [0xFF00_0000; 4]);
+}
