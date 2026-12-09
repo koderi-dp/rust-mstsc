@@ -68,8 +68,18 @@ For plans 2, 3 and 8. Reported only; no code uses it yet.
   | H.264 | Microsoft H264 Video Decoder MFT | synchronous, software-registered |
   | HEVC | HEVCVideoExtension (Store package 2.5.48, ARM64) | synchronous, software-registered |
   | VP9 | VP9VideoExtensionDecoder | synchronous, software-registered |
-  | AV1 | none (AV1 Video Extension not installed) | |
+  | AV1 | AV1VideoExtension (Store package 2.0.35, ARM64, installed 2026-12-09) | synchronous, software-registered |
 
-  So on this machine GPU decode is reachable only by giving the Microsoft
-  decoders a D3D11 device manager (DXVA). Plan 3 must not look for a vendor
-  MFT, and AV1 needs the Store's AV1 Video Extension.
+- GPU decode through those MFTs: a second throwaway script created a D3D11
+  hardware device (`D3D11_CREATE_DEVICE_VIDEO_SUPPORT`), wrapped it in an
+  `IMFDXGIDeviceManager`, activated each decoder above and sent
+  `MFT_MESSAGE_SET_D3D_MANAGER`. All four report `MF_SA_D3D11_AWARE = 1`
+  and accept the device (`S_OK`): H.264, HEVC, VP9 and AV1. This is mstsc's
+  decode path (doc 03). "Software-registered" describes only the
+  registration; with a D3D11 device the MFT decodes through DXVA on the GPU.
+  Not yet shown: an actual frame decoded with output in a D3D11 texture
+  (`IMFDXGIBuffer`). That is plan 3's first test.
+- IronRDP at the pinned commit (`ironrdp-egfx-native`, `media_foundation.rs`)
+  creates the same Microsoft H.264 MFT without a D3D manager, so our client
+  currently decodes H.264 on the CPU. Plan 3 adds the device manager rather
+  than a new decoder; it must not look for a vendor MFT.
