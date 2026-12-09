@@ -1,13 +1,20 @@
 # rust-mstsc
 
-A headless Rust RDP client built on IronRDP's client engine. It survives link drops with backoff, falls back to a credential reconnect when the server's reconnect cookie is gone, and stops for the right reasons (wrong password, server logoff, attempts exhausted). It builds for x64 and ARM64 Windows; the unit and supervisor tests run on both, and the end-to-end fault-injection tests run on x64 only. See [docs/05-roadmap.md](docs/05-roadmap.md) for the plan.
+A headless Rust RDP client built on IronRDP's client engine. It survives link drops with backoff, falls back to a credential reconnect when the server's reconnect cookie is gone, and stops for the right reasons (wrong password, server logoff, attempts exhausted). It builds for x64 and ARM64 Windows; all tests compile for both targets; they can run only on the machine's own architecture, so the end-to-end fault-injection tests have not run on ARM64. See [docs/05-roadmap.md](docs/05-roadmap.md) for the plan.
+
+## Prerequisites
+
+- Rust 1.94.1, installed automatically through `rust-toolchain.toml` (rustup).
+- The ARM64 target for that toolchain: `rustup target add aarch64-pc-windows-msvc` (run inside the project).
+- LLVM with `clang-cl` on PATH, needed because the rustls crypto provider (`aws-lc-sys`) is built from C for ARM64: `scoop install llvm` (then add `%USERPROFILE%\scooppps\llvm\currentin` to PATH) or the Visual Studio "C++ Clang Compiler for Windows" component. `just check` stops early with a message if `clang-cl` is missing.
+- [`just`](https://github.com/casey/just) and a shell for it (Git Bash).
 
 ## Build
 
 ```powershell
 just check   # cargo check on x64 and ARM64, plus clippy
 just test    # unit and supervisor tests (all crates)
-just e2e     # end-to-end reconnect tests against the chaos proxy (x86_64 only: the test server's crypto provider needs clang-cl on ARM64)
+just e2e     # end-to-end reconnect tests against the chaos proxy (run on the host architecture)
 ```
 
 ## Run

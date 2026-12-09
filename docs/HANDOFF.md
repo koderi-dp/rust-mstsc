@@ -46,11 +46,10 @@ Verify with `just check`, `just test`, `just e2e`.
   desktop. With it off, a silently dead link is noticed only when TCP gives
   up, which can take minutes. Plan 4 must solve this properly (own the
   socket for TCP keepalive, or add a probe upstream).
-- Certificate pinning was NOT added. IronRDP's validation callback works only
-  with its rustls backend, which does not build for ARM64 here. Self-signed
-  hosts need the certificate imported into the Windows store, or
-  `--insecure-accept-any-certificate`. Open decision: install `clang-cl` and
-  switch to rustls, or wait for upstream.
+- Certificate pinning exists: `--cert-sha256` (see `README.md`). It is an
+  exception to strict validation, not a restriction, because IronRDP calls the
+  callback only after strict validation fails. Every rejected leaf's
+  fingerprint is logged at warn level.
 - Transient server disconnects (crashes, out of memory, shutdown, reboot,
   protocol errors) are retried; logoff, admin disconnect, replaced
   connection, timeouts, licensing and policy denials are final.
@@ -61,16 +60,21 @@ Verify with `just check`, `just test`, `just e2e`.
 ## Not done, needs a person or hardware
 
 - No run against a real Windows host yet. The manual check is in `README.md`.
-- ARM64 is compile-checked only. The end-to-end tests are x64-only because the
-  test server's crypto dependencies need `clang-cl` on ARM64.
+- ARM64 is compile-checked only, end-to-end tests included. They cannot run on
+  an x64 machine; run `just e2e` on ARM64 hardware.
 - Nothing has run on Snapdragon hardware.
 
 ## Things that are easy to get wrong
 
 - IronRDP is pinned to commit `5f0c63d7db4e93ec759afaef003a968358e7eec2`.
   Never depend on a branch. Its source is in cargo's git checkout cache.
-- Use IronRDP's `native-tls` feature. `rustls` does not build for ARM64 on a
-  machine without `clang-cl`.
+- The TLS backend is IronRDP's `rustls` feature (aws-lc-rs). Building for ARM64
+  needs `clang-cl` on PATH (`scoop install llvm`); `just check` fails early
+  without it. Trust roots for strict validation: the current user's Windows
+  `Root` store, through `rustls-native-certs`.
+- The test server and the client must use the same rustls crypto provider
+  (aws-lc-rs). Enabling `ring` as well makes rustls panic on an ambiguous
+  default provider.
 - The toolchain is pinned to 1.94.1. The ARM64 target must be added for that
   toolchain: `rustup target add aarch64-pc-windows-msvc` inside the project.
 - IronRDP's `RdpClient::run()` is not `Send`. The adapter runs it on its own

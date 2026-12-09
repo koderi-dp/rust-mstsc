@@ -14,6 +14,7 @@
 
 - IronRDP dependency: `git = "https://github.com/Devolutions/IronRDP"`, `rev = "5f0c63d7db4e93ec759afaef003a968358e7eec2"`. Never a branch.
 - `ironrdp-client` needs exactly one TLS feature; use `native-tls` (Windows Schannel). Verified 2026-12-09: `rustls` builds on x64 but fails on ARM64 because its `aws-lc-sys` dependency needs `clang-cl`, which is not installed; `native-tls` checks clean on ARM64 and has no C build step.
+  - Update 2026-12-09 (later): LLVM 23 (clang-cl) was installed, `rustls` (aws-lc-rs) now checks clean on ARM64, and the workspace uses `rustls` instead of `native-tls`; this enabled certificate pinning and ARM64 e2e builds. The text above records the earlier state.
 - The toolchain 1.94.1 needs `rustup target add aarch64-pc-windows-msvc` run once inside the workspace (targets are per toolchain).
 - Toolchain: `rust-toolchain.toml` with `channel = "1.94.1"`, components `rustfmt`, `clippy`.
 - Every crate must build for `x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc`.
