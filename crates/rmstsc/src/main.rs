@@ -1,1 +1,97 @@
-fn main() {}
+use std::process::ExitCode;
+use std::time::Duration;
+
+use clap::Parser;
+use rmstsc::args::{Args, target_from};
+use rmstsc::metrics::Metrics;
+use rmstsc_resilience::{Backoff, Limits, ReconnectController, StopReason};
+use rmstsc_session::{IronRdpEngine, SessionEvent, Supervisor};
+use tokio::sync::mpsc;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+const EXIT_NO_PASSWORD: u8 = 64;
+
+fn exit_code(reason: StopReason) -> u8 {
+    match reason {
+        StopReason::UserClosed => 0,
+        StopReason::AuthFailed => 2,
+        StopReason::NegotiationFailed => 3,
+        StopReason::ServerClosed => 4,
+        StopReason::AttemptsExhausted | StopReason::OutageTooLong => 5,
+    }
+}
+
+fn main() -> ExitCode {
+    let args = Args::parse();
+    let Ok(password) = std::env::var("RMSTSC_PASSWORD") else {
+        eprintln!("RMSTSC_PASSWORD is not set");
+        return ExitCode::from(EXIT_NO_PASSWORD);
+    };
+    tracing_subscriber::fmt().with_writer(std::io::stderr).init();
+
+    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("cannot start runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(run(args, password)) {
+        Ok(code) => ExitCode::from(code),
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(args: Args, password: String) -> anyhow::Result<u8> {
+    let target = target_from(&args, password);
+    let engine = IronRdpEngine::new(&target)?;
+    drop(target);
+    let controller = ReconnectController::new(Backoff::default(), Limits::default());
+    let supervisor = Supervisor::new(engine, controller);
+
+    let close = CancellationToken::new();
+    {
+        let close = close.clone();
+        tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                close.cancel();
+            }
+        });
+    }
+    if args.duration > 0 {
+        let close = close.clone();
+        let secs = args.duration;
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(secs)).await;
+            close.cancel();
+        });
+    }
+
+    let start = Instant::now();
+    let (tx, mut rx) = mpsc::channel(256);
+    let sup = tokio::spawn(supervisor.run(tx, close));
+
+    let mut metrics = Metrics::default();
+    while let Some(event) = rx.recv().await {
+        metrics.record(&event, start.elapsed());
+        match &event {
+            SessionEvent::Frame(_) => {}
+            SessionEvent::Connecting { attempt } => tracing::info!(attempt, "connecting"),
+            SessionEvent::Connected => tracing::info!("connected"),
+            SessionEvent::Reconnecting { attempt, delay } => {
+                tracing::info!(attempt, delay_ms = delay.as_millis(), "reconnecting");
+            }
+            SessionEvent::Stopped(reason) => tracing::info!(?reason, "stopped"),
+        }
+    }
+    let reason = sup.await?;
+
+    if let Some(path) = &args.metrics {
+        std::fs::write(path, serde_json::to_string_pretty(&metrics)?)?;
+    }
+    Ok(exit_code(reason))
+}

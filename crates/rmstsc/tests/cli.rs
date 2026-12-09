@@ -1,0 +1,57 @@
+#![allow(clippy::unwrap_used)]
+
+use std::process::Command;
+use std::time::Duration;
+
+use clap::Parser;
+use rmstsc::args::{Args, target_from};
+use rmstsc::metrics::Metrics;
+use rmstsc_resilience::StopReason;
+use rmstsc_session::{Frame, SessionEvent};
+
+fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+#[test]
+fn metrics_records_outage_duration() {
+    let mut m = Metrics::default();
+    m.record(&SessionEvent::Connecting { attempt: 0 }, ms(0));
+    m.record(&SessionEvent::Connected, ms(400));
+    m.record(&SessionEvent::Frame(Frame { width: 1, height: 1, pixels: vec![0] }), ms(500));
+    m.record(&SessionEvent::Reconnecting { attempt: 1, delay: Duration::ZERO }, ms(10_000));
+    m.record(&SessionEvent::Connecting { attempt: 1 }, ms(10_000));
+    m.record(&SessionEvent::Connected, ms(12_500));
+    m.record(&SessionEvent::Stopped(StopReason::UserClosed), ms(13_000));
+    assert_eq!(m.connects, 2);
+    assert_eq!(m.reconnect_attempts, 1);
+    assert_eq!(m.frames, 1);
+    assert_eq!(m.first_connect_ms, Some(400));
+    assert_eq!(m.outages_ms, vec![2500]);
+    assert_eq!(m.stop_reason.as_deref(), Some("UserClosed"));
+}
+
+#[test]
+fn missing_password_exits_64() {
+    let out = Command::new(env!("CARGO_BIN_EXE_rmstsc"))
+        .args(["localhost", "--user", "u"])
+        .env_remove("RMSTSC_PASSWORD")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(64));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("RMSTSC_PASSWORD is not set"));
+}
+
+#[test]
+fn metrics_and_debug_output_do_not_contain_password() {
+    let args = Args::try_parse_from(["rmstsc", "h", "--user", "u"]).unwrap();
+    let target = target_from(&args, "hunter2".into());
+    assert!(!format!("{target:?}").contains("hunter2"));
+    assert!(!format!("{args:?}").contains("hunter2"));
+    assert!(!serde_json::to_string(&Metrics::default()).unwrap().contains("hunter2"));
+}
+
+#[test]
+fn password_is_not_a_command_line_option() {
+    assert!(Args::try_parse_from(["rmstsc", "h", "--user", "u", "--password", "x"]).is_err());
+}
