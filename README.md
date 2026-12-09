@@ -7,7 +7,7 @@ A headless Rust RDP client built on IronRDP's client engine. It survives link dr
 - Rust 1.94.1, installed automatically through `rust-toolchain.toml` (rustup).
 - Both Windows targets for that toolchain, because `just check` checks both: `rustup target add aarch64-pc-windows-msvc x86_64-pc-windows-msvc` (run inside the project; the host's own target is already there).
 - LLVM with `clang-cl` on PATH, needed because the rustls crypto provider (`aws-lc-sys`) is built from C for ARM64: `winget install LLVM.LLVM` (installs the native build on ARM64; add `C:\Program Files\LLVM\bin` to PATH), `scoop install llvm` (then add `%USERPROFILE%\scoop\apps\llvm\current\bin` to PATH), or the Visual Studio "C++ Clang Compiler for Windows" component. `just check` stops early with a message if `clang-cl` is missing.
-- [`just`](https://github.com/casey/just) and a shell for it (Git Bash). The justfile runs `bash` from PATH; on a machine with WSL installed that is `C:\Windows\system32\bash.exe` (Linux), which cannot use the Windows toolchain. Put Git Bash first: `$env:PATH = "C:\Program Files\Git\bin;$env:PATH"`.
+- [`just`](https://github.com/casey/just) and a shell for it (Git Bash). On Windows the justfile runs `C:/Program Files/Git/bin/bash.exe` by full path, not `bash` from PATH, because on a machine with WSL that name resolves to the Linux shell. If Git is installed elsewhere, pass its bash: `just --shell <path-to-bash.exe> --shell-arg -cu check`.
 
 ## Build
 

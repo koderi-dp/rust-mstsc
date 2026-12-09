@@ -72,8 +72,9 @@ ARM64, toolchain `1.94.1-aarch64-pc-windows-msvc`, clang-cl 23.1.7 (winget
 
 No code changes were needed: nothing failed on ARM64. Fixed in docs: the
 README's scoop path held literal BEL and backspace bytes where `\apps` and
-`\bin` belonged; the README now names the x64 target, winget LLVM, and the
-WSL `bash` trap below.
+`\bin` belonged; the README now names the x64 target and winget LLVM. The
+justfile now calls Git Bash by full path on Windows (see the WSL `bash` trap
+below).
 
 Machine notes for plans 2, 3 and 8 (reported, not used by code yet):
 
@@ -102,9 +103,10 @@ Machine notes for plans 2, 3 and 8 (reported, not used by code yet):
 - The TLS backend is IronRDP's `rustls` feature (aws-lc-rs). Building for ARM64
   needs `clang-cl` on PATH (`winget install LLVM.LLVM` or `scoop install
   llvm`); `just check` fails early without it.
-- The justfile runs `bash` from PATH. Where WSL is installed that resolves to
-  `C:\Windows\system32\bash.exe`, the Linux shell, and the recipes would not
-  use the Windows toolchain. Put `C:\Program Files\Git\bin` first on PATH.
+- Where WSL is installed, `bash` on PATH is `C:\Windows\system32\bash.exe`,
+  the Linux shell, which cannot use the Windows toolchain. The justfile
+  therefore names `C:/Program Files/Git/bin/bash.exe` on Windows; with Git
+  elsewhere, use `just --shell <bash.exe> --shell-arg -cu <recipe>`.
 - `just check` needs both `x86_64-pc-windows-msvc` and
   `aarch64-pc-windows-msvc` added to the pinned toolchain. Trust roots for strict validation: the current user's Windows
   `Root` store, through `rustls-native-certs`.

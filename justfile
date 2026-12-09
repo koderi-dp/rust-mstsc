@@ -1,3 +1,10 @@
+# On Windows, `bash` on PATH is often WSL's (C:\Windows\system32\bash.exe), a
+# Linux shell that cannot use the Windows toolchain, so name Git Bash directly.
+# Git installed elsewhere: run `just --shell <path-to-bash.exe> --shell-arg -cu <recipe>`.
+[windows]
+set shell := ["C:/Program Files/Git/bin/bash.exe", "-cu"]
+
+[unix]
 set shell := ["bash", "-cu"]
 
 targets := "x86_64-pc-windows-msvc aarch64-pc-windows-msvc"
