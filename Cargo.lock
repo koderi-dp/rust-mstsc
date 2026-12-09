@@ -2480,6 +2480,10 @@ version = "0.1.0"
 [[package]]
 name = "rmstsc-chaos"
 version = "0.1.0"
+dependencies = [
+ "tokio",
+ "tokio-util",
+]
 
 [[package]]
 name = "rmstsc-resilience"
