@@ -97,9 +97,15 @@ jobs:
             echo "C:\\Program Files\\LLVM\\bin" >> "$GITHUB_PATH"
           fi
 
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: just@${{ env.JUST_VERSION }}
+      # Not taiki-e/install-action: on Windows runners it fails intermittently on a bash startup
+      # bug (actions/partner-runner-images#169). The official release zip needs only PowerShell.
+      - name: just
+        shell: pwsh
+        run: |
+          $zip = "just-$env:JUST_VERSION-x86_64-pc-windows-msvc.zip"
+          Invoke-WebRequest "https://github.com/casey/just/releases/download/$env:JUST_VERSION/$zip" -OutFile $zip
+          Expand-Archive $zip -DestinationPath "$env:RUNNER_TEMP\just"
+          "$env:RUNNER_TEMP\just" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -148,9 +154,15 @@ jobs:
           fi
           echo "C:\\Program Files\\LLVM\\bin" >> "$GITHUB_PATH"
 
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: just@${{ env.JUST_VERSION }}
+      # Not taiki-e/install-action: on Windows runners it fails intermittently on a bash startup
+      # bug (actions/partner-runner-images#169). The official release zip needs only PowerShell.
+      - name: just
+        shell: pwsh
+        run: |
+          $zip = "just-$env:JUST_VERSION-aarch64-pc-windows-msvc.zip"
+          Invoke-WebRequest "https://github.com/casey/just/releases/download/$env:JUST_VERSION/$zip" -OutFile $zip
+          Expand-Archive $zip -DestinationPath "$env:RUNNER_TEMP\just"
+          "$env:RUNNER_TEMP\just" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
 
       - uses: Swatinem/rust-cache@v2
         with:
