@@ -46,7 +46,7 @@ Each plan produces working, testable software on its own.
 |---|---|---|---|
 | 1 | **Resilient client core** (`docs/superpowers/plans/2026-12-09-resilient-client-core.md`) | Headless client that survives link drops with backoff, credential fallback and correct stop rules; fault-injection tests; builds for x64 and ARM64 | none |
 | 2 | Windowed client with GPU presentation | Window, input, clipboard, audio; frames uploaded to a wgpu (DirectX 12) texture; scaling in a shader | 1 |
-| 3 | Zero-copy hardware decode | Media Foundation decodes to GPU textures that are presented without CPU readback; NV12, AVC444 and deblock shaders from doc 03. Needs an extension to IronRDP's `H264Decoder` trait, proposed upstream | 2 |
+| 3 | Zero-copy hardware decode | Media Foundation decodes to GPU textures that are presented without CPU readback; NV12, AVC444 and deblock shaders from doc 03. The decoder is the same Microsoft H.264 MFT IronRDP already uses, given a D3D11 device manager (verified on Snapdragon, see `verification.md`). Lives in one dedicated crate, the only one allowed `unsafe`. Needs an extension to IronRDP's `H264Decoder` trait, and a way for the embedder to see which codec each update uses, both proposed upstream | 2 |
 | 4 | Transport resilience II | Heartbeat-driven drop detection, short per-phase connect timeouts, network-change detection, UDP enabled and measured, server error codes exposed (upstream change) | 1 |
 | 5 | Standalone server | `ironrdp-server` with Windows screen capture, Media Foundation H.264 encode over the graphics pipeline, input injection, clipboard, audio | 1 for test client |
 | 6 | Server on real Windows sessions | Evaluate and harden IronRDP's TermService provider and display driver | 5 |

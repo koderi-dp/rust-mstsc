@@ -44,6 +44,13 @@ certificate.
   short drop while the address stays the same, not a client fault, but a
   short drop does not exercise the reconnect path.
 
+- Codec negotiation (`--log-graphics`, 10 s session): the client advertised
+  AVC420 and AVC444; the server confirmed graphics pipeline capability
+  version 10.7 (`0xA0701`) with `avc420=true avc444=true`, small cache on.
+  So the VM sends H.264, as it does to mstsc. Which codec each individual
+  update used is not visible: IronRDP logs it only for AVC444 at trace level
+  and does not expose its graphics handler to the embedder.
+
 Still open: prove the reconnect path on a real host with an outage longer than
 TCP's retransmission timeout (60 to 90 s), or by resetting the connection
 (address change, or a server-side kill).

@@ -40,7 +40,14 @@ just e2e     # end-to-end reconnect tests (host architecture only)
 - The password comes only from `RMSTSC_PASSWORD` and must never reach
   arguments, logs, metrics or debug output.
 - The reconnect cookie stays inside IronRDP's memory. Never log or store it.
-- No `unsafe` code (the workspace forbids it).
+- No `unsafe` code (the workspace forbids it). One planned exception, decided
+  2026-12-09: plan 3 adds a single crate for GPU decode (Media Foundation and
+  Direct3D 11 through the `windows` crate) that is the only place `unsafe`
+  is allowed. Every unsafe block there carries a `// SAFETY:` comment and is
+  covered by a test; all other crates keep `unsafe_code = "forbid"`.
+- No general log-level option: the debug output of the authentication and
+  connection crates is not audited for secrets. `--log-graphics` raises only
+  `ironrdp_egfx` to debug.
 - IronRDP is pinned to commit `5f0c63d7db4e93ec759afaef003a968358e7eec2`.
   Never depend on a branch; an upgrade is a deliberate task. Its source is in
   cargo's git checkout cache.
