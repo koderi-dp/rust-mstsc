@@ -1,0 +1,113 @@
+# Verification log
+
+What has been run, where, and with what result. Newest first within each
+section.
+
+## Plan 1 on native ARM64 (2026-12-09)
+
+Machine: Snapdragon X2 Elite Extreme (X2E94100), Windows 11 ARM64. Toolchain
+`1.94.1-aarch64-pc-windows-msvc`, clang-cl 23.1.7 (winget `LLVM.LLVM`, native
+ARM64 build), MSVC from Visual Studio 2026 Community.
+
+| Command | Result |
+|---|---|
+| `just check` (x64 and ARM64 check, clippy `-D warnings`) | pass |
+| `just test` | pass, 70 tests |
+| `just e2e` | pass, 12 of 12, about 40 s; run three times, no flakes |
+| `cargo build --release -p rmstsc` | pass; PE machine `0xAA64` (native ARM64, not ARM64EC or x64) |
+
+No code changes were needed. Documentation and build fixes from this run: the
+README's scoop path held literal BEL and backspace bytes; the README now names
+the x64 target and winget LLVM; the justfile calls Git Bash by full path on
+Windows because WSL's `bash` shadows it on PATH.
+
+## Plan 1 on x64
+
+Plan 1 was built and tested on x64 while it was written (`just check`,
+`just test`, `just e2e`). No detailed record of those runs was kept.
+
+## Real Windows host (2026-12-09)
+
+Client: the ARM64 machine above. Host: a Windows test VM on the LAN, reached
+over Wi-Fi (the laptop's only active adapter). NLA (`HYBRID_EX`), self-signed
+certificate.
+
+- First connect without `--cert-sha256` stopped with exit 3 before any
+  credential was sent and logged the leaf's SHA-256, as designed.
+- With the logged fingerprint pinned, a 10 s session connected in 178 ms and
+  closed cleanly (exit 0). The password did not appear in logs or metrics.
+- Wi-Fi drop: a 90 s session with Wi-Fi off from 20:42:53 to 20:43:04 UTC
+  (about 11 s, by the WLAN and NetworkProfile event logs; same DHCP address
+  afterwards). Result: **no reconnect**, `outages_ms` empty, exit 0. The
+  server acknowledged the close 20 ms after `--duration` expired, so the TCP
+  connection survived the outage. This is TCP retransmission riding through a
+  short drop while the address stays the same, not a client fault, but a
+  short drop does not exercise the reconnect path.
+
+- Codec negotiation (`--log-graphics`, 10 s session): the client advertised
+  AVC420 and AVC444; the server confirmed graphics pipeline capability
+  version 10.7 (`0xA0701`) with `avc420=true avc444=true`, small cache on.
+  So the VM sends H.264, as it does to mstsc. Which codec each individual
+  update used is not visible: IronRDP logs it only for AVC444 at trace level
+  and does not expose its graphics handler to the embedder.
+
+- Long Wi-Fi drop (**passed**): a 180 s session; the Wi-Fi radio was switched
+  off for 75 s by a throwaway script (Windows.Devices.Radios, the Quick
+  Settings switch), off at 20:56:42.5 and on at 20:57:58.3 UTC.
+
+  | Time (UTC) | Event |
+  |---|---|
+  | 20:56:11.5 | connected (174 ms) |
+  | 20:56:42.5 | Wi-Fi off |
+  | 20:57:10.8 | `TransportLost` (28 s after the drop), reconnecting |
+  | 20:57:10.8 to 20:58:03.2 | attempts 1 to 11 fail at TCP connect (`failure=Network`), backoff growing to about 12 s |
+  | 20:57:58.3 | Wi-Fi on |
+  | 20:58:15.1 | attempt 12 connects (pin accepted, AVC420 and AVC444 confirmed again) |
+  | 20:59:11.4 | `--duration` reached, exit 0 |
+
+  `metrics.json`: `connects` 2, `reconnect_attempts` 12, `outages_ms`
+  `[64309]`, `stop_reason` `UserClosed`. The password did not appear in the
+  log or metrics.
+
+  Findings for plan 4: (1) the dead link was noticed 28 s after the drop,
+  through input keepalive writes failing; (2) after the network returned it
+  took 16.8 s to reconnect, because attempt 11 ran 5 s after the radio came
+  on (before the Wi-Fi association and DHCP finished) and the next attempt
+  waited out a 12 s backoff. Network-change detection would retry as soon as
+  the network is back.
+
+## Hardware inventory
+
+For plans 2, 3 and 8. Reported only; no code uses it yet.
+
+### Snapdragon X2 Elite Extreme laptop (2026-12-09)
+
+- GPU: Qualcomm Adreno X2-90, driver 32.0.181.0 (2026-06-10), WDDM 3.2,
+  D3D feature level 12_2. Hardware-accelerated GPU scheduling is supported
+  but off.
+- DXVA decode modes (dxdiag): H.264 (`DXVA2_ModeH264_VLD_NoFGT`), HEVC Main
+  and Main10, VP9 profile 0 and 10-bit profile 2, AV1 profile 0.
+- Media Foundation: `MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER,
+  MFT_ENUM_FLAG_ALL | SORTANDFILTER)`, run once from a throwaway PowerShell
+  script (not in the repo), returns no hardware MFT for any codec:
+
+  | Codec | Decoder MFT | Flags |
+  |---|---|---|
+  | H.264 | Microsoft H264 Video Decoder MFT | synchronous, software-registered |
+  | HEVC | HEVCVideoExtension (Store package 2.5.48, ARM64) | synchronous, software-registered |
+  | VP9 | VP9VideoExtensionDecoder | synchronous, software-registered |
+  | AV1 | AV1VideoExtension (Store package 2.0.35, ARM64, installed 2026-12-09) | synchronous, software-registered |
+
+- GPU decode through those MFTs: a second throwaway script created a D3D11
+  hardware device (`D3D11_CREATE_DEVICE_VIDEO_SUPPORT`), wrapped it in an
+  `IMFDXGIDeviceManager`, activated each decoder above and sent
+  `MFT_MESSAGE_SET_D3D_MANAGER`. All four report `MF_SA_D3D11_AWARE = 1`
+  and accept the device (`S_OK`): H.264, HEVC, VP9 and AV1. This is mstsc's
+  decode path (doc 03). "Software-registered" describes only the
+  registration; with a D3D11 device the MFT decodes through DXVA on the GPU.
+  Not yet shown: an actual frame decoded with output in a D3D11 texture
+  (`IMFDXGIBuffer`). That is plan 3's first test.
+- IronRDP at the pinned commit (`ironrdp-egfx-native`, `media_foundation.rs`)
+  creates the same Microsoft H.264 MFT without a D3D manager, so our client
+  currently decodes H.264 on the CPU. Plan 3 adds the device manager rather
+  than a new decoder; it must not look for a vendor MFT.

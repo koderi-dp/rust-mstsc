@@ -1,0 +1,681 @@
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use ironrdp_client::config::{Config, ConfigBuilder, Destination};
+use ironrdp_client::output_channel::output_channel;
+use ironrdp_client::rdp::{AutoReconnectDecision, RdpClient, RdpOutputEvent};
+use ironrdp_connector::{ConnectorError, ConnectorErrorKind};
+use ironrdp_tls::CertificateValidation;
+use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
+use ironrdp_pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode};
+use ironrdp_pdu::rdp::session_info::LogonErrorNotificationType;
+use ironrdp_session::GracefulDisconnectReason;
+use rmstsc_resilience::{ConnectFailure, SessionEnd};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
+
+use crate::engine::{Engine, EngineEvent, Frame, offer_frame};
+
+/// IronRDP's own cookie-reconnect budget; our supervisor applies the real policy
+/// on every prompt, so this only bounds IronRDP's internal counter.
+const IRONRDP_RECONNECT_ATTEMPTS: u32 = 20;
+
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// A connection attempt (TCP, TLS, NLA, capability exchange) that produces no event for this long is abandoned.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// What mstsc.exe reports about itself in the client info and core data. Servers and brokers log
+/// and sometimes filter on these, so a plausible value beats a placeholder. The build is the
+/// Windows 11 24H2 build number and the directory is the DLL that hosts mstsc's RDP client.
+const CLIENT_BUILD: u32 = 26100;
+const CLIENT_DIR: &str = r"C:\Windows\System32\mstscax.dll";
+/// Used when the local computer name is unavailable.
+const FALLBACK_CLIENT_NAME: &str = "rmstsc";
+/// The client name field of the protocol holds 15 characters plus a terminator.
+const CLIENT_NAME_MAX_CHARS: usize = 15;
+
+/// The client name sent to the server: the computer name (as mstsc does), shortened to fit the field.
+fn client_name_from(computer_name: Option<String>) -> String {
+    let name = computer_name.unwrap_or_default();
+    let name = name.trim();
+    if name.is_empty() {
+        FALLBACK_CLIENT_NAME.to_owned()
+    } else {
+        name.chars().take(CLIENT_NAME_MAX_CHARS).collect()
+    }
+}
+
+/// Holds a password; its memory is zeroed on drop. `Debug` and `Display` print `"***"`.
+pub struct Secret(Zeroizing<String>);
+
+impl Secret {
+    pub fn new(s: String) -> Self {
+        Self(Zeroizing::new(s))
+    }
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("***")
+    }
+}
+
+impl fmt::Display for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("***")
+    }
+}
+
+#[derive(Debug)]
+pub struct Target {
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub domain: Option<String>,
+    pub password: Secret,
+    pub width: u16,
+    pub height: u16,
+    /// Skip TLS server-certificate validation. Opens the connection to a man-in-the-middle
+    /// that can steal the password; default `false`.
+    pub accept_invalid_certificate: bool,
+    /// Also offer plain TLS security (no NLA/CredSSP). The server then sees the password
+    /// in a graphical login after the TLS handshake; default `false` (NLA only).
+    pub allow_tls_only: bool,
+    /// Trust the server certificate whose DER bytes hash to this SHA-256 even if strict validation
+    /// fails (self-signed or private CA). The pin only adds an exception: a certificate that strict
+    /// validation accepts is still accepted. Cannot be combined with `accept_invalid_certificate`.
+    pub pinned_cert_sha256: Option<[u8; 32]>,
+    /// Treat an established session as lost when the server sends nothing at all for this long
+    /// (`None` = never, the default). A silently dropped link raises no socket error, so this is the
+    /// only way to notice it quickly, but a real server whose desktop is idle also sends nothing and
+    /// would be reconnected needlessly. IronRDP at the pinned commit exposes no client request that
+    /// makes a healthy server answer (no Refresh Rect or Suppress Output input, no client-initiated
+    /// echo), so no probe can tell the two cases apart. Set it only for links that really drop silently.
+    /// The connecting phase always has its own fixed timeout.
+    pub silence_timeout: Option<Duration>,
+}
+
+pub struct IronRdpEngine {
+    config: Config,
+    silence_timeout: Option<Duration>,
+}
+
+impl IronRdpEngine {
+    pub fn new(target: &Target) -> anyhow::Result<Self> {
+        if target.accept_invalid_certificate {
+            tracing::warn!("server certificate validation is DISABLED; the connection is open to man-in-the-middle attacks");
+        }
+        if target.allow_tls_only {
+            tracing::warn!("plain TLS security (without NLA) is allowed; this weakens authentication");
+        }
+        if target.accept_invalid_certificate && target.pinned_cert_sha256.is_some() {
+            anyhow::bail!("a pinned certificate fingerprint cannot be combined with accepting any certificate");
+        }
+        let validation = if target.accept_invalid_certificate {
+            CertificateValidation::DangerouslyAcceptInvalidCertificate
+        } else {
+            CertificateValidation::Strict
+        };
+        let mut builder = ConfigBuilder::new()
+            .with_certificate_validation(validation)
+            // NLA (CredSSP) is always offered; plain TLS only on explicit opt-in.
+            .with_credssp(true)
+            .with_tls(target.allow_tls_only)
+            .with_destination(Destination::from_parts(target.host.clone(), target.port))
+            .with_username(target.username.clone())
+            .with_password(target.password.expose())
+            .with_desktop_width(target.width)
+            .with_desktop_height(target.height)
+            .with_client_build(CLIENT_BUILD)
+            .with_client_dir(CLIENT_DIR)
+            .with_platform(MajorPlatformType::WINDOWS)
+            .with_client_name(client_name_from(std::env::var("COMPUTERNAME").ok()))
+            .with_graphics_pipeline(true)
+            // Periodic synthetic input makes a dead TCP link fail on write instead of idling forever.
+            .with_input_keepalive_interval(KEEPALIVE_INTERVAL)
+            .with_tcp_connect_attempt_timeout(TCP_CONNECT_TIMEOUT);
+        if let Some(domain) = &target.domain {
+            builder = builder.with_domain(domain.clone());
+        }
+        // IronRDP runs strict validation first and consults the callback only when that fails, and a
+        // callback forces strict validation, so it is installed only when validation is not disabled.
+        // It adds the pin exception and logs the fingerprint of every rejected leaf.
+        if validation == CertificateValidation::Strict {
+            builder = builder.with_certificate_validation_callback(crate::pinning::validation_callback(target.pinned_cert_sha256));
+        }
+        Ok(Self { config: builder.build()?, silence_timeout: target.silence_timeout })
+    }
+}
+
+/// `ironrdp_error::Error` has no context accessor; its `Display` starts with `[context]`.
+fn context_of(error: &ConnectorError) -> String {
+    let text = error.to_string();
+    text.strip_prefix('[')
+        .and_then(|rest| rest.split(']').next())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Finds an `io::Error` anywhere in the error's source chain.
+fn io_error_in_chain(error: &ConnectorError) -> Option<&std::io::Error> {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(error);
+    while let Some(e) = source {
+        if let Some(io) = e.downcast_ref::<std::io::Error>() {
+            return Some(io);
+        }
+        source = e.source();
+    }
+    None
+}
+
+/// A log-safe description of a connection failure: the static context, the error kind and, for
+/// I/O causes, only the `io::ErrorKind`. Source messages are left out because they could carry
+/// user-supplied data.
+pub(crate) fn describe_connect_error(error: &ConnectorError) -> String {
+    match io_error_in_chain(error) {
+        Some(io) => format!("{error} (io: {:?})", io.kind()),
+        None => error.to_string(),
+    }
+}
+
+/// Maps a connection-phase failure. Only clear network failures are `Network` (retryable);
+/// anything the server answered with or that is unknown is `Rejected`, which the controller
+/// stops on until a connection has succeeded once. Error text is never inspected beyond the
+/// static context, because it could carry user data.
+pub(crate) fn classify_connect_error(error: &ConnectorError) -> ConnectFailure {
+    use ConnectorErrorKind as K;
+    use std::io::ErrorKind as Io;
+    match error.kind() {
+        K::Credssp(_) | K::AccessDenied | K::EntraAuth(_) | K::Rdstls(_) => return ConnectFailure::Auth,
+        K::Negotiation(_) => return ConnectFailure::Negotiation,
+        _ => {}
+    }
+    let context = context_of(error);
+    if context == "TLS upgrade" {
+        return ConnectFailure::Tls;
+    }
+    match io_error_in_chain(error) {
+        // Could not even reach the server.
+        Some(_) if context == "TCP connect" => ConnectFailure::Network,
+        // The server accepted the connection and then closed it during the handshake: a rejection.
+        Some(io) if matches!(
+            io.kind(),
+            Io::UnexpectedEof | Io::ConnectionReset | Io::ConnectionAborted | Io::BrokenPipe
+        ) => ConnectFailure::Rejected,
+        Some(_) => ConnectFailure::Network,
+        // `ConnectorErrorKind` is #[non_exhaustive]: Encode/Decode/Reason/General/Custom without
+        // an I/O cause, and anything new, are protocol-level rejections.
+        None => ConnectFailure::Rejected,
+    }
+}
+
+/// Whether a Save Session Info logon error means the login was refused (as opposed to a
+/// session-busy or reconnect notification). NTSTATUS error values have both severity bits set
+/// (`0xC000_0000`), e.g. `STATUS_LOGON_FAILURE` 0xC000006D or `STATUS_ACCOUNT_LOCKED_OUT` 0xC0000234.
+pub(crate) fn is_logon_failure(kind: LogonErrorNotificationType) -> bool {
+    use LogonErrorNotificationType as T;
+    match kind {
+        T::AccessDenied | T::NoPermission => true,
+        T::NtStatus(status) => status & 0xC000_0000 == 0xC000_0000,
+        _ => false,
+    }
+}
+
+/// Classifies a server's Set Error Info code ([MS-RDPBCGR] 2.2.5.1.1).
+///
+/// Deliberate server-side endings (logoff, administrative disconnect, replaced by another
+/// connection, session timeouts, access/licensing/policy denials, broker decisions) are final.
+/// Out-of-memory, crashed session components, shutdown/reboot and RDP protocol or stack errors
+/// are transient or recoverable by reconnecting, so they count as a lost transport.
+pub(crate) fn classify_error_info(info: ErrorInfo) -> SessionEnd {
+    use ProtocolIndependentCode as P;
+    match info {
+        ErrorInfo::ProtocolIndependentCode(
+            P::OutOfMemory
+            | P::CloseStackOnDriverNotReady
+            | P::ServerDwmCrash
+            | P::CloseStackOnDriverFailure
+            | P::CloseStackOnDriverIfaceFailure
+            | P::ServerWinlogonCrash
+            | P::ServerCsrssCrash
+            | P::ServerShutdown
+            | P::ServerReboot,
+        )
+        | ErrorInfo::RdpSpecificCode(_) => SessionEnd::TransportLost,
+        ErrorInfo::ProtocolIndependentCode(_)
+        | ErrorInfo::ProtocolIndependentLicensingCode(_)
+        | ErrorInfo::ProtocolIndependentConnectionBrokerCode(_) => SessionEnd::ServerClosed,
+    }
+}
+
+/// IronRDP at the pinned commit reports a Set Error Info disconnect only as
+/// `GracefulDisconnectReason::Other(ErrorInfo::description())`; the numeric code is dropped on the
+/// way. The description is fixed text per code, so the code is recovered by looking the text up in a
+/// table built from IronRDP's own descriptions. Anything not found (including MCS disconnect
+/// reasons) is treated as a deliberate server decision and is final.
+pub(crate) fn classify_disconnect_description(description: &str) -> SessionEnd {
+    use num_traits::FromPrimitive as _;
+    static TABLE: OnceLock<HashMap<String, SessionEnd>> = OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let mut table = HashMap::new();
+        // Set Error Info codes span 0x0 to about 0x1200.
+        for code in 0..0x2000u32 {
+            if let Some(info) = ErrorInfo::from_u32(code) {
+                table.entry(info.description()).or_insert_with(|| classify_error_info(info));
+            }
+        }
+        table
+    });
+    table.get(description).copied().unwrap_or(SessionEnd::ServerClosed)
+}
+
+pub(crate) fn classify_termination(result: &Result<GracefulDisconnectReason, impl Sized>) -> SessionEnd {
+    match result {
+        Ok(GracefulDisconnectReason::UserInitiated) => SessionEnd::UserClosed,
+        Ok(GracefulDisconnectReason::ServerInitiated) => SessionEnd::ServerClosed,
+        Ok(GracefulDisconnectReason::Other(description)) => classify_disconnect_description(description),
+        Err(_) => SessionEnd::TransportLost,
+    }
+}
+
+impl Engine for IronRdpEngine {
+    fn start(&self, events: mpsc::Sender<EngineEvent>, close: CancellationToken) -> JoinHandle<()> {
+        let config = self.config.clone();
+        let silence_timeout = self.silence_timeout;
+        let (done_tx, done_rx) = oneshot::channel::<()>();
+        // `RdpClient::run` is not `Send`, so each run lives on its own thread with a
+        // current-thread runtime and a `LocalSet`.
+        let thread_events = events.clone();
+        let spawned = std::thread::Builder::new().name("rmstsc-ironrdp".into()).spawn(move || {
+            match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(rt) => {
+                    let local = tokio::task::LocalSet::new();
+                    local.block_on(&rt, drive(config, silence_timeout, thread_events, close));
+                }
+                Err(e) => {
+                    tracing::error!("cannot build runtime for IronRDP engine: {e}");
+                    drop(thread_events.blocking_send(EngineEvent::Ended(SessionEnd::ConnectFailed(
+                        ConnectFailure::Network,
+                    ))));
+                }
+            }
+            let _ = done_tx.send(());
+        });
+        if let Err(e) = spawned {
+            tracing::error!("cannot spawn IronRDP engine thread: {e}");
+            drop(events.try_send(EngineEvent::Ended(SessionEnd::ConnectFailed(ConnectFailure::Network))));
+            return tokio::spawn(async {});
+        }
+        tokio::spawn(async move {
+            drop(done_rx.await);
+        })
+    }
+}
+
+/// What the adapter does with one IronRDP output event.
+pub(crate) enum Action {
+    Ignore,
+    Connected,
+    Reconnected,
+    Frame(Frame),
+    /// IronRDP asks whether to resume with the reconnect cookie; `response` carries our answer back.
+    Prompt { attempt: u32, response: oneshot::Sender<AutoReconnectDecision> },
+    /// The engine run is over.
+    End(SessionEnd),
+}
+
+/// Translates one output event. Pure apart from logging, so every mapping can be unit-tested.
+pub(crate) fn map_output_event(event: RdpOutputEvent) -> Action {
+    match event {
+        RdpOutputEvent::Connected => Action::Connected,
+        RdpOutputEvent::AutoReconnected => Action::Reconnected,
+        RdpOutputEvent::Image { buffer, width, height } => {
+            Action::Frame(Frame { width: width.get(), height: height.get(), pixels: buffer })
+        }
+        RdpOutputEvent::AutoReconnecting { response, attempt, .. } => Action::Prompt { attempt, response },
+        RdpOutputEvent::LogonError(info) => {
+            // Only the type is logged; the notification data can contain user details.
+            tracing::warn!(error_type = ?info.error_type, "server reported a logon error");
+            if is_logon_failure(info.error_type) {
+                Action::End(SessionEnd::ConnectFailed(ConnectFailure::Auth))
+            } else {
+                Action::Ignore
+            }
+        }
+        RdpOutputEvent::ConnectionFailure(e) => {
+            let failure = classify_connect_error(&e);
+            tracing::warn!(error = %describe_connect_error(&e), ?failure, "connection attempt failed");
+            Action::End(SessionEnd::ConnectFailed(failure))
+        }
+        RdpOutputEvent::Terminated(result) => {
+            let end = classify_termination(&result);
+            match &result {
+                Err(e) => tracing::warn!(error = %e, ?end, "session ended with an error"),
+                Ok(reason) => tracing::info!(?reason, ?end, "session ended"),
+            }
+            Action::End(end)
+        }
+        _ => Action::Ignore,
+    }
+}
+
+/// Runs one IronRDP client to completion, translating its output events.
+/// Must be called inside a `LocalSet`.
+async fn drive(config: Config, silence_timeout: Option<Duration>, events: mpsc::Sender<EngineEvent>, close: CancellationToken) {
+    let (out_tx, mut out_rx) = output_channel(64);
+    let client = RdpClient::new(config, out_tx).with_auto_reconnect(IRONRDP_RECONNECT_ATTEMPTS);
+    let input = client.input_sender();
+    let run = tokio::task::spawn_local(client.run());
+    let mut close_sent = false;
+    // Liveness watchdog. A link that silently drops packets makes no socket call fail, so IronRDP
+    // never reports it; if nothing at all comes from the engine before the deadline, treat the
+    // link as lost. While connecting the deadline is always armed; once connected only when
+    // `silence_timeout` is set. Every output event of the engine counts as a sign of life, not just
+    // the ones forwarded as `EngineEvent`s. No deadline while a reconnect prompt waits for our answer.
+    let mut connected = false;
+    let mut prompt_pending = false;
+    let mut deadline = Some(Instant::now() + CONNECT_TIMEOUT);
+    let (answered_tx, mut answered_rx) = mpsc::unbounded_channel::<()>();
+
+    let end = loop {
+        let event = tokio::select! {
+            () = close.cancelled(), if !close_sent => {
+                input.request_close();
+                close_sent = true;
+                continue;
+            }
+            Some(()) = answered_rx.recv() => {
+                // The prompt was answered; IronRDP now reconnects, which gets the connect budget.
+                prompt_pending = false;
+                deadline = Some(Instant::now() + CONNECT_TIMEOUT);
+                continue;
+            }
+            () = async {
+                match deadline {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            }, if !close_sent => {
+                tracing::warn!(connected, "no sign of life from the server, treating the link as lost");
+                run.abort();
+                break if connected {
+                    SessionEnd::TransportLost
+                } else {
+                    SessionEnd::ConnectFailed(ConnectFailure::Network)
+                };
+            }
+            ev = out_rx.recv() => ev,
+        };
+        if event.is_some() && !prompt_pending {
+            deadline = if connected {
+                silence_timeout.map(|d| Instant::now() + d)
+            } else {
+                Some(Instant::now() + CONNECT_TIMEOUT)
+            };
+        }
+        let Some(event) = event else {
+            break if close_sent { SessionEnd::UserClosed } else { SessionEnd::TransportLost };
+        };
+        let forwarded = match map_output_event(event) {
+            Action::Connected => {
+                connected = true;
+                deadline = silence_timeout.map(|d| Instant::now() + d);
+                Some(EngineEvent::Connected)
+            }
+            Action::Reconnected => Some(EngineEvent::Reconnected),
+            Action::Frame(frame) => {
+                // Droppable: control events must never queue behind frames.
+                offer_frame(&events, EngineEvent::Frame(frame));
+                if events.is_closed() {
+                    run.abort();
+                    return;
+                }
+                None
+            }
+            Action::Prompt { attempt, response } => {
+                let (tx, rx) = oneshot::channel();
+                prompt_pending = true;
+                deadline = None;
+                let answered_tx = answered_tx.clone();
+                tokio::task::spawn_local(async move {
+                    let decision = if rx.await.unwrap_or(false) {
+                        AutoReconnectDecision::Continue
+                    } else {
+                        AutoReconnectDecision::Stop
+                    };
+                    let _ = response.send(decision);
+                    let _ = answered_tx.send(());
+                });
+                Some(EngineEvent::ReconnectPrompt { attempt, respond: tx })
+            }
+            Action::End(end) => break end,
+            Action::Ignore => None,
+        };
+        if let Some(ev) = forwarded
+            && events.send(ev).await.is_err()
+        {
+            run.abort();
+            return;
+        }
+    };
+    drop(events.send(EngineEvent::Ended(end)).await);
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test] fn secret_is_redacted() {
+        let s = Secret::new("hunter2".into());
+        assert_eq!(format!("{s:?}"), "***");
+        assert_eq!(s.expose(), "hunter2");
+        let t = Target { host: "h".into(), port: 3389, username: "u".into(), domain: None,
+                         password: s, width: 800, height: 600,
+                         accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, silence_timeout: None };
+        assert!(!format!("{t:?}").contains("hunter2"));
+    }
+    #[test] fn connect_errors_are_classified() {
+        use ironrdp_connector::ConnectorErrorKind as K;
+        let err = |kind| ConnectorError::new("test", kind);
+        assert_eq!(classify_connect_error(&err(K::AccessDenied)), ConnectFailure::Auth);
+        assert_eq!(classify_connect_error(&err(K::General)), ConnectFailure::Rejected);
+        assert_eq!(classify_connect_error(&err(K::Reason("x".into()))), ConnectFailure::Rejected);
+        assert_eq!(classify_connect_error(&err(K::Custom)), ConnectFailure::Rejected);
+        use ironrdp_connector::ConnectorErrorExt as _;
+        let decode = ironrdp_pdu::ironrdp_core::other_err("test", "bad data");
+        assert_eq!(classify_connect_error(&ConnectorError::decode(decode)), ConnectFailure::Rejected);
+    }
+    #[test] fn only_clear_network_failures_are_retryable() {
+        use ironrdp_connector::ConnectorErrorExt as _;
+        use std::io::{Error, ErrorKind as Io};
+        let tcp = |k| ConnectorError::custom("TCP connect", Error::from(k));
+        assert_eq!(classify_connect_error(&tcp(Io::ConnectionRefused)), ConnectFailure::Network);
+        assert_eq!(classify_connect_error(&tcp(Io::TimedOut)), ConnectFailure::Network);
+        let read = |k| ConnectorError::custom("read frame", Error::from(k));
+        assert_eq!(classify_connect_error(&read(Io::TimedOut)), ConnectFailure::Network);
+        // The server closed the connection during the login handshake.
+        assert_eq!(classify_connect_error(&read(Io::UnexpectedEof)), ConnectFailure::Rejected);
+        assert_eq!(classify_connect_error(&read(Io::ConnectionReset)), ConnectFailure::Rejected);
+    }
+    #[test] fn failed_tls_handshake_is_classified_as_tls() {
+        use ironrdp_connector::ConnectorErrorExt as _;
+        let e = ConnectorError::custom("TLS upgrade", std::io::Error::other("certificate is not trusted"));
+        assert_eq!(classify_connect_error(&e), ConnectFailure::Tls);
+    }
+    #[test] fn engine_builds_from_a_target() {
+        let t = Target { host: "127.0.0.1".into(), port: 3389, username: "u".into(), domain: None,
+                         password: Secret::new("p".into()), width: 800, height: 600,
+                         accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, silence_timeout: None };
+        assert!(IronRdpEngine::new(&t).is_ok());
+    }
+    fn secure_target() -> Target {
+        Target { host: "h".into(), port: 3389, username: "u".into(), domain: None,
+                 password: Secret::new("p".into()), width: 800, height: 600,
+                 accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, silence_timeout: None }
+    }
+    #[test] fn engine_defaults_to_strict_certificates_and_nla_only() {
+        let e = IronRdpEngine::new(&secure_target()).unwrap();
+        assert_eq!(e.config.certificate_validation(), CertificateValidation::Strict);
+        assert!(!e.config.connector().enable_tls, "plain TLS must not be offered by default");
+        assert!(e.config.connector().enable_credssp);
+    }
+    #[test] fn strict_default_installs_the_logging_callback_and_insecure_mode_does_not() {
+        assert!(IronRdpEngine::new(&secure_target()).unwrap().config.certificate_validation_callback().is_some());
+        let mut t = secure_target();
+        t.accept_invalid_certificate = true;
+        assert!(IronRdpEngine::new(&t).unwrap().config.certificate_validation_callback().is_none());
+    }
+    #[test] fn pin_cannot_be_combined_with_accept_any_certificate() {
+        let mut t = secure_target();
+        t.accept_invalid_certificate = true;
+        t.pinned_cert_sha256 = Some([1; 32]);
+        assert!(IronRdpEngine::new(&t).is_err());
+    }
+    #[test] fn opt_outs_relax_the_defaults() {
+        let mut t = secure_target();
+        t.accept_invalid_certificate = true;
+        t.allow_tls_only = true;
+        let e = IronRdpEngine::new(&t).unwrap();
+        assert_eq!(e.config.certificate_validation(), CertificateValidation::DangerouslyAcceptInvalidCertificate);
+        assert!(e.config.connector().enable_tls);
+        assert!(e.config.connector().enable_credssp);
+    }
+    #[test] fn error_descriptions_carry_kind_and_context_but_not_source_text() {
+        use ironrdp_connector::ConnectorErrorExt as _;
+        let e = ConnectorError::custom("TCP connect", std::io::Error::other("secret-sentinel"));
+        let text = describe_connect_error(&e);
+        assert!(text.contains("TCP connect"), "{text}");
+        assert!(text.contains("Other"), "{text}");
+        assert!(!text.contains("secret-sentinel"), "{text}");
+        let e = ConnectorError::new("CredSSP step", ConnectorErrorKind::AccessDenied);
+        assert!(describe_connect_error(&e).contains("access denied"));
+    }
+    #[test] fn logon_errors_are_classified() {
+        use LogonErrorNotificationType as T;
+        assert!(is_logon_failure(T::AccessDenied));
+        assert!(is_logon_failure(T::NoPermission));
+        assert!(is_logon_failure(T::NtStatus(0xC000_006D))); // STATUS_LOGON_FAILURE
+        assert!(is_logon_failure(T::NtStatus(0xC000_0234))); // STATUS_ACCOUNT_LOCKED_OUT
+        assert!(!is_logon_failure(T::NtStatus(0x8000_0001)));
+        assert!(!is_logon_failure(T::SessionBusyOptions));
+        assert!(!is_logon_failure(T::BumpOptions));
+        assert!(!is_logon_failure(T::SessionContinue));
+    }
+    #[test] fn terminations_are_classified() {
+        use ironrdp_session::GracefulDisconnectReason as R;
+        assert_eq!(classify_termination(&Ok::<_, ()>(R::UserInitiated)), SessionEnd::UserClosed);
+        assert_eq!(classify_termination(&Ok::<_, ()>(R::ServerInitiated)), SessionEnd::ServerClosed);
+        assert_eq!(classify_termination(&Ok::<_, ()>(R::Other("x".into()))), SessionEnd::ServerClosed);
+        assert_eq!(classify_termination(&Err::<R, _>(())), SessionEnd::TransportLost);
+    }
+    #[test] fn logon_error_events_end_the_run_only_for_failures() {
+        use ironrdp_pdu::rdp::session_info::{LogonErrorNotificationData as D, LogonErrorNotificationDataErrorCode as C, LogonErrorsInfo};
+        let ev = |ty, data| RdpOutputEvent::LogonError(LogonErrorsInfo { error_type: ty, error_data: data });
+        let auth = SessionEnd::ConnectFailed(ConnectFailure::Auth);
+        let failed = ev(LogonErrorNotificationType::NtStatus(0xC000_006D), D::ErrorCode(C::FailedBadPassword));
+        assert!(matches!(map_output_event(failed), Action::End(e) if e == auth));
+        let denied = ev(LogonErrorNotificationType::AccessDenied, D::ErrorCode(C::FailedOther));
+        assert!(matches!(map_output_event(denied), Action::End(e) if e == auth));
+        // Warnings and session notices must not end the session.
+        let warning = ev(LogonErrorNotificationType::SessionBusyOptions, D::ErrorCode(C::Warning));
+        assert!(matches!(map_output_event(warning), Action::Ignore));
+        let benign = ev(LogonErrorNotificationType::NtStatus(0x8000_0001), D::SessionId(3));
+        assert!(matches!(map_output_event(benign), Action::Ignore));
+    }
+    #[test] fn lifecycle_events_are_mapped() {
+        use ironrdp_session::GracefulDisconnectReason as R;
+        assert!(matches!(map_output_event(RdpOutputEvent::Connected), Action::Connected));
+        assert!(matches!(map_output_event(RdpOutputEvent::AutoReconnected), Action::Reconnected));
+        assert!(matches!(map_output_event(RdpOutputEvent::PointerHidden), Action::Ignore));
+        let user = RdpOutputEvent::Terminated(Ok(R::UserInitiated));
+        assert!(matches!(map_output_event(user), Action::End(SessionEnd::UserClosed)));
+        let server = RdpOutputEvent::Terminated(Ok(R::ServerInitiated));
+        assert!(matches!(map_output_event(server), Action::End(SessionEnd::ServerClosed)));
+        let image = RdpOutputEvent::Image {
+            buffer: vec![0; 6],
+            width: core::num::NonZeroU16::new(3).unwrap(),
+            height: core::num::NonZeroU16::new(2).unwrap(),
+        };
+        assert!(matches!(map_output_event(image), Action::Frame(f) if (f.width, f.height, f.pixels.len()) == (3, 2, 6)));
+        let (tx, _rx) = oneshot::channel();
+        let prompt = RdpOutputEvent::AutoReconnecting { disconnect_reason: 0, attempt: 2, maximum_attempts: 20, response: tx };
+        assert!(matches!(map_output_event(prompt), Action::Prompt { attempt: 2, .. }));
+    }
+    #[test] fn error_info_descriptions_are_classified() {
+        use ironrdp_pdu::rdp::server_error_info::{
+            ErrorInfo as E, ProtocolIndependentCode as P, ProtocolIndependentLicensingCode as L, RdpSpecificCode as S,
+        };
+        use ironrdp_session::GracefulDisconnectReason as R;
+        let ended = |info: E| classify_termination(&Ok::<_, ()>(R::Other(info.description())));
+        // Deliberate, final: logoff, admin action, replaced, timeouts, denials, licensing.
+        for info in [
+            E::ProtocolIndependentCode(P::LogoffByUser),
+            E::ProtocolIndependentCode(P::RpcInitiatedLogoff),
+            E::ProtocolIndependentCode(P::RpcInitiatedDisconnect),
+            E::ProtocolIndependentCode(P::RpcInitiatedDisconnectByuser),
+            E::ProtocolIndependentCode(P::DisconnectedByOtherconnection),
+            E::ProtocolIndependentCode(P::IdleTimeout),
+            E::ProtocolIndependentCode(P::LogonTimeout),
+            E::ProtocolIndependentCode(P::ServerDeniedConnection),
+            E::ProtocolIndependentCode(P::ServerInsufficientPrivileges),
+            E::ProtocolIndependentCode(P::ServerFreshCredentialsRequired),
+            E::ProtocolIndependentLicensingCode(L::NoLicense),
+            E::ProtocolIndependentLicensingCode(L::NoLicenseServer),
+        ] {
+            assert_eq!(ended(info), SessionEnd::ServerClosed, "{info:?}");
+        }
+        // Transient server-side trouble: retry.
+        for info in [
+            E::ProtocolIndependentCode(P::OutOfMemory),
+            E::ProtocolIndependentCode(P::ServerDwmCrash),
+            E::ProtocolIndependentCode(P::ServerWinlogonCrash),
+            E::ProtocolIndependentCode(P::CloseStackOnDriverFailure),
+            E::ProtocolIndependentCode(P::ServerReboot),
+            E::ProtocolIndependentCode(P::ServerShutdown),
+            E::RdpSpecificCode(S::UnknownPduType),
+            E::RdpSpecificCode(S::GraphicsSubsystemResetFailed),
+        ] {
+            assert_eq!(ended(info), SessionEnd::TransportLost, "{info:?}");
+        }
+        // Unknown text and a bare MCS provider disconnect stay final.
+        assert_eq!(classify_termination(&Ok::<_, ()>(R::Other("who knows".into()))), SessionEnd::ServerClosed);
+        assert_eq!(classify_termination(&Ok::<_, ()>(R::ServerInitiated)), SessionEnd::ServerClosed);
+    }
+    #[test] fn every_decodable_error_info_code_is_classified_consistently() {
+        use ironrdp_pdu::rdp::server_error_info::ErrorInfo as E;
+        use num_traits::FromPrimitive as _;
+        let mut seen = 0;
+        for code in 0..0x2000u32 {
+            let Some(info) = E::from_u32(code) else { continue };
+            seen += 1;
+            assert_eq!(classify_error_info(info), classify_disconnect_description(&info.description()), "code {code:#x}: {info:?}");
+        }
+        assert!(seen > 100, "expected the full set of Set Error Info codes, found {seen}");
+    }
+    #[test] fn secret_is_zeroized_on_drop() {
+        fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>(_: &T) {}
+        let s = Secret::new("hunter2".into());
+        assert_zeroize_on_drop(&s.0);
+    }
+    #[test] fn client_identity_looks_like_mstsc() {
+        assert_eq!(client_name_from(Some("WORKSTATION-01".into())), "WORKSTATION-01");
+        // The protocol field holds 15 characters.
+        assert_eq!(client_name_from(Some("A-VERY-LONG-COMPUTER-NAME".into())), "A-VERY-LONG-COM");
+        assert_eq!(client_name_from(Some("  ".into())), "rmstsc");
+        assert_eq!(client_name_from(None), "rmstsc");
+        let e = IronRdpEngine::new(&secure_target()).unwrap();
+        assert_eq!(e.config.connector().client_build, CLIENT_BUILD);
+        assert_eq!(e.config.connector().client_dir, CLIENT_DIR);
+        assert!(!e.config.connector().client_name.is_empty());
+    }
+}

@@ -1,0 +1,59 @@
+# rust-mstsc
+
+A headless Rust RDP client built on IronRDP's client engine. It survives link drops with backoff, falls back to a credential reconnect when the server's reconnect cookie is gone, and stops for the right reasons (wrong password, server logoff, attempts exhausted). It builds for x64 and ARM64 Windows; all tests compile for both targets; they run only on the machine's own architecture. All tests, end-to-end fault-injection tests included, have run and passed on both x64 and native ARM64 (Snapdragon X2 Elite). See [docs/05-roadmap.md](docs/05-roadmap.md) for the plan.
+
+## Prerequisites
+
+- Rust 1.94.1, installed automatically through `rust-toolchain.toml` (rustup).
+- Both Windows targets for that toolchain, because `just check` checks both: `rustup target add aarch64-pc-windows-msvc x86_64-pc-windows-msvc` (run inside the project; the host's own target is already there).
+- LLVM with `clang-cl` on PATH, needed because the rustls crypto provider (`aws-lc-sys`) is built from C for ARM64: `winget install LLVM.LLVM` (installs the native build on ARM64; add `C:\Program Files\LLVM\bin` to PATH), `scoop install llvm` (then add `%USERPROFILE%\scoop\apps\llvm\current\bin` to PATH), or the Visual Studio "C++ Clang Compiler for Windows" component. `just check` stops early with a message if `clang-cl` is missing.
+- [`just`](https://github.com/casey/just) and a shell for it (Git Bash). On Windows the justfile runs `C:/Program Files/Git/bin/bash.exe` by full path, not `bash` from PATH, because on a machine with WSL that name resolves to the Linux shell. If Git is installed elsewhere, pass its bash: `just --shell <path-to-bash.exe> --shell-arg -cu check`.
+
+## Build
+
+```powershell
+just check   # cargo check on x64 and ARM64, plus clippy
+just test    # unit and supervisor tests (all crates)
+just e2e     # end-to-end reconnect tests against the chaos proxy (run on the host architecture)
+```
+
+## Run
+
+The password is read only from the `RMSTSC_PASSWORD` environment variable. It is never a command-line option. The client keeps its own copy zeroed on drop, but the variable stays in the process environment (removing it needs `unsafe` in edition 2024, which the workspace forbids) and IronRDP keeps a copy in its configuration for the life of the session.
+
+```powershell
+$env:RMSTSC_PASSWORD = '<password>'
+cargo run -p rmstsc -- <host> --user <name> --duration 60 --metrics metrics.json
+```
+
+Options: `--port` (3389), `--domain`, `--width` (1280), `--height` (720), `--duration` seconds (0 = until Ctrl+C), `--silence-timeout` seconds (0 = off), `--cert-sha256` fingerprint, `--metrics` path for a JSON summary written on exit, `--log-graphics` to log the graphics pipeline at debug level (including the codecs the client advertises and the server confirms, such as `avc420=true avc444=true`; all other logging stays at info).
+
+Liveness: input keepalive is sent every 10 s so that a dead TCP link fails on write, and a connection attempt that produces no event for 15 s is abandoned. `--silence-timeout <seconds>` (0 = off, the default) additionally treats an established session as lost when the server sends nothing at all for that long. It is off by default because an idle remote desktop sends nothing, and at the pinned IronRDP commit there is no client request that makes a healthy server answer (no Refresh Rect or Suppress Output input, no client-initiated echo), so a quiet-but-healthy session cannot be told from a silently dead link. Turn it on (for example `--silence-timeout 60`) only for links that drop packets without closing the connection, and accept that a session with a static desktop is then reconnected after that time. Without it, a silently dead link is only noticed when TCP gives up, which can take minutes.
+
+Security options (both off by default; each logs a warning when used):
+
+- By default the server certificate is validated (chain and server name) and only NLA (CredSSP) security is offered, so a man-in-the-middle cannot capture the password. Connect by the name in the server's certificate. The TLS backend is rustls; trust roots come from the Windows certificate store through `rustls-native-certs`, which reads only the current user's `Root` store (`Cert:\CurrentUser\Root`) and skips expired roots and roots not valid for server authentication. It does not use the bundled webpki roots, and it does not read the `CA` (intermediate) store, so a server must send its intermediates. A certificate imported into `Cert:\CurrentUser\Root` is therefore trusted; one placed only in `LocalMachine\Root` is trusted only if Windows shows it in the current user's merged `Root` view.
+- Self-signed servers: pin the certificate with `--cert-sha256 <64 hex digits>` (case-insensitive; colons or spaces allowed), the SHA-256 over the certificate's DER bytes. A certificate with that fingerprint is accepted even though it is untrusted; any other untrusted certificate is rejected and not retried (exit code 3). Prefer this over `--insecure-accept-any-certificate`: it trusts one exact certificate and keeps the password safe from a man-in-the-middle. To find the fingerprint, connect once without the flag: the rejected certificate's fingerprint is logged at warn level (`sha256=...`); verify it out of band (for example `Get-FileHash -Algorithm SHA256` of the exported `.cer`, or `certutil -hashfile server.cer SHA256`) before copying it into `--cert-sha256`. The pin is an exception to normal validation, not a restriction: a certificate that the Windows store already trusts is accepted whether or not it matches the pin (IronRDP consults the pin only after strict validation fails). The flag cannot be combined with `--insecure-accept-any-certificate`. Importing the certificate into `Cert:\CurrentUser\Root` and connecting by a name in the certificate also works.
+- `--insecure-accept-any-certificate` skips certificate validation (needed for servers with self-signed certificates). The password can then be stolen by anyone on the network path.
+- `--allow-tls-only` also offers plain TLS security without NLA, for servers that do not support NLA. The password is then sent in the graphical login after the TLS handshake.
+
+Shutdown: Ctrl+C (or `--duration` expiring) asks the session to close and waits at most 5 s for the server to acknowledge. A second Ctrl+C does not force-quit; the process exits on its own after that bound.
+
+## Exit codes
+
+| Code | Meaning |
+|------|---------|
+| 0 | Closed by the user (Ctrl+C) or `--duration` reached |
+| 1 | Engine construction or runtime error (invalid configuration, cannot start the runtime); the message is printed to stderr |
+| 2 | Authentication failed (not retried) |
+| 3 | Protocol negotiation failed, certificate rejected, or the server rejected the login without a clear authentication error (not retried before a first successful connection) |
+| 4 | Server ended the session deliberately (logoff, administrative disconnect, replaced by another connection, idle or session timeout, access or licensing denial, or a reason the client does not recognise). Recoverable server-side errors (out of memory, a crashed session component, server shutdown or reboot, RDP protocol errors) are retried like a lost link |
+| 5 | Reconnect attempts exhausted or outage too long |
+| 64 | `RMSTSC_PASSWORD` is not set |
+
+## Manual check against a real Windows host
+
+1. Start a session with `--metrics metrics.json` and no `--duration`.
+2. Disable the host's network adapter (or yours) for about 75 seconds, then re-enable it. A shorter drop usually does not break the TCP connection when the address stays the same, so the session rides through it without a reconnect (see [docs/verification.md](docs/verification.md)).
+3. Confirm the log shows `reconnecting` followed by `connected`.
+4. Press Ctrl+C and confirm `metrics.json` has exactly one entry in `outages_ms`.
