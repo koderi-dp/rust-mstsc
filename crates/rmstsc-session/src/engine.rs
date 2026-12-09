@@ -29,3 +29,27 @@ pub enum EngineEvent {
 pub trait Engine: Send + Sync + 'static {
     fn start(&self, events: mpsc::Sender<EngineEvent>, close: CancellationToken) -> JoinHandle<()>;
 }
+
+/// Slots kept free in a channel so control events always fit even when frames flood it.
+const CONTROL_RESERVE: usize = 8;
+
+/// Offers a droppable item (a frame) without waiting. Returns `false` and drops it when the
+/// channel is nearly full or closed, so a slow consumer can never delay control events behind frames.
+pub(crate) fn offer_frame<T>(tx: &mpsc::Sender<T>, item: T) -> bool {
+    tx.capacity() > CONTROL_RESERVE && tx.try_send(item).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frames_stop_short_of_a_full_channel() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let accepted = (0..100).filter(|n| offer_frame(&tx, *n)).count();
+        assert_eq!(accepted, 16 - CONTROL_RESERVE);
+        // Control events still fit.
+        assert!(tx.try_send(1000).is_ok());
+        assert_eq!(rx.try_recv().ok(), Some(0));
+    }
+}

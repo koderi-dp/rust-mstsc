@@ -5,7 +5,7 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::engine::{Engine, EngineEvent, Frame};
+use crate::engine::{Engine, EngineEvent, Frame, offer_frame};
 
 /// IronRDP adds its own fixed one-second delay after we answer a reconnect prompt.
 const IRONRDP_OWN_DELAY: Duration = Duration::from_secs(1);
@@ -71,7 +71,10 @@ impl<E: Engine> Supervisor<E> {
                         self.controller.on_connected(now());
                         drop(out.send(SessionEvent::Connected).await);
                     }
-                    Some(EngineEvent::Frame(f)) => drop(out.send(SessionEvent::Frame(f)).await),
+                    Some(EngineEvent::Frame(f)) => {
+                        // Droppable: never let a slow consumer delay control events.
+                        offer_frame(out, SessionEvent::Frame(f));
+                    }
                     Some(EngineEvent::ReconnectPrompt { attempt, respond }) => {
                         // IronRDP prompts again after every failed cookie reconnect and hides why it
                         // failed. A second prompt means the cookie did not work (possibly a wrong

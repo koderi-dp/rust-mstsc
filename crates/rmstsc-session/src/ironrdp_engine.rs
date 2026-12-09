@@ -15,7 +15,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::engine::{Engine, EngineEvent, Frame};
+use crate::engine::{Engine, EngineEvent, Frame, offer_frame};
 
 /// IronRDP's own cookie-reconnect budget; our supervisor applies the real policy
 /// on every prompt, so this only bounds IronRDP's internal counter.
@@ -276,11 +276,18 @@ async fn drive(config: Config, events: mpsc::Sender<EngineEvent>, close: Cancell
                 Some(EngineEvent::Connected)
             }
             RdpOutputEvent::AutoReconnected => Some(EngineEvent::Reconnected),
-            RdpOutputEvent::Image { buffer, width, height } => Some(EngineEvent::Frame(Frame {
-                width: width.get(),
-                height: height.get(),
-                pixels: buffer,
-            })),
+            RdpOutputEvent::Image { buffer, width, height } => {
+                // Droppable: control events must never queue behind frames.
+                offer_frame(
+                    &events,
+                    EngineEvent::Frame(Frame { width: width.get(), height: height.get(), pixels: buffer }),
+                );
+                if events.is_closed() {
+                    run.abort();
+                    return;
+                }
+                None
+            }
             RdpOutputEvent::AutoReconnecting { response, attempt, .. } => {
                 let (tx, rx) = oneshot::channel();
                 deadline = None;

@@ -4,7 +4,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rmstsc_resilience::{Backoff, ConnectFailure, Limits, ReconnectController, SessionEnd};
-use rmstsc_session::{Engine, EngineEvent, SessionEvent, Supervisor};
+use rmstsc_resilience::StopReason;
+use rmstsc_session::{Engine, EngineEvent, Frame, SessionEvent, Supervisor};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -13,6 +14,8 @@ use tokio_util::sync::CancellationToken;
 enum Step {
     Connected,
     Reconnected,
+    /// Emit this many frames as fast as the channel takes them.
+    Frames(u32),
     Ended(SessionEnd),
     Wait(Duration),
     /// A reconnect prompt carrying the engine's attempt number.
@@ -37,6 +40,14 @@ impl Engine for ScriptedEngine {
                 match step {
                     Step::Connected => drop(events.send(EngineEvent::Connected).await),
                     Step::Reconnected => drop(events.send(EngineEvent::Reconnected).await),
+                    Step::Frames(n) => {
+                        for _ in 0..n {
+                            let frame = Frame { width: 1, height: 1, pixels: vec![0] };
+                            // Frames are droppable: a full channel must not stall the engine.
+                            drop(events.try_send(EngineEvent::Frame(frame)));
+                            tokio::task::yield_now().await;
+                        }
+                    }
                     Step::Ended(e) => {
                         drop(events.send(EngineEvent::Ended(e)).await);
                         return;
@@ -66,6 +77,7 @@ struct Harness {
     answers: Arc<Mutex<Vec<bool>>>,
     close: CancellationToken,
     rx: mpsc::Receiver<SessionEvent>,
+    task: tokio::task::JoinHandle<StopReason>,
 }
 
 fn setup(scripts: Vec<Vec<Step>>) -> Harness {
@@ -83,8 +95,8 @@ fn setup_with(backoff: Backoff, scripts: Vec<Vec<Step>>) -> Harness {
     let sup = Supervisor::new(engine, ReconnectController::new(backoff, Limits::default()));
     let (tx, rx) = mpsc::channel(64);
     let close = CancellationToken::new();
-    tokio::spawn(sup.run(tx, close.clone()));
-    Harness { starts, answers, close, rx }
+    let task = tokio::spawn(sup.run(tx, close.clone()));
+    Harness { starts, answers, close, rx, task }
 }
 
 fn label(e: &SessionEvent) -> Option<String> {
@@ -239,4 +251,27 @@ async fn close_during_prompt_wait_answers_false() {
     let last = labels.last().unwrap();
     assert_eq!(last, "stopped:UserClosed");
     assert_eq!(h.starts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_consumer_does_not_block_control_events() {
+    // The consumer reads nothing while the engine floods frames. Frames are dropped when the
+    // channel is nearly full, so the supervisor still reaches its stop decision and can deliver
+    // the control events (a blocked supervisor would, for example, answer a reconnect prompt too late).
+    let mut h = setup(vec![vec![Step::Connected, Step::Frames(10_000), Step::Ended(SessionEnd::ServerClosed)]]);
+    let reason = tokio::time::timeout(s(5), &mut h.task)
+        .await
+        .expect("supervisor blocked on a slow frame consumer")
+        .expect("supervisor task panicked");
+    assert_eq!(reason, StopReason::ServerClosed);
+    let mut labels = Vec::new();
+    let mut frames = 0usize;
+    while let Some(e) = h.rx.recv().await {
+        match label(&e) {
+            Some(l) => labels.push(l),
+            None => frames += 1,
+        }
+    }
+    assert_eq!(labels, ["connecting:0", "connected", "stopped:ServerClosed"]);
+    assert!(frames < 10_000, "frames must be dropped when the consumer is slow, got {frames}");
 }
