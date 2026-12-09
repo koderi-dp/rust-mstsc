@@ -60,7 +60,7 @@ Rules:
 
 ## Review Focus
 
-1. **Stuck keys.** Alt held while the window loses focus, or while the link drops, must not stay pressed on the server. Tests: Task 2 (`input_releases_all_keys_after_reconnect`), Task 4 (`focus_loss_releases_everything`).
+1. **Stuck keys.** Alt held while the window loses focus, or while the link drops, must not stay pressed on the server. Tests: Task 2 (`input_releases_all_keys_after_reconnect`), Task 4 (`focus_loss_releases_everything`, `reset_forgets_held_keys_and_synchronizes_lock_keys`).
 2. **Lost picture regions.** No dirty region may be dropped, however slow the window is. Test: Task 3 (`slow_consumer_still_sees_every_region`).
 3. **UI thread blocking.** Rendering and input must keep working while the session is reconnecting. Manual check in Task 10 (window stays responsive with Wi-Fi off).
 4. **Resize storms.** Dragging the window edge must not send hundreds of resize requests. Test: Task 6 (`resize_requests_are_debounced`).
@@ -157,9 +157,9 @@ crates/
   ```
 - Consumes: `RdpClient::input_sender()`, `RdpInputEvent::{FastPath, Resize}`.
 
-- [ ] **Step 1: Failing tests.** In `tests/supervisor.rs`, a scripted fake engine records the input it receives: `input_reaches_the_current_engine_run` (send key events while connected, expect them in the run), `input_while_disconnected_is_discarded` (no queue of stale keystrokes is replayed into a new session), `input_releases_all_keys_after_reconnect` (the supervisor emits `SessionEvent::InputReset` before every `Connected` after the first, so the window clears its key state; and the first input of every run is a synchronize event carrying the current lock-key state). In `tests/e2e_input.rs`, extend the test server in `tests/support` to record received fast-path input; `keyboard_reaches_the_server` sends press/release of `A` and asserts the server saw both scancodes.
+- [ ] **Step 1: Failing tests.** In `tests/supervisor.rs`, a scripted fake engine records the input it receives: `input_reaches_the_current_engine_run` (send key events while connected, expect them in the run), `input_while_disconnected_is_discarded` (input sent before the first connection and during the backoff is never replayed into a session), `input_while_a_reconnect_prompt_waits_is_discarded` (the same while a cookie reconnect runs), `input_releases_all_keys_after_reconnect` (the supervisor emits `SessionEvent::InputReset` before every `Connected`, cookie reconnects included, so the window clears its key state). In `tests/e2e_input.rs`, extend the test server in `tests/support` to record received fast-path input; `keyboard_reaches_the_server` sends press/release of `A` and asserts the server saw both scancodes.
 - [ ] **Step 2:** Run `just test` and the new e2e test. Expected: compile failure or failing assertions.
-- [ ] **Step 3: Implement.** The supervisor owns the `InputSource` and lends it to each run. The IronRDP adapter forwards `SessionInput` to the run's `RdpInputSender` (`FastPath` as is; `Resize` with `physical_size: None`). Input that arrives between runs is discarded. Key state lives on the window side (`InputTranslator`, Task 4), so a held key cannot stick across a reconnect: every new connection starts with no keys held on the server, the window clears its own state on `InputReset`, and the adapter opens each run with `ironrdp_input::synchronize_event` for the lock keys. `ReleaseAll` from the window (focus loss, close) is sent as the key-up events the translator computes, while connected. The headless CLI passes an unused input source.
+- [ ] **Step 3: Implement.** The supervisor owns the `InputSource` and lends it to each run. The IronRDP adapter forwards `SessionInput` to the run's `RdpInputSender` (`FastPath` as is; `Resize` with `physical_size: None`). The supervisor forwards input only while a connection is up and drains what queued while it was down before announcing the next connection. Key state lives on the window side (`InputTranslator`, Task 4), so a held key cannot stick across a reconnect: every new connection starts with no keys held on the server, and on `InputReset` the window clears its own state and then sends a synchronize event (`ironrdp_input::synchronize_event`) with the local Caps Lock, Num Lock and Scroll Lock state. The window sends it, not the adapter, because only the window knows the local lock-key state. Releasing everything on focus loss or close is sent as the key-up events the translator computes, while connected. The headless CLI sends no input.
 - [ ] **Step 4:** Run `just test`, `just e2e`, and the new e2e test. Expected: pass; plan 1 tests unchanged.
 - [ ] **Step 5:** Commit: `feat: session input path that survives reconnects`
 
@@ -208,11 +208,14 @@ crates/
       pub fn mouse_move(&mut self, window_x: f64, window_y: f64) -> SmallVec<..>; // maps through the viewport
       pub fn wheel(&mut self, delta: winit::event::MouseScrollDelta) -> SmallVec<..>;
       pub fn focus_lost(&mut self) -> SmallVec<..>;   // release_all
+      /// On SessionEvent::InputReset: forget all held keys and buttons without sending key-ups
+      /// (the new connection has none held), then return the synchronize event for the lock keys.
+      pub fn reset(&mut self, locks: LockKeys) -> SmallVec<..>;
       pub fn set_viewport(&mut self, viewport: rmstsc_render::Viewport); // or a local copy of the struct
   }
   ```
 
-- [ ] **Step 1: Failing tests:** `letters_digits_and_modifiers_map_to_set1_scancodes` (table-driven), `extended_keys_set_the_extended_flag` (arrows, right Ctrl/Alt, Insert/Delete/Home/End, numpad Enter), `pause_is_not_mapped` (as in IronRDP's viewer), `mouse_position_is_mapped_through_a_letterboxed_viewport`, `positions_outside_the_desktop_are_clamped`, `wheel_lines_and_pixels_become_rotations`, `focus_loss_releases_everything`, `repeated_press_is_sent_as_repeat_not_ignored`.
+- [ ] **Step 1: Failing tests:** `letters_digits_and_modifiers_map_to_set1_scancodes` (table-driven), `extended_keys_set_the_extended_flag` (arrows, right Ctrl/Alt, Insert/Delete/Home/End, numpad Enter), `pause_is_not_mapped` (as in IronRDP's viewer), `mouse_position_is_mapped_through_a_letterboxed_viewport`, `positions_outside_the_desktop_are_clamped`, `wheel_lines_and_pixels_become_rotations`, `focus_loss_releases_everything`, `reset_forgets_held_keys_and_synchronizes_lock_keys` (after `reset`, releasing a key held before it sends nothing, and the returned event carries the given Caps/Num/Scroll Lock state), `repeated_press_is_sent_as_repeat_not_ignored`. Where the local lock-key state comes from (winit does not report it) is decided in Task 6; `LockKeys` is a plain struct of three booleans so the translator stays pure.
 - [ ] **Step 2:** Run; expected failures.
 - [ ] **Step 3: Implement.** Adapt the KeyCode table from `ironrdp-viewer/src/keymap.rs` at the pinned commit (MIT/Apache-2.0; keep a header comment naming the source file and commit). Use `ironrdp_input::Database` for state.
 - [ ] **Step 4:** Run `just test`. Expected: pass on Windows and Linux in CI.
