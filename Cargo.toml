@@ -1,0 +1,22 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+ironrdp-client = { git = "https://github.com/Devolutions/IronRDP", rev = "5f0c63d7db4e93ec759afaef003a968358e7eec2", features = ["native-tls"] }
+ironrdp-connector = { git = "https://github.com/Devolutions/IronRDP", rev = "5f0c63d7db4e93ec759afaef003a968358e7eec2" }
+ironrdp-session = { git = "https://github.com/Devolutions/IronRDP", rev = "5f0c63d7db4e93ec759afaef003a968358e7eec2" }
+ironrdp-server = { git = "https://github.com/Devolutions/IronRDP", rev = "5f0c63d7db4e93ec759afaef003a968358e7eec2" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "test-util"] }
+tokio-util = "0.7"
+tracing = "0.1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
