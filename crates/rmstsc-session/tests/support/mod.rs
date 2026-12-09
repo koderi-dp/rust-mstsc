@@ -28,7 +28,10 @@ impl Drop for TestServer {
     }
 }
 
-struct Handler;
+struct Handler {
+    /// After the first full frame the desktop never changes, so the server sends nothing more.
+    static_desktop: bool,
+}
 
 impl RdpServerInputHandler for Handler {
     fn keyboard(&mut self, _event: ironrdp_server::KeyboardEvent) {}
@@ -38,6 +41,7 @@ impl RdpServerInputHandler for Handler {
 /// Sends a full-screen solid-colour bitmap, then a small repaint every 500 ms.
 struct Updates {
     first: bool,
+    static_desktop: bool,
 }
 
 #[async_trait::async_trait]
@@ -46,6 +50,9 @@ impl RdpServerDisplayUpdates for Updates {
         let (w, h) = if self.first {
             self.first = false;
             (WIDTH, HEIGHT)
+        } else if self.static_desktop {
+            std::future::pending::<()>().await;
+            return Ok(None);
         } else {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             (64, 64)
@@ -77,7 +84,7 @@ impl RdpServerDisplay for Handler {
         &mut self,
         _: ironrdp_server::DisplayContext,
     ) -> ironrdp_server::ServerResult<Box<dyn RdpServerDisplayUpdates>> {
-        Ok(Box::new(Updates { first: true }))
+        Ok(Box::new(Updates { first: true, static_desktop: self.static_desktop }))
     }
 }
 
@@ -85,22 +92,28 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Hybrid (TLS + CredSSP, so wrong credentials fail authentication) with a self-signed certificate, user "user" / password "pass", 800x600 solid desktop.
 pub async fn spawn_test_server() -> anyhow::Result<TestServer> {
-    spawn_server(false, false).await
+    spawn_server(false, false, false).await
 }
 
 /// Like `spawn_test_server` but also issues an auto-reconnect cookie, so a client that loses the
 /// connection can resume the session without sending credentials again.
 pub async fn spawn_cookie_test_server() -> anyhow::Result<TestServer> {
-    spawn_server(false, true).await
+    spawn_server(false, true, false).await
 }
 
 /// Like `spawn_test_server` but offers plain TLS security only (no CredSSP), so a wrong password is
 /// rejected by the server after the TLS handshake instead of during NLA.
 pub async fn spawn_tls_only_test_server() -> anyhow::Result<TestServer> {
-    spawn_server(true, false).await
+    spawn_server(true, false, false).await
 }
 
-async fn spawn_server(tls_only: bool, cookie: bool) -> anyhow::Result<TestServer> {
+/// Like `spawn_test_server` but the desktop is static after the first frame: an idle server
+/// that sends nothing, like a real one whose screen does not change.
+pub async fn spawn_static_test_server() -> anyhow::Result<TestServer> {
+    spawn_server(false, false, true).await
+}
+
+async fn spawn_server(tls_only: bool, cookie: bool, static_desktop: bool) -> anyhow::Result<TestServer> {
     let dir = std::env::temp_dir().join(format!(
         "rmstsc-e2e-{}-{}",
         std::process::id(),
@@ -132,8 +145,8 @@ async fn spawn_server(tls_only: bool, cookie: bool) -> anyhow::Result<TestServer
             let builder = RdpServer::builder().with_addr(addr);
             let builder = if tls_only { builder.with_tls(acceptor) } else { builder.with_hybrid(acceptor, pub_key) };
             let mut server = builder
-                .with_input_handler(Handler)
-                .with_display_handler(Handler)
+                .with_input_handler(Handler { static_desktop })
+                .with_display_handler(Handler { static_desktop })
                 .with_cliprdr_factory(None)
                 .with_sound_factory(None)
                 .with_auto_reconnect_cookie(cookie.then_some(ServerAutoReconnect { logon_id: 7, random_bits: [0x5A; 16] }))
@@ -166,5 +179,6 @@ pub fn target(addr: SocketAddr, password: &str) -> Target {
         // The test server's certificate is self-signed.
         accept_invalid_certificate: true,
         allow_tls_only: false,
+        silence_timeout: None,
     }
 }

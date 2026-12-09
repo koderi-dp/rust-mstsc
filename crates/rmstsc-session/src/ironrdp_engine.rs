@@ -25,10 +25,6 @@ const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// A connection attempt (TCP, TLS, NLA, capability exchange) that produces no event for this long is abandoned.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-/// An established session that produces no event at all for this long (keepalive input is sent
-/// every 10 s) is treated as lost. A real server whose desktop is completely idle sends nothing,
-/// so this also bounds how long a fully idle session lives before it is re-established.
-const SILENCE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Holds a password. `Debug` and `Display` print `"***"`.
 pub struct Secret(String);
@@ -69,10 +65,19 @@ pub struct Target {
     /// Also offer plain TLS security (no NLA/CredSSP). The server then sees the password
     /// in a graphical login after the TLS handshake; default `false` (NLA only).
     pub allow_tls_only: bool,
+    /// Treat an established session as lost when the server sends nothing at all for this long
+    /// (`None` = never, the default). A silently dropped link raises no socket error, so this is the
+    /// only way to notice it quickly, but a real server whose desktop is idle also sends nothing and
+    /// would be reconnected needlessly. IronRDP at the pinned commit exposes no client request that
+    /// makes a healthy server answer (no Refresh Rect or Suppress Output input, no client-initiated
+    /// echo), so no probe can tell the two cases apart. Set it only for links that really drop silently.
+    /// The connecting phase always has its own fixed timeout.
+    pub silence_timeout: Option<Duration>,
 }
 
 pub struct IronRdpEngine {
     config: Config,
+    silence_timeout: Option<Duration>,
 }
 
 impl IronRdpEngine {
@@ -109,7 +114,7 @@ impl IronRdpEngine {
         if let Some(domain) = &target.domain {
             builder = builder.with_domain(domain.clone());
         }
-        Ok(Self { config: builder.build()? })
+        Ok(Self { config: builder.build()?, silence_timeout: target.silence_timeout })
     }
 }
 
@@ -200,6 +205,7 @@ pub(crate) fn classify_termination(result: &Result<GracefulDisconnectReason, imp
 impl Engine for IronRdpEngine {
     fn start(&self, events: mpsc::Sender<EngineEvent>, close: CancellationToken) -> JoinHandle<()> {
         let config = self.config.clone();
+        let silence_timeout = self.silence_timeout;
         let (done_tx, done_rx) = oneshot::channel::<()>();
         // `RdpClient::run` is not `Send`, so each run lives on its own thread with a
         // current-thread runtime and a `LocalSet`.
@@ -208,7 +214,7 @@ impl Engine for IronRdpEngine {
             match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                 Ok(rt) => {
                     let local = tokio::task::LocalSet::new();
-                    local.block_on(&rt, drive(config, thread_events, close));
+                    local.block_on(&rt, drive(config, silence_timeout, thread_events, close));
                 }
                 Err(e) => {
                     tracing::error!("cannot build runtime for IronRDP engine: {e}");
@@ -232,7 +238,7 @@ impl Engine for IronRdpEngine {
 
 /// Runs one IronRDP client to completion, translating its output events.
 /// Must be called inside a `LocalSet`.
-async fn drive(config: Config, events: mpsc::Sender<EngineEvent>, close: CancellationToken) {
+async fn drive(config: Config, silence_timeout: Option<Duration>, events: mpsc::Sender<EngineEvent>, close: CancellationToken) {
     let (out_tx, mut out_rx) = output_channel(64);
     let client = RdpClient::new(config, out_tx).with_auto_reconnect(IRONRDP_RECONNECT_ATTEMPTS);
     let input = client.input_sender();
@@ -240,8 +246,11 @@ async fn drive(config: Config, events: mpsc::Sender<EngineEvent>, close: Cancell
     let mut close_sent = false;
     // Liveness watchdog. A link that silently drops packets makes no socket call fail, so IronRDP
     // never reports it; if nothing at all comes from the engine before the deadline, treat the
-    // link as lost. `None` while a reconnect prompt is waiting for our answer.
+    // link as lost. While connecting the deadline is always armed; once connected only when
+    // `silence_timeout` is set. Every output event of the engine counts as a sign of life, not just
+    // the ones forwarded as `EngineEvent`s. No deadline while a reconnect prompt waits for our answer.
     let mut connected = false;
+    let mut prompt_pending = false;
     let mut deadline = Some(Instant::now() + CONNECT_TIMEOUT);
     let (answered_tx, mut answered_rx) = mpsc::unbounded_channel::<()>();
 
@@ -254,6 +263,7 @@ async fn drive(config: Config, events: mpsc::Sender<EngineEvent>, close: Cancell
             }
             Some(()) = answered_rx.recv() => {
                 // The prompt was answered; IronRDP now reconnects, which gets the connect budget.
+                prompt_pending = false;
                 deadline = Some(Instant::now() + CONNECT_TIMEOUT);
                 continue;
             }
@@ -273,8 +283,12 @@ async fn drive(config: Config, events: mpsc::Sender<EngineEvent>, close: Cancell
             }
             ev = out_rx.recv() => ev,
         };
-        if event.is_some() && deadline.is_some() {
-            deadline = Some(Instant::now() + if connected { SILENCE_TIMEOUT } else { CONNECT_TIMEOUT });
+        if event.is_some() && !prompt_pending {
+            deadline = if connected {
+                silence_timeout.map(|d| Instant::now() + d)
+            } else {
+                Some(Instant::now() + CONNECT_TIMEOUT)
+            };
         }
         let Some(event) = event else {
             break if close_sent { SessionEnd::UserClosed } else { SessionEnd::TransportLost };
@@ -282,7 +296,7 @@ async fn drive(config: Config, events: mpsc::Sender<EngineEvent>, close: Cancell
         let forwarded = match event {
             RdpOutputEvent::Connected => {
                 connected = true;
-                deadline = Some(Instant::now() + SILENCE_TIMEOUT);
+                deadline = silence_timeout.map(|d| Instant::now() + d);
                 Some(EngineEvent::Connected)
             }
             RdpOutputEvent::AutoReconnected => Some(EngineEvent::Reconnected),
@@ -300,6 +314,7 @@ async fn drive(config: Config, events: mpsc::Sender<EngineEvent>, close: Cancell
             }
             RdpOutputEvent::AutoReconnecting { response, attempt, .. } => {
                 let (tx, rx) = oneshot::channel();
+                prompt_pending = true;
                 deadline = None;
                 let answered_tx = answered_tx.clone();
                 tokio::task::spawn_local(async move {
@@ -357,7 +372,7 @@ mod tests {
         assert_eq!(s.expose(), "hunter2");
         let t = Target { host: "h".into(), port: 3389, username: "u".into(), domain: None,
                          password: s, width: 800, height: 600,
-                         accept_invalid_certificate: false, allow_tls_only: false };
+                         accept_invalid_certificate: false, allow_tls_only: false, silence_timeout: None };
         assert!(!format!("{t:?}").contains("hunter2"));
     }
     #[test] fn connect_errors_are_classified() {
@@ -391,13 +406,13 @@ mod tests {
     #[test] fn engine_builds_from_a_target() {
         let t = Target { host: "127.0.0.1".into(), port: 3389, username: "u".into(), domain: None,
                          password: Secret::new("p".into()), width: 800, height: 600,
-                         accept_invalid_certificate: false, allow_tls_only: false };
+                         accept_invalid_certificate: false, allow_tls_only: false, silence_timeout: None };
         assert!(IronRdpEngine::new(&t).is_ok());
     }
     fn secure_target() -> Target {
         Target { host: "h".into(), port: 3389, username: "u".into(), domain: None,
                  password: Secret::new("p".into()), width: 800, height: 600,
-                 accept_invalid_certificate: false, allow_tls_only: false }
+                 accept_invalid_certificate: false, allow_tls_only: false, silence_timeout: None }
     }
     #[test] fn engine_defaults_to_strict_certificates_and_nla_only() {
         let e = IronRdpEngine::new(&secure_target()).unwrap();

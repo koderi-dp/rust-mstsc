@@ -25,6 +25,10 @@ pub struct Args {
     /// Also offer plain TLS security (no NLA). Weaker authentication; only for servers without NLA.
     #[arg(long)]
     pub allow_tls_only: bool,
+    /// Treat the session as lost when the server sends nothing for this many seconds (0 = never).
+    /// Off by default: an idle remote desktop sends nothing and would be reconnected needlessly.
+    #[arg(long, value_name = "SECONDS", default_value_t = 0)]
+    pub silence_timeout: u64,
     /// Write metrics JSON here on exit.
     #[arg(long)]
     pub metrics: Option<PathBuf>,
@@ -41,5 +45,6 @@ pub fn target_from(args: &Args, password: String) -> Target {
         height: args.height,
         accept_invalid_certificate: args.insecure_accept_any_certificate,
         allow_tls_only: args.allow_tls_only,
+        silence_timeout: (args.silence_timeout > 0).then(|| std::time::Duration::from_secs(args.silence_timeout)),
     }
 }

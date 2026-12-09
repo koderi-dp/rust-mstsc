@@ -93,3 +93,13 @@ fn open_outage_is_flushed_when_the_session_stops() {
     assert_eq!(m.outages_ms, vec![3_000]);
     assert_eq!(m.stop_reason.as_deref(), Some("AttemptsExhausted"));
 }
+
+#[test]
+fn silence_watchdog_is_off_by_default_and_opt_in() {
+    let args = Args::try_parse_from(["rmstsc", "h", "--user", "u"]).unwrap();
+    assert_eq!(target_from(&args, "p".into()).silence_timeout, None);
+    let args = Args::try_parse_from(["rmstsc", "h", "--user", "u", "--silence-timeout", "0"]).unwrap();
+    assert_eq!(target_from(&args, "p".into()).silence_timeout, None);
+    let args = Args::try_parse_from(["rmstsc", "h", "--user", "u", "--silence-timeout", "45"]).unwrap();
+    assert_eq!(target_from(&args, "p".into()).silence_timeout, Some(Duration::from_secs(45)));
+}

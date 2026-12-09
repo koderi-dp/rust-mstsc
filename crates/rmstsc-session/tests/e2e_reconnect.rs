@@ -169,7 +169,8 @@ async fn wrong_password_against_tls_only_server_is_not_retried() {
 #[tokio::test]
 async fn recovers_after_link_goes_silent() {
     limit(async {
-        let mut r = rig("pass").await;
+        // The silence watchdog is opt-in; this is a link that really does drop silently.
+        let mut r = rig_with("pass", |t| t.silence_timeout = Some(Duration::from_secs(5))).await;
         wait_for(&mut r.rx, |e| matches!(e, SessionEvent::Connected)).await;
         wait_for(&mut r.rx, |e| matches!(e, SessionEvent::Frame(_))).await;
         // The link keeps accepting bytes but nothing reaches either side: no error ever surfaces
@@ -188,6 +189,32 @@ async fn recovers_after_link_goes_silent() {
         )
         .await
         .expect("no reconnect after the link came back");
+        r.close.cancel();
+    })
+    .await;
+}
+
+/// A real server whose desktop does not change sends nothing for as long as it is idle. That is
+/// not a dead link, so the session must stay up well past the old 20 s liveness window.
+#[tokio::test]
+async fn idle_session_is_not_reconnected() {
+    limit(async {
+        let server = support::spawn_static_test_server().await.unwrap();
+        let mut r = rig_on(server, "pass", |_| {}).await;
+        wait_for(&mut r.rx, |e| matches!(e, SessionEvent::Connected)).await;
+        wait_for(&mut r.rx, |e| matches!(e, SessionEvent::Frame(_))).await;
+        let quiet = timeout(Duration::from_secs(25), async {
+            while let Some(ev) = r.rx.recv().await {
+                match ev {
+                    SessionEvent::Reconnecting { .. } | SessionEvent::Stopped(_) => return Some(ev),
+                    _ => {}
+                }
+            }
+            None
+        })
+        .await;
+        assert!(quiet.is_err(), "an idle session was torn down: {quiet:?}");
+        assert_eq!(r.proxy.connections_accepted(), 1);
         r.close.cancel();
     })
     .await;
