@@ -8,7 +8,7 @@ check:
 
 test:
     cargo test --workspace --exclude rmstsc-session
-    cargo test -p rmstsc-session --test supervisor
+    cargo test -p rmstsc-session --lib --test supervisor
 
 e2e:
     cargo test -p rmstsc-session --test e2e_reconnect -- --test-threads=1

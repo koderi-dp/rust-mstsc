@@ -192,3 +192,37 @@ async fn recovers_after_link_goes_silent() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn recovers_via_reconnect_cookie() {
+    limit(async {
+        let server = support::spawn_cookie_test_server().await.unwrap();
+        let mut r = rig_on(server, "pass", |_| {}).await;
+        wait_for(&mut r.rx, |e| matches!(e, SessionEvent::Connected)).await;
+        wait_for(&mut r.rx, |e| matches!(e, SessionEvent::Frame(_))).await;
+        // Give the server time to deliver the cookie (it is sent with the logon notification).
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        r.proxy.kill_connections();
+
+        // The cookie path resumes inside the same engine run: Reconnecting then Connected, and no
+        // `Connecting` event (which would mean the supervisor started a fresh run with credentials).
+        let mut saw_reconnecting = false;
+        timeout(Duration::from_secs(15), async {
+            while let Some(ev) = r.rx.recv().await {
+                match ev {
+                    SessionEvent::Reconnecting { .. } => saw_reconnecting = true,
+                    SessionEvent::Connecting { attempt } => panic!("fresh run started (attempt {attempt}), cookie not used"),
+                    SessionEvent::Connected if saw_reconnecting => return,
+                    SessionEvent::Stopped(reason) => panic!("stopped: {reason:?}"),
+                    _ => {}
+                }
+            }
+            panic!("event stream ended");
+        })
+        .await
+        .expect("no cookie reconnect within 15 s");
+        assert!(r.proxy.connections_accepted() >= 2, "the engine must have opened a new TCP connection");
+        r.close.cancel();
+    })
+    .await;
+}

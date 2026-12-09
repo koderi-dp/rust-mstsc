@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::Context as _;
 use ironrdp_server::{
     BitmapUpdate, Credentials, DesktopSize, DisplayUpdate, PixelFormat, RdpServer, RdpServerDisplay,
-    RdpServerDisplayUpdates, RdpServerInputHandler, TlsIdentityCtx,
+    RdpServerDisplayUpdates, RdpServerInputHandler, ServerAutoReconnect, TlsIdentityCtx,
 };
 use rmstsc_session::{Secret, Target};
 use tokio::net::TcpListener;
@@ -85,16 +85,22 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Hybrid (TLS + CredSSP, so wrong credentials fail authentication) with a self-signed certificate, user "user" / password "pass", 800x600 solid desktop.
 pub async fn spawn_test_server() -> anyhow::Result<TestServer> {
-    spawn_server(false).await
+    spawn_server(false, false).await
+}
+
+/// Like `spawn_test_server` but also issues an auto-reconnect cookie, so a client that loses the
+/// connection can resume the session without sending credentials again.
+pub async fn spawn_cookie_test_server() -> anyhow::Result<TestServer> {
+    spawn_server(false, true).await
 }
 
 /// Like `spawn_test_server` but offers plain TLS security only (no CredSSP), so a wrong password is
 /// rejected by the server after the TLS handshake instead of during NLA.
 pub async fn spawn_tls_only_test_server() -> anyhow::Result<TestServer> {
-    spawn_server(true).await
+    spawn_server(true, false).await
 }
 
-async fn spawn_server(tls_only: bool) -> anyhow::Result<TestServer> {
+async fn spawn_server(tls_only: bool, cookie: bool) -> anyhow::Result<TestServer> {
     let dir = std::env::temp_dir().join(format!(
         "rmstsc-e2e-{}-{}",
         std::process::id(),
@@ -130,6 +136,7 @@ async fn spawn_server(tls_only: bool) -> anyhow::Result<TestServer> {
                 .with_display_handler(Handler)
                 .with_cliprdr_factory(None)
                 .with_sound_factory(None)
+                .with_auto_reconnect_cookie(cookie.then_some(ServerAutoReconnect { logon_id: 7, random_bits: [0x5A; 16] }))
                 .build();
             server.set_credentials(Some(Credentials {
                 username: "user".to_owned(),
