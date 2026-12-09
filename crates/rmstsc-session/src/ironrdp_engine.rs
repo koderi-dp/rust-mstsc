@@ -236,6 +236,53 @@ impl Engine for IronRdpEngine {
     }
 }
 
+/// What the adapter does with one IronRDP output event.
+pub(crate) enum Action {
+    Ignore,
+    Connected,
+    Reconnected,
+    Frame(Frame),
+    /// IronRDP asks whether to resume with the reconnect cookie; `response` carries our answer back.
+    Prompt { attempt: u32, response: oneshot::Sender<AutoReconnectDecision> },
+    /// The engine run is over.
+    End(SessionEnd),
+}
+
+/// Translates one output event. Pure apart from logging, so every mapping can be unit-tested.
+pub(crate) fn map_output_event(event: RdpOutputEvent) -> Action {
+    match event {
+        RdpOutputEvent::Connected => Action::Connected,
+        RdpOutputEvent::AutoReconnected => Action::Reconnected,
+        RdpOutputEvent::Image { buffer, width, height } => {
+            Action::Frame(Frame { width: width.get(), height: height.get(), pixels: buffer })
+        }
+        RdpOutputEvent::AutoReconnecting { response, attempt, .. } => Action::Prompt { attempt, response },
+        RdpOutputEvent::LogonError(info) => {
+            // Only the type is logged; the notification data can contain user details.
+            tracing::warn!(error_type = ?info.error_type, "server reported a logon error");
+            if is_logon_failure(info.error_type) {
+                Action::End(SessionEnd::ConnectFailed(ConnectFailure::Auth))
+            } else {
+                Action::Ignore
+            }
+        }
+        RdpOutputEvent::ConnectionFailure(e) => {
+            let failure = classify_connect_error(&e);
+            tracing::warn!(error = %describe_connect_error(&e), ?failure, "connection attempt failed");
+            Action::End(SessionEnd::ConnectFailed(failure))
+        }
+        RdpOutputEvent::Terminated(result) => {
+            let end = classify_termination(&result);
+            match &result {
+                Err(e) => tracing::warn!(error = %e, ?end, "session ended with an error"),
+                Ok(reason) => tracing::info!(?reason, ?end, "session ended"),
+            }
+            Action::End(end)
+        }
+        _ => Action::Ignore,
+    }
+}
+
 /// Runs one IronRDP client to completion, translating its output events.
 /// Must be called inside a `LocalSet`.
 async fn drive(config: Config, silence_timeout: Option<Duration>, events: mpsc::Sender<EngineEvent>, close: CancellationToken) {
@@ -293,26 +340,23 @@ async fn drive(config: Config, silence_timeout: Option<Duration>, events: mpsc::
         let Some(event) = event else {
             break if close_sent { SessionEnd::UserClosed } else { SessionEnd::TransportLost };
         };
-        let forwarded = match event {
-            RdpOutputEvent::Connected => {
+        let forwarded = match map_output_event(event) {
+            Action::Connected => {
                 connected = true;
                 deadline = silence_timeout.map(|d| Instant::now() + d);
                 Some(EngineEvent::Connected)
             }
-            RdpOutputEvent::AutoReconnected => Some(EngineEvent::Reconnected),
-            RdpOutputEvent::Image { buffer, width, height } => {
+            Action::Reconnected => Some(EngineEvent::Reconnected),
+            Action::Frame(frame) => {
                 // Droppable: control events must never queue behind frames.
-                offer_frame(
-                    &events,
-                    EngineEvent::Frame(Frame { width: width.get(), height: height.get(), pixels: buffer }),
-                );
+                offer_frame(&events, EngineEvent::Frame(frame));
                 if events.is_closed() {
                     run.abort();
                     return;
                 }
                 None
             }
-            RdpOutputEvent::AutoReconnecting { response, attempt, .. } => {
+            Action::Prompt { attempt, response } => {
                 let (tx, rx) = oneshot::channel();
                 prompt_pending = true;
                 deadline = None;
@@ -328,28 +372,8 @@ async fn drive(config: Config, silence_timeout: Option<Duration>, events: mpsc::
                 });
                 Some(EngineEvent::ReconnectPrompt { attempt, respond: tx })
             }
-            RdpOutputEvent::LogonError(info) => {
-                // Only the type is logged; the notification data can contain user details.
-                tracing::warn!(error_type = ?info.error_type, "server reported a logon error");
-                if is_logon_failure(info.error_type) {
-                    break SessionEnd::ConnectFailed(ConnectFailure::Auth);
-                }
-                None
-            }
-            RdpOutputEvent::ConnectionFailure(e) => {
-                let failure = classify_connect_error(&e);
-                tracing::warn!(error = %describe_connect_error(&e), ?failure, "connection attempt failed");
-                break SessionEnd::ConnectFailed(failure);
-            }
-            RdpOutputEvent::Terminated(result) => {
-                let end = classify_termination(&result);
-                match &result {
-                    Err(e) => tracing::warn!(error = %e, ?end, "session ended with an error"),
-                    Ok(reason) => tracing::info!(?reason, ?end, "session ended"),
-                }
-                break end;
-            }
-            _ => None,
+            Action::End(end) => break end,
+            Action::Ignore => None,
         };
         if let Some(ev) = forwarded
             && events.send(ev).await.is_err()
@@ -456,5 +480,38 @@ mod tests {
         assert_eq!(classify_termination(&Ok::<_, ()>(R::ServerInitiated)), SessionEnd::ServerClosed);
         assert_eq!(classify_termination(&Ok::<_, ()>(R::Other("x".into()))), SessionEnd::ServerClosed);
         assert_eq!(classify_termination(&Err::<R, _>(())), SessionEnd::TransportLost);
+    }
+    #[test] fn logon_error_events_end_the_run_only_for_failures() {
+        use ironrdp_pdu::rdp::session_info::{LogonErrorNotificationData as D, LogonErrorNotificationDataErrorCode as C, LogonErrorsInfo};
+        let ev = |ty, data| RdpOutputEvent::LogonError(LogonErrorsInfo { error_type: ty, error_data: data });
+        let auth = SessionEnd::ConnectFailed(ConnectFailure::Auth);
+        let failed = ev(LogonErrorNotificationType::NtStatus(0xC000_006D), D::ErrorCode(C::FailedBadPassword));
+        assert!(matches!(map_output_event(failed), Action::End(e) if e == auth));
+        let denied = ev(LogonErrorNotificationType::AccessDenied, D::ErrorCode(C::FailedOther));
+        assert!(matches!(map_output_event(denied), Action::End(e) if e == auth));
+        // Warnings and session notices must not end the session.
+        let warning = ev(LogonErrorNotificationType::SessionBusyOptions, D::ErrorCode(C::Warning));
+        assert!(matches!(map_output_event(warning), Action::Ignore));
+        let benign = ev(LogonErrorNotificationType::NtStatus(0x8000_0001), D::SessionId(3));
+        assert!(matches!(map_output_event(benign), Action::Ignore));
+    }
+    #[test] fn lifecycle_events_are_mapped() {
+        use ironrdp_session::GracefulDisconnectReason as R;
+        assert!(matches!(map_output_event(RdpOutputEvent::Connected), Action::Connected));
+        assert!(matches!(map_output_event(RdpOutputEvent::AutoReconnected), Action::Reconnected));
+        assert!(matches!(map_output_event(RdpOutputEvent::PointerHidden), Action::Ignore));
+        let user = RdpOutputEvent::Terminated(Ok(R::UserInitiated));
+        assert!(matches!(map_output_event(user), Action::End(SessionEnd::UserClosed)));
+        let server = RdpOutputEvent::Terminated(Ok(R::ServerInitiated));
+        assert!(matches!(map_output_event(server), Action::End(SessionEnd::ServerClosed)));
+        let image = RdpOutputEvent::Image {
+            buffer: vec![0; 6],
+            width: core::num::NonZeroU16::new(3).unwrap(),
+            height: core::num::NonZeroU16::new(2).unwrap(),
+        };
+        assert!(matches!(map_output_event(image), Action::Frame(f) if (f.width, f.height, f.pixels.len()) == (3, 2, 6)));
+        let (tx, _rx) = oneshot::channel();
+        let prompt = RdpOutputEvent::AutoReconnecting { disconnect_reason: 0, attempt: 2, maximum_attempts: 20, response: tx };
+        assert!(matches!(map_output_event(prompt), Action::Prompt { attempt: 2, .. }));
     }
 }
