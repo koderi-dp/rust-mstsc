@@ -4,6 +4,7 @@ use ironrdp_client::config::{Config, ConfigBuilder, Destination};
 use ironrdp_client::output_channel::output_channel;
 use ironrdp_client::rdp::{AutoReconnectDecision, RdpClient, RdpOutputEvent};
 use ironrdp_connector::ConnectorErrorKind;
+use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
 use ironrdp_session::GracefulDisconnectReason;
 use rmstsc_resilience::{ConnectFailure, SessionEnd};
 use tokio::sync::{mpsc, oneshot};
@@ -63,6 +64,10 @@ impl IronRdpEngine {
             .with_password(target.password.expose())
             .with_desktop_width(target.width)
             .with_desktop_height(target.height)
+            .with_client_build(1)
+            .with_client_dir(r"C:\")
+            .with_platform(MajorPlatformType::WINDOWS)
+            .with_client_name("rmstsc")
             .with_graphics_pipeline(true);
         if let Some(domain) = &target.domain {
             builder = builder.with_domain(domain.clone());
@@ -199,6 +204,11 @@ mod tests {
         assert_eq!(classify_connect_error(&K::AccessDenied), ConnectFailure::Auth);
         assert_eq!(classify_connect_error(&K::General), ConnectFailure::Network);
         assert_eq!(classify_connect_error(&K::Reason("x".into())), ConnectFailure::Network);
+    }
+    #[test] fn engine_builds_from_a_target() {
+        let t = Target { host: "127.0.0.1".into(), port: 3389, username: "u".into(), domain: None,
+                         password: Secret::new("p".into()), width: 800, height: 600 };
+        assert!(IronRdpEngine::new(&t).is_ok());
     }
     #[test] fn terminations_are_classified() {
         use ironrdp_session::GracefulDisconnectReason as R;

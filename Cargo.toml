@@ -10,7 +10,8 @@ license = "MIT OR Apache-2.0"
 ironrdp-client = { git = "https://github.com/Devolutions/IronRDP", rev = "5f0c63d7db4e93ec759afaef003a968358e7eec2", features = ["native-tls"] }
 ironrdp-connector = { git = "https://github.com/Devolutions/IronRDP", rev = "5f0c63d7db4e93ec759afaef003a968358e7eec2" }
 ironrdp-session = { git = "https://github.com/Devolutions/IronRDP", rev = "5f0c63d7db4e93ec759afaef003a968358e7eec2" }
-ironrdp-server = { git = "https://github.com/Devolutions/IronRDP", rev = "5f0c63d7db4e93ec759afaef003a968358e7eec2" }
+ironrdp-pdu = { git = "https://github.com/Devolutions/IronRDP", rev = "5f0c63d7db4e93ec759afaef003a968358e7eec2" }
+ironrdp-server = { git = "https://github.com/Devolutions/IronRDP", default-features = false, rev = "5f0c63d7db4e93ec759afaef003a968358e7eec2" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "test-util"] }
 tokio-util = "0.7"
 tracing = "0.1"

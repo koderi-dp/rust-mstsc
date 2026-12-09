@@ -2871,6 +2871,7 @@ dependencies = [
  "fastrand",
  "ironrdp-client",
  "ironrdp-connector",
+ "ironrdp-pdu",
  "ironrdp-server",
  "ironrdp-session",
  "rcgen",

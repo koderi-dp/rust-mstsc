@@ -9,11 +9,20 @@ rmstsc-resilience = { path = "../rmstsc-resilience" }
 ironrdp-client.workspace = true
 ironrdp-connector.workspace = true
 ironrdp-session.workspace = true
+ironrdp-pdu.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 fastrand = "2"
 anyhow = "1"
+
+# The test RDP server needs a rustls crypto provider; `ring` and `aws-lc-sys` both need clang-cl on
+# ARM64 Windows, so the e2e target is x86_64-only (see tests/e2e_reconnect.rs).
+[target.'cfg(target_arch = "x86_64")'.dev-dependencies]
+rmstsc-chaos = { path = "../rmstsc-chaos" }
+ironrdp-server = { workspace = true, features = ["helper", "rustls-ring"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+async-trait = "0.1"
 
 [lints]
 workspace = true
