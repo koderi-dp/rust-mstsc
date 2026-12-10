@@ -1,7 +1,8 @@
 # Plan 3: Hardware decode
 
 > **Status: started (2026-12-10).** Task 1 is done: the client keeps up, the server sends 32
-> frames per second and no H.264. Task 2 is next. Tasks 3 to 6 are an outline.
+> frames per second and no H.264. Task 2 found both causes (a host setting, and a capability flag
+> IronRDP does not send). Tasks 3 to 6 are an outline.
 
 **Goal (the user's, 2026-12-10):** 60 frames per second with GPU decode, and a 3 to 5 ms round
 trip, against the test VM. mstsc on the same machine and host: 38 FPS, AVC decoded on the GPU,
@@ -92,12 +93,30 @@ Hardware decode cannot help while no H.264 arrives, so this comes first.
 - [ ] Not explained: one window run, started right after a headless session ended, received 26
   frames in its first second and then nothing for 23 s. The next run was normal. The 5 s gap in
   the first measurement may be the same thing.
-- [ ] Codec: find what makes the host choose AVC for mstsc and Progressive for us. Candidates:
-  capability flags of the sets we advertise, the connection type and performance flags in the
-  Client Info PDU, the bandwidth the server measured, colour depth, a host policy. A capture of
-  mstsc's capability exchange would settle it.
-- [ ] Then measure again with H.264 arriving: decode and convert times per frame are what
-  tasks 3 and 4 are judged by.
+- [x] Codec: found (2026-12-10). The host sends H.264 when the client sets the
+  `AVC_THIN_CLIENT` flag (0x40) in its graphics capability sets (versions 10.3 and later).
+  IronRDP never sets it. Tried with a throwaway build that changed only the advertised sets,
+  headless, 1280 x 720, 12 s each, testufo running:
+
+  | Advertised | Server confirmed | Codecs received |
+  |---|---|---|
+  | as IronRDP does (small cache) | 10.7 | ClearCodec, Progressive |
+  | without the small-cache flag | 10.7 | ClearCodec, Progressive |
+  | only 8.1 with AVC420 | 8.0 | ClearCodec, Progressive |
+  | only 10.0 | 10.0 | ClearCodec, Progressive |
+  | 10.3 to 10.7 with `AVC_THIN_CLIENT` | 10.7 | AVC444v2 for every frame |
+
+  Also without effect: `--udp`, 1920 x 1080, a 70 s session.
+  With the flag: 63 frames per second, 2.7 kB of H.264 per frame at the median, decode 1.5 ms
+  median and 2.7 ms at p90 (Microsoft's decoder on the CPU), conversion 0.1 ms, 1.7 ms in total.
+- [ ] Not known: whether mstsc sets this flag (it would explain its "Codecs used: AVC"; the
+  capability exchange is inside TLS and was not captured). Microsoft's documentation says only
+  that image content uses AVC/H.264 "depending on the capabilities of the local device".
+- [ ] Not checked: the picture itself. IronRDP's AVC444 path carries a note that pairing the two
+  views is untested, so colours and sharpness need a look in the window before this is a default.
+- [ ] Next: a fork change that lets the embedder choose the advertised capability sets, then
+  `AVC_THIN_CLIENT` from our client when an H.264 decoder is available; measure full screen, the
+  size the user works at.
 
 ## Task 3: Hardware decode, picture still read back
 
