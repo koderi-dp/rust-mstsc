@@ -8,10 +8,11 @@ description = "OS integration that needs unsafe code: the only crate in the work
 [dependencies]
 anyhow = "1"
 zeroize = "1"
-tracing.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 keyring.workspace = true
+# Only the Windows code logs (fonts not found, store errors).
+tracing.workspace = true
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_System_Ole",

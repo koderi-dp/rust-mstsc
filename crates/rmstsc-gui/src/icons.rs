@@ -12,8 +12,8 @@ pub const MINIMISE: char = '\u{E921}';
 pub const BACK_TO_WINDOW: char = '\u{E73F}';
 pub const CLOSE: char = '\u{E8BB}';
 
-/// Every icon used, for the font check below.
-#[cfg(test)]
+/// Every icon used, for the font check below (Windows only, where the font exists).
+#[cfg(all(test, windows))]
 pub const ALL: [char; 6] = [PIN, UNPIN, FIT, MINIMISE, BACK_TO_WINDOW, CLOSE];
 
 #[cfg(all(test, windows))]
