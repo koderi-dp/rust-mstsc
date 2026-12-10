@@ -109,7 +109,7 @@ impl Renderer {
         };
         let source = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("rmstsc desktop source"),
-            size: 16,
+            size: 32,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -186,14 +186,16 @@ impl Renderer {
     /// rest of the target keeps whatever the pass cleared it to. Nothing is drawn before the first
     /// upload, into an empty viewport, or from an empty source. `queue` updates the shown part; the
     /// write takes effect before the pass's commands run, as long as both go in the same submit.
-    pub fn draw(&self, queue: &wgpu::Queue, pass: &mut wgpu::RenderPass<'_>, viewport: Viewport, source: Viewport) {
+    /// `dim` darkens the picture: 0 draws it as it is, 0.5 at half brightness.
+    pub fn draw(&self, queue: &wgpu::Queue, pass: &mut wgpu::RenderPass<'_>, viewport: Viewport, source: Viewport, dim: f32) {
         let Some(desktop) = &self.desktop else { return };
         if viewport.width <= 0.0 || viewport.height <= 0.0 || source.width <= 0.0 || source.height <= 0.0 {
             return;
         }
         let (w, h) = (f32::from(desktop.width), f32::from(desktop.height));
-        let uv: [f32; 4] = [source.x / w, source.y / h, source.width / w, source.height / h];
-        queue.write_buffer(&self.source, 0, bytemuck::cast_slice(&uv));
+        let params: [f32; 8] =
+            [source.x / w, source.y / h, source.width / w, source.height / h, dim.clamp(0.0, 1.0), 0.0, 0.0, 0.0];
+        queue.write_buffer(&self.source, 0, bytemuck::cast_slice(&params));
         let unscaled = viewport.width == source.width && viewport.height == source.height;
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, if unscaled { &desktop.nearest } else { &desktop.linear }, &[]);

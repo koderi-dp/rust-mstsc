@@ -7,7 +7,15 @@ use rmstsc_render::{DirtyRect, Layout, Renderer};
 use rmstsc_session::SharedFramebuffer;
 use winit::window::Window;
 
+/// The egui overlay for one frame, already tessellated.
+pub struct UiFrame {
+    pub paint_jobs: Vec<egui::ClippedPrimitive>,
+    pub textures: egui::TexturesDelta,
+    pub pixels_per_point: f32,
+}
+
 pub struct Gpu {
+    egui: egui_wgpu::Renderer,
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -40,7 +48,8 @@ impl Gpu {
         }
         surface.configure(&device, &config);
         let renderer = Renderer::new(&device, config.format);
-        Ok(Self { surface, device, queue, config, renderer })
+        let egui = egui_wgpu::Renderer::new(&device, config.format, egui_wgpu::RendererOptions::default());
+        Ok(Self { egui, surface, device, queue, config, renderer })
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -76,8 +85,14 @@ impl Gpu {
         });
     }
 
-    /// Draws a frame with `layout`. Skips the frame when the surface is unavailable right now.
-    pub fn draw(&mut self, layout: Layout) {
+    /// The device's largest texture side, for egui's font atlas.
+    pub fn max_texture_side(&self) -> usize {
+        self.device.limits().max_texture_dimension_2d as usize
+    }
+
+    /// Draws a frame: the desktop with `layout`, then the egui overlay on top. Skips the frame when
+    /// the surface is unavailable right now.
+    pub fn draw(&mut self, layout: Layout, dim: f32, ui: UiFrame) {
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame) | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
             wgpu::CurrentSurfaceTexture::Outdated => {
@@ -91,6 +106,14 @@ impl Gpu {
         };
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        for (id, delta) in &ui.textures.set {
+            self.egui.update_texture(&self.device, &self.queue, *id, delta);
+        }
+        let screen = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [self.config.width, self.config.height],
+            pixels_per_point: ui.pixels_per_point,
+        };
+        let egui_commands = self.egui.update_buffers(&self.device, &self.queue, &mut encoder, &ui.paint_jobs, &screen);
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("rmstsc frame"),
@@ -102,9 +125,16 @@ impl Gpu {
                 })],
                 ..Default::default()
             });
-            self.renderer.draw(&self.queue, &mut pass, layout.viewport, layout.source);
+            self.renderer.draw(&self.queue, &mut pass, layout.viewport, layout.source, dim);
+            // egui sets its own viewport; it covers the whole window.
+            pass.set_viewport(0.0, 0.0, self.config.width as f32, self.config.height as f32, 0.0, 1.0);
+            let mut pass = pass.forget_lifetime();
+            self.egui.render(&mut pass, &ui.paint_jobs, &screen);
         }
-        self.queue.submit([encoder.finish()]);
+        self.queue.submit(egui_commands.into_iter().chain([encoder.finish()]));
+        for id in &ui.textures.free {
+            self.egui.free_texture(id);
+        }
         frame.present();
     }
 }

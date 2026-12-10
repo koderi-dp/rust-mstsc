@@ -1,156 +1,259 @@
-//! The winit application: one window showing the remote desktop. No OS-specific code here; that
-//! lives behind `rmstsc-platform`.
+//! The winit application: one window showing the remote desktop, with the egui overlay on top
+//! (connection dialog, reconnect card, scrollbars, full-screen pin bar). No OS-specific code here;
+//! that lives behind `rmstsc-platform`.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use rmstsc_input::{Events, InputTranslator, LockKeys};
+use rmstsc_platform::{CredentialKey, CredentialStore};
 use rmstsc_render::{Layout, ScaleMode, Viewport, layout};
 use rmstsc_resilience::StopReason;
-use rmstsc_session::{PointerEvent, SessionEvent, SessionInput, Target};
+use rmstsc_session::{PointerEvent, Secret, SessionEvent, SessionInput, Target};
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, KeyEvent, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{CursorIcon, CustomCursor, Fullscreen, Window, WindowId};
 
-use crate::gpu::Gpu;
+use crate::dialog::{ConnectRequest, ConnectionForm, DisplayChoice};
+use crate::gpu::{Gpu, UiFrame};
+use crate::remember;
 use crate::resize::{clamp_size, scale_percent};
 use crate::session::{self, SessionHandle, UserEvent};
+use crate::status::{Status, pin_bar_visible, stop_message};
+use crate::ui::{self, Overlay, PinBar, Scrollbars, UiAction};
 
-/// What the window shows in its title while not simply connected.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Status {
-    Connecting,
-    Connected,
-    Reconnecting { attempt: u32 },
+/// How dark the frozen picture is drawn behind the reconnect card.
+const RECONNECT_DIM: f32 = 0.45;
+/// How often the reconnect card's countdown redraws.
+const CARD_TICK: Duration = Duration::from_millis(500);
+
+/// What the command line set; the dialog starts from it.
+pub struct Settings {
+    pub host: Option<String>,
+    pub port: u16,
+    pub user: Option<String>,
+    pub domain: Option<String>,
+    pub size: (u16, u16),
+    pub fullscreen: bool,
+    pub scale: ScaleMode,
+    pub pinned_cert_sha256: Option<[u8; 32]>,
+    pub accept_invalid_certificate: bool,
+    pub allow_tls_only: bool,
+    pub env_password: Option<Secret>,
+}
+
+/// The egui context and its winit glue.
+struct Egui {
+    ctx: egui::Context,
+    state: egui_winit::State,
+}
+
+/// The connection that is running or being attempted.
+struct Current {
+    key: CredentialKey,
+    host: String,
+    /// The password to save once the login succeeds, if "Remember password" was ticked.
+    remember: Option<Secret>,
+    /// Whether the password came from the credential store (forgotten if the server rejects it).
+    from_store: bool,
 }
 
 pub struct App {
-    /// Consumed when the window is created: the session starts with the window's size.
-    target: Option<Target>,
-    host: String,
-    initial_size: PhysicalSize<u32>,
-    start_fullscreen: bool,
-    scale: ScaleMode,
-    /// The session's resolution, fixed for the whole session like mstsc's.
-    session_size: (u16, u16),
-    /// The pointer in window pixels; in native mode it pans a window smaller than the desktop.
-    pointer: PhysicalPosition<f64>,
-    /// The source rectangle last drawn, to redraw only when panning changes it.
-    last_source: Option<Viewport>,
+    settings: Settings,
+    store: Box<dyn CredentialStore>,
     proxy: EventLoopProxy<UserEvent>,
     window: Option<Arc<Window>>,
     gpu: Option<Gpu>,
+    egui: Option<Egui>,
+    /// The dialog's fields while it is open.
+    form: Option<ConnectionForm>,
     session: Option<SessionHandle>,
+    current: Option<Current>,
+    status: Status,
+    scale: ScaleMode,
+    /// The session's resolution, fixed for the whole session like mstsc's.
+    session_size: (u16, u16),
+    /// The native-mode view's position (0 to 1 per axis), moved by the scrollbars.
+    pan: (f32, f32),
+    pointer: PhysicalPosition<f64>,
+    pin_bar_pinned: bool,
+    /// Whether the pointer currently keeps the pin bar shown (see `pin_bar_visible`).
+    pin_bar_shown: bool,
     translator: InputTranslator,
     modifiers: ModifiersState,
-    /// The release of a key whose press was used locally (the fullscreen shortcut) is not sent.
+    /// The release of a key whose press was used locally (shortcuts) is not sent.
     swallow_release: Option<KeyCode>,
-    status: Status,
-    /// Why the session stopped; decides the exit code.
+    /// The window was asked to close; exit once the session has stopped.
+    closing: bool,
+    /// Why the last session stopped; decides the exit code.
     pub stopped: Option<StopReason>,
-    /// A failure before the session could start (window, graphics, engine).
+    /// A failure before anything could be shown (window, graphics).
     pub failed: Option<anyhow::Error>,
 }
 
 impl App {
-    pub fn new(target: Target, scale: ScaleMode, start_fullscreen: bool, proxy: EventLoopProxy<UserEvent>) -> Self {
-        let host = target.host.clone();
-        let initial_size = PhysicalSize::new(u32::from(target.width), u32::from(target.height));
+    pub fn new(settings: Settings, proxy: EventLoopProxy<UserEvent>) -> Self {
+        let scale = settings.scale;
+        let session_size = settings.size;
         Self {
-            target: Some(target),
-            host,
-            initial_size,
-            start_fullscreen,
-            scale,
-            session_size: (target_width(&initial_size), target_height(&initial_size)),
-            pointer: PhysicalPosition::new(0.0, 0.0),
-            last_source: None,
+            settings,
+            store: rmstsc_platform::credential_store(),
             proxy,
             window: None,
             gpu: None,
+            egui: None,
+            form: None,
             session: None,
+            current: None,
+            status: Status::Connecting,
+            scale,
+            session_size,
+            pan: (0.0, 0.0),
+            pointer: PhysicalPosition::new(0.0, 0.0),
+            pin_bar_pinned: false,
+            pin_bar_shown: false,
             translator: InputTranslator::new(),
             modifiers: ModifiersState::empty(),
             swallow_release: None,
-            status: Status::Connecting,
+            closing: false,
             stopped: None,
             failed: None,
         }
     }
 
-    fn send(&self, events: Events) {
-        if events.is_empty() {
-            return;
-        }
-        if let Some(session) = &self.session {
-            session.input.send(SessionInput::FastPath(events));
-        }
+    fn credential_key(host: &str, port: u16, user: &str) -> CredentialKey {
+        CredentialKey { host: host.to_owned(), port, user: user.to_owned() }
     }
 
-    fn update_title(&self) {
-        let Some(window) = &self.window else { return };
-        let title = match self.status {
-            Status::Connected => format!("{} - rmstsc", self.host),
-            Status::Connecting => format!("{} - connecting - rmstsc", self.host),
-            Status::Reconnecting { attempt } => format!("{} - reconnecting (attempt {attempt}) - rmstsc", self.host),
+    /// The dialog, prefilled from the command line and any saved password.
+    fn open_dialog(&mut self, error: Option<String>) {
+        let s = &self.settings;
+        let mut form = ConnectionForm {
+            computer: match (&s.host, s.port) {
+                (Some(host), 3389) => host.clone(),
+                (Some(host), port) => format!("{host}:{port}"),
+                (None, _) => String::new(),
+            },
+            user: match (&s.domain, &s.user) {
+                (Some(domain), Some(user)) => format!("{domain}\\{user}"),
+                (None, Some(user)) => user.clone(),
+                _ => String::new(),
+            },
+            display: if s.fullscreen { DisplayChoice::FullScreen } else { DisplayChoice::Fixed(s.size.0, s.size.1) },
+            scale: self.scale,
+            error,
+            ..ConnectionForm::default()
         };
-        window.set_title(&title);
-    }
-
-    fn start(&mut self, event_loop: &ActiveEventLoop) -> anyhow::Result<()> {
-        // `--fullscreen` starts fullscreen on the current monitor, so the session gets the monitor's
-        // resolution, like mstsc with its display slider at "Full Screen".
-        let attributes = Window::default_attributes()
-            .with_title(format!("{} - connecting - rmstsc", self.host))
-            .with_inner_size(self.initial_size)
-            .with_fullscreen(self.start_fullscreen.then_some(Fullscreen::Borderless(None)));
-        let window = Arc::new(event_loop.create_window(attributes)?);
-        let gpu = Gpu::new(window.clone())?;
-        let Some(mut target) = self.target.take() else { return Ok(()) };
-        // The remote desktop starts at the window's real inner size (the OS may have adjusted it).
-        let size = window.inner_size();
-        let (width, height) = clamp_size(size.width, size.height);
-        target.width = width;
-        target.height = height;
-        // The monitor's scale (175% on a 2880x1800 laptop panel), so the server draws at that size
-        // instead of tiny 100% text at full resolution.
-        target.scale_factor = Some(scale_percent(window.scale_factor()));
-        tracing::info!(width, height, scale_factor = target.scale_factor, "session size");
-        self.session_size = (width, height);
-        self.session = Some(session::start(target, self.proxy.clone())?);
-        self.window = Some(window);
-        self.gpu = Some(gpu);
-        self.apply_size_cap();
-        Ok(())
-    }
-
-    /// In native mode a window may not grow past the session's resolution, as in mstsc: there is
-    /// nothing more to show. Smart sizing (Fit, Stretch) and fullscreen have no cap.
-    fn apply_size_cap(&self) {
-        let Some(window) = &self.window else { return };
-        let cap = (self.scale == ScaleMode::Native && window.fullscreen().is_none())
-            .then(|| PhysicalSize::new(u32::from(self.session_size.0), u32::from(self.session_size.1)));
-        window.set_max_inner_size(cap);
-    }
-
-    /// The current layout: where which part of the desktop is drawn. `None` before the first frame.
-    fn current_layout(&self) -> Option<Layout> {
-        let gpu = self.gpu.as_ref()?;
-        let desktop = gpu.desktop_size()?;
-        let (w, h) = gpu.surface_size();
-        let pan = (self.pointer.x as f32 / w.max(1) as f32, self.pointer.y as f32 / h.max(1) as f32);
-        Some(layout((w, h), desktop, self.scale, pan))
-    }
-
-    /// Points mouse mapping at `layout`, the same one drawn, so the pixel under the local pointer is
-    /// the remote pixel it acts on.
-    fn use_layout(&mut self, layout: Layout) {
-        if let Some((w, h)) = self.gpu.as_ref().and_then(Gpu::desktop_size) {
-            self.translator.set_desktop_size(w, h);
+        if let (Some(host), Some(user)) = (&s.host, &s.user)
+            && let Some(saved) = remember::prefill(self.store.as_ref(), &Self::credential_key(host, s.port, user))
+        {
+            form.password = saved.to_string();
+            form.remember = true;
         }
-        self.translator.set_view(layout.viewport, layout.source);
+        self.form = Some(form);
+        self.status = Status::Connecting;
+        self.set_title("rmstsc");
+        self.request_redraw();
+    }
+
+    /// Connects straight away when the command line and a password (environment or saved) are
+    /// enough; otherwise opens the dialog.
+    fn start_or_ask(&mut self) {
+        let s = &self.settings;
+        let (Some(host), Some(user)) = (s.host.clone(), s.user.clone()) else {
+            self.open_dialog(None);
+            return;
+        };
+        let key = Self::credential_key(&host, s.port, &user);
+        let (password, from_store) = match (&s.env_password, remember::prefill(self.store.as_ref(), &key)) {
+            (Some(env), _) => (Secret::new(env.expose().to_owned()), false),
+            (None, Some(saved)) => (Secret::new(saved.to_string()), true),
+            (None, None) => {
+                self.open_dialog(None);
+                return;
+            }
+        };
+        let request = ConnectRequest {
+            host,
+            port: s.port,
+            user,
+            domain: s.domain.clone(),
+            password,
+            remember: false,
+            display: if s.fullscreen { DisplayChoice::FullScreen } else { DisplayChoice::Fixed(s.size.0, s.size.1) },
+            scale: self.scale,
+        };
+        self.connect(request, from_store);
+    }
+
+    fn connect(&mut self, request: ConnectRequest, from_store: bool) {
+        let Some(window) = self.window.clone() else { return };
+        let (width, height) = match request.display {
+            DisplayChoice::FullScreen => {
+                window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+                let size = window.current_monitor().map_or(PhysicalSize::new(1920, 1080), |m| m.size());
+                clamp_size(size.width, size.height)
+            }
+            DisplayChoice::Fixed(w, h) => {
+                window.set_fullscreen(None);
+                let size = clamp_size(u32::from(w), u32::from(h));
+                // The size it returns (if applied at once) is not needed: Resized follows either way.
+                let _ = window.request_inner_size(PhysicalSize::new(u32::from(size.0), u32::from(size.1)));
+                size
+            }
+        };
+        self.scale = request.scale;
+        self.session_size = (width, height);
+        self.pan = (0.0, 0.0);
+        let scale_factor = Some(scale_percent(window.scale_factor()));
+        tracing::info!(width, height, scale_factor, "session size");
+        let s = &self.settings;
+        let target = Target {
+            host: request.host.clone(),
+            port: request.port,
+            username: request.user.clone(),
+            domain: request.domain.clone(),
+            password: Secret::new(request.password.expose().to_owned()),
+            width,
+            height,
+            accept_invalid_certificate: s.accept_invalid_certificate,
+            allow_tls_only: s.allow_tls_only,
+            pinned_cert_sha256: s.pinned_cert_sha256,
+            silence_timeout: None,
+            scale_factor,
+        };
+        self.current = Some(Current {
+            key: Self::credential_key(&request.host, request.port, &request.user),
+            host: request.host.clone(),
+            remember: request.remember.then(|| Secret::new(request.password.expose().to_owned())),
+            from_store,
+        });
+        if !request.remember && !from_store {
+            // Unticked: remove any password saved earlier for this computer and user.
+            if let Some(current) = &self.current {
+                remember::after_connect(self.store.as_ref(), &current.key, "", false);
+            }
+        }
+        match session::start(target, self.proxy.clone()) {
+            Ok(handle) => {
+                self.session = Some(handle);
+                self.form = None;
+                self.status = Status::Connecting;
+                self.set_title(&format!("{} - connecting - rmstsc", request.host));
+                self.apply_size_cap();
+            }
+            Err(e) => self.open_dialog(Some(format!("Couldn't start the connection: {e}"))),
+        }
+        self.request_redraw();
+    }
+
+    fn set_title(&self, title: &str) {
+        if let Some(window) = &self.window {
+            window.set_title(title);
+        }
     }
 
     fn request_redraw(&self) {
@@ -159,7 +262,37 @@ impl App {
         }
     }
 
-    /// Ctrl+Alt+S switches smart sizing on (Fit) and off (Native), like mstsc's system-menu entry.
+    fn send(&self, events: Events) {
+        if events.is_empty() || !self.status.accepts_input() {
+            return;
+        }
+        if let Some(session) = &self.session {
+            session.input.send(SessionInput::FastPath(events));
+        }
+    }
+
+    /// In native mode a window may not grow past the session's resolution, as in mstsc. Smart
+    /// sizing and full screen have no cap; neither has the dialog.
+    fn apply_size_cap(&self) {
+        let Some(window) = &self.window else { return };
+        let cap = (self.session.is_some() && self.scale == ScaleMode::Native && window.fullscreen().is_none())
+            .then(|| PhysicalSize::new(u32::from(self.session_size.0), u32::from(self.session_size.1)));
+        window.set_max_inner_size(cap);
+    }
+
+    fn current_layout(&self) -> Option<Layout> {
+        let gpu = self.gpu.as_ref()?;
+        let desktop = gpu.desktop_size()?;
+        Some(layout(gpu.surface_size(), desktop, self.scale, self.pan))
+    }
+
+    fn use_layout(&mut self, layout: Layout) {
+        if let Some((w, h)) = self.gpu.as_ref().and_then(Gpu::desktop_size) {
+            self.translator.set_desktop_size(w, h);
+        }
+        self.translator.set_view(layout.viewport, layout.source);
+    }
+
     fn toggle_smart_sizing(&mut self) {
         self.scale = if self.scale == ScaleMode::Native { ScaleMode::Fit } else { ScaleMode::Native };
         tracing::info!(scale = ?self.scale, "scale mode");
@@ -167,24 +300,30 @@ impl App {
         self.request_redraw();
     }
 
-    /// Ctrl+Alt+Enter or Ctrl+Alt+Pause (mstsc's Ctrl+Alt+Break) toggles fullscreen.
-    fn is_fullscreen_shortcut(&self, code: KeyCode) -> bool {
-        self.modifiers.control_key() && self.modifiers.alt_key() && matches!(code, KeyCode::Enter | KeyCode::Pause)
+    fn set_fullscreen(&self, on: bool) {
+        if let Some(window) = &self.window {
+            window.set_fullscreen(on.then_some(Fullscreen::Borderless(None)));
+        }
+        self.apply_size_cap();
+    }
+
+    fn disconnect(&mut self) {
+        if let Some(session) = &self.session {
+            session.close();
+        }
     }
 
     fn keyboard(&mut self, event: &KeyEvent) {
         let PhysicalKey::Code(code) = event.physical_key else { return };
         let pressed = event.state == ElementState::Pressed;
-        if pressed && !event.repeat && self.is_fullscreen_shortcut(code) {
-            if let Some(window) = &self.window {
-                let fullscreen = window.fullscreen().is_none().then_some(Fullscreen::Borderless(None));
-                window.set_fullscreen(fullscreen);
-            }
-            self.apply_size_cap();
+        let chord = self.modifiers.control_key() && self.modifiers.alt_key();
+        if pressed && !event.repeat && chord && matches!(code, KeyCode::Enter | KeyCode::Pause) {
+            let fullscreen = self.window.as_ref().is_some_and(|w| w.fullscreen().is_some());
+            self.set_fullscreen(!fullscreen);
             self.swallow_release = Some(code);
             return;
         }
-        if pressed && !event.repeat && self.modifiers.control_key() && self.modifiers.alt_key() && code == KeyCode::KeyS {
+        if pressed && !event.repeat && chord && code == KeyCode::KeyS {
             self.toggle_smart_sizing();
             self.swallow_release = Some(code);
             return;
@@ -197,8 +336,7 @@ impl App {
         self.send(events);
     }
 
-    /// Shows the server's pointer shapes instead of the local arrow, like mstsc. Server-side pointer
-    /// moves are not applied to the local pointer.
+    /// Shows the server's pointer shapes instead of the local arrow, like mstsc.
     fn pointer_event(&self, event_loop: &ActiveEventLoop, pointer: PointerEvent) {
         let Some(window) = &self.window else { return };
         match pointer {
@@ -222,34 +360,177 @@ impl App {
 
     fn session_event(&mut self, event_loop: &ActiveEventLoop, event: SessionEvent) {
         match event {
-            SessionEvent::FrameReady => {
-                if let Some(window) = &self.window {
-                    window.request_redraw();
-                }
-            }
+            SessionEvent::FrameReady => self.request_redraw(),
             SessionEvent::InputReset => {
                 let locks = rmstsc_platform::lock_keys();
-                let events =
-                    self.translator.reset(LockKeys { caps: locks.caps, num: locks.num, scroll: locks.scroll });
-                self.send(events);
+                let events = self.translator.reset(LockKeys { caps: locks.caps, num: locks.num, scroll: locks.scroll });
+                // Sent even though the status is about to become Connected.
+                if let Some(session) = &self.session {
+                    session.input.send(SessionInput::FastPath(events));
+                }
             }
             SessionEvent::Pointer(pointer) => self.pointer_event(event_loop, pointer),
             SessionEvent::Connecting { .. } => {}
             SessionEvent::Connected => {
                 tracing::info!("connected");
                 self.status = Status::Connected;
-                self.update_title();
+                if let Some(current) = &mut self.current {
+                    // The login worked: now it is safe to save the password, if asked to.
+                    if let Some(password) = current.remember.take() {
+                        remember::after_connect(self.store.as_ref(), &current.key, password.expose(), true);
+                    }
+                    let title = format!("{} - rmstsc", current.host);
+                    self.set_title(&title);
+                }
+                self.request_redraw();
             }
             SessionEvent::Reconnecting { attempt, delay } => {
                 tracing::info!(attempt, delay_ms = delay.as_millis(), "reconnecting");
-                self.status = Status::Reconnecting { attempt };
-                self.update_title();
+                let now = Instant::now();
+                let down_since = match self.status {
+                    Status::Reconnecting { down_since, .. } => down_since,
+                    _ => now,
+                };
+                let first_connection = matches!(self.status, Status::Connecting);
+                if !first_connection {
+                    self.status = Status::Reconnecting { attempt, down_since, next_try: now + delay };
+                    let events = self.translator.focus_lost();
+                    drop(events); // nothing can be sent while the link is down; just forget held keys
+                }
+                self.request_redraw();
             }
             SessionEvent::Stopped(reason) => {
                 tracing::info!(?reason, "stopped");
                 self.stopped = Some(reason);
+                self.session = None;
+                if let Some(current) = self.current.take()
+                    && reason == StopReason::AuthFailed
+                    && current.from_store
+                {
+                    remember::after_auth_failure(self.store.as_ref(), &current.key);
+                }
+                if self.closing || reason == StopReason::UserClosed && self.form.is_none() && self.settings.host.is_some() && self.settings.env_password.is_some() {
+                    event_loop.exit();
+                    return;
+                }
+                if let Some(window) = &self.window {
+                    window.set_fullscreen(None);
+                    window.set_cursor(CursorIcon::Default);
+                    window.set_cursor_visible(true);
+                }
+                let message = (reason != StopReason::UserClosed).then(|| stop_message(reason).to_owned());
+                self.open_dialog(message);
+                self.apply_size_cap();
+            }
+        }
+    }
+
+    fn handle_ui_action(&mut self, event_loop: &ActiveEventLoop, action: UiAction) {
+        match action {
+            UiAction::Connect => {
+                let Some(form) = &mut self.form else { return };
+                match form.validate() {
+                    Ok(request) => self.connect(request, false),
+                    Err(e) => form.error = Some(e.to_string()),
+                }
+            }
+            UiAction::Cancel => {
+                self.closing = true;
                 event_loop.exit();
             }
+            UiAction::TryNow => {
+                if let Some(session) = &self.session {
+                    session.retry_now.trigger();
+                }
+            }
+            UiAction::Disconnect => self.disconnect(),
+            UiAction::ToggleSmartSizing => self.toggle_smart_sizing(),
+            UiAction::Minimise => {
+                if let Some(window) = &self.window {
+                    window.set_minimized(true);
+                }
+            }
+            UiAction::LeaveFullscreen => self.set_fullscreen(false),
+            UiAction::TogglePin => self.pin_bar_pinned = !self.pin_bar_pinned,
+            UiAction::SetPan { horizontal, pan } => {
+                if horizontal {
+                    self.pan.0 = pan;
+                } else {
+                    self.pan.1 = pan;
+                }
+            }
+        }
+        self.request_redraw();
+    }
+
+    fn redraw(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(window) = self.window.clone() else { return };
+        if let (Some(gpu), Some(session)) = (&mut self.gpu, &self.session) {
+            gpu.upload(&session.framebuffer);
+        }
+        let empty = Viewport { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
+        let layout = match self.session {
+            Some(_) => self.current_layout().unwrap_or(Layout { viewport: empty, source: empty }),
+            None => Layout { viewport: empty, source: empty },
+        };
+        self.use_layout(layout);
+
+        let fullscreen = window.fullscreen().is_some();
+        let host = self.current.as_ref().map_or(String::new(), |c| c.host.clone());
+        let monitor = window.current_monitor().map_or((1920, 1080), |m| clamp_size(m.size().width, m.size().height));
+        let certificate = if self.settings.accept_invalid_certificate {
+            "Not checked (insecure)".to_owned()
+        } else if let Some(pin) = self.settings.pinned_cert_sha256 {
+            let hex = rmstsc_session::format_sha256(&pin);
+            format!("Pinned · {}…{}", &hex[..4], &hex[hex.len() - 4..])
+        } else {
+            "Checked against Windows' trusted roots".to_owned()
+        };
+        let show_pin_bar = fullscreen && self.session.is_some() && (self.pin_bar_pinned || self.pin_bar_shown);
+        let scrollbars = (self.session.is_some() && self.scale == ScaleMode::Native && layout.source.width > 0.0)
+            .then(|| self.gpu.as_ref().and_then(|g| g.desktop_size().map(|d| (g.surface_size(), d))))
+            .flatten()
+            .map(|((w, h), (dw, dh))| Scrollbars {
+                window: (w as f32, h as f32),
+                desktop: (f32::from(dw), f32::from(dh)),
+                pan: self.pan,
+            });
+        let card = self.status.text(Instant::now());
+        let dim = if card.is_some() { RECONNECT_DIM } else { 0.0 };
+        let can_remember = self.store.is_available();
+        let pinned = self.pin_bar_pinned;
+        let smart = self.scale != ScaleMode::Native;
+
+        let Some(egui) = self.egui.as_mut() else { return };
+        let raw_input = egui.state.take_egui_input(&window);
+        let mut actions = Vec::new();
+        // The root Ui paints nothing itself, so the desktop shows through everywhere egui draws nothing.
+        let output = egui.ctx.run_ui(raw_input, |root| {
+            actions = ui::draw(
+                root.ctx(),
+                Overlay {
+                    form: self.form.as_mut(),
+                    can_remember,
+                    monitor,
+                    certificate: &certificate,
+                    card: card.clone(),
+                    pin_bar: show_pin_bar.then_some(PinBar { host: &host, pinned, smart_sizing: smart }),
+                    scrollbars: scrollbars.clone(),
+                },
+            );
+        });
+        egui.state.handle_platform_output(&window, output.platform_output);
+        let paint_jobs = egui.ctx.tessellate(output.shapes, output.pixels_per_point);
+        let frame = UiFrame { paint_jobs, textures: output.textures_delta, pixels_per_point: output.pixels_per_point };
+        if let Some(gpu) = &mut self.gpu {
+            gpu.draw(layout, dim, frame);
+        }
+        let repaint_soon = output.viewport_output.values().any(|v| v.repaint_delay.is_zero());
+        for action in actions {
+            self.handle_ui_action(event_loop, action);
+        }
+        if repaint_soon {
+            self.request_redraw();
         }
     }
 }
@@ -259,9 +540,36 @@ impl ApplicationHandler<UserEvent> for App {
         if self.window.is_some() || self.failed.is_some() {
             return;
         }
-        if let Err(e) = self.start(event_loop) {
-            self.failed = Some(e);
-            event_loop.exit();
+        let attributes = Window::default_attributes()
+            .with_title("rmstsc")
+            .with_inner_size(PhysicalSize::new(u32::from(self.settings.size.0), u32::from(self.settings.size.1)));
+        let started = event_loop.create_window(attributes).map_err(anyhow::Error::from).and_then(|w| {
+            let window = Arc::new(w);
+            let gpu = Gpu::new(window.clone())?;
+            Ok((window, gpu))
+        });
+        match started {
+            Ok((window, gpu)) => {
+                let ctx = egui::Context::default();
+                let dark = window.theme() != Some(winit::window::Theme::Light);
+                crate::style::install(&ctx, rmstsc_platform::ui_font(), dark);
+                let state = egui_winit::State::new(
+                    ctx.clone(),
+                    egui::ViewportId::ROOT,
+                    &window,
+                    Some(window.scale_factor() as f32),
+                    None,
+                    Some(gpu.max_texture_side()),
+                );
+                self.egui = Some(Egui { ctx, state });
+                self.window = Some(window);
+                self.gpu = Some(gpu);
+                self.start_or_ask();
+            }
+            Err(e) => {
+                self.failed = Some(e);
+                event_loop.exit();
+            }
         }
     }
 
@@ -272,53 +580,55 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        // egui sees every event first; what it uses (dialog typing, clicks on the card, scrollbars,
+        // the pin bar) does not reach the remote session.
+        let used_by_ui = match (&mut self.egui, &self.window) {
+            (Some(egui), Some(window)) => {
+                let response = egui.state.on_window_event(window, &event);
+                if response.repaint {
+                    window.request_redraw();
+                }
+                response.consumed
+            }
+            _ => false,
+        };
+        let to_session = !used_by_ui && self.form.is_none();
         match event {
-            WindowEvent::CloseRequested => match &self.session {
-                // The session ends with `Stopped`, which exits the loop.
-                Some(session) => session.close(),
-                None => event_loop.exit(),
-            },
-            // Scale only: the remote desktop keeps its size and the picture is fitted to the window.
-            // A resize request would make IronRDP reconnect (and possibly land on the lock screen)
-            // on servers without Display Control, and IronRDP does not tell us whether it is there.
+            WindowEvent::CloseRequested => {
+                self.closing = true;
+                match &self.session {
+                    Some(session) => session.close(),
+                    None => event_loop.exit(),
+                }
+            }
+            // Scale only: the session's resolution never follows the window (see plan 2, Task 6).
             WindowEvent::Resized(size) => {
                 if let Some(gpu) = &mut self.gpu {
                     gpu.resize(size.width, size.height);
                 }
-                if let Some(window) = &self.window {
-                    window.request_redraw();
-                }
+                self.request_redraw();
             }
-            WindowEvent::RedrawRequested => {
-                let (Some(gpu), Some(session)) = (&mut self.gpu, &self.session) else { return };
-                gpu.upload(&session.framebuffer);
-                let empty = Viewport { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
-                let layout = self.current_layout().unwrap_or(Layout { viewport: empty, source: empty });
-                self.use_layout(layout);
-                self.last_source = Some(layout.source);
-                if let Some(gpu) = &mut self.gpu {
-                    gpu.draw(layout);
-                }
-            }
+            WindowEvent::RedrawRequested => self.redraw(event_loop),
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
-            WindowEvent::KeyboardInput { event, .. } => self.keyboard(&event),
+            WindowEvent::KeyboardInput { event, .. } if to_session => self.keyboard(&event),
             WindowEvent::CursorMoved { position, .. } => {
                 self.pointer = position;
-                // Panning can change the shown part; map with the new layout and redraw if it did.
-                if let Some(layout) = self.current_layout() {
-                    self.use_layout(layout);
-                    if self.last_source != Some(layout.source) {
-                        self.request_redraw();
-                    }
+                let scale = self.window.as_ref().map_or(1.0, |w| w.scale_factor());
+                let shown = pin_bar_visible(self.pin_bar_shown, position.y, scale);
+                if shown != self.pin_bar_shown {
+                    self.pin_bar_shown = shown;
+                    self.request_redraw();
                 }
-                let events = self.translator.mouse_move(position);
-                self.send(events);
+                if to_session {
+                    let events = self.translator.mouse_move(position);
+                    self.send(events);
+                }
             }
-            WindowEvent::MouseInput { state, button, .. } => {
+            WindowEvent::MouseInput { state, button, .. } if to_session => {
                 let events = self.translator.mouse_button(button, state == ElementState::Pressed);
                 self.send(events);
             }
-            WindowEvent::MouseWheel { delta, .. } => {
+            WindowEvent::MouseWheel { delta, .. } if to_session => {
                 let events = self.translator.wheel(delta);
                 self.send(events);
             }
@@ -329,12 +639,14 @@ impl ApplicationHandler<UserEvent> for App {
             _ => {}
         }
     }
-}
 
-fn target_width(size: &PhysicalSize<u32>) -> u16 {
-    u16::try_from(size.width).unwrap_or(u16::MAX)
-}
-
-fn target_height(size: &PhysicalSize<u32>) -> u16 {
-    u16::try_from(size.height).unwrap_or(u16::MAX)
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // The reconnect card counts down, so it redraws while it is shown.
+        if matches!(self.status, Status::Reconnecting { .. }) {
+            self.request_redraw();
+            event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + CARD_TICK));
+        } else {
+            event_loop.set_control_flow(ControlFlow::Wait);
+        }
+    }
 }

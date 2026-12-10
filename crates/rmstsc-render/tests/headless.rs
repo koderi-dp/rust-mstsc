@@ -35,7 +35,7 @@ fn gpu(test: &str) -> Option<Gpu> {
 /// Draws the whole desktop into `viewport`; see `render_part`.
 fn render(gpu: &Gpu, renderer: &Renderer, format: wgpu::TextureFormat, size: (u32, u32), viewport: Viewport) -> Vec<u32> {
     let (w, h) = renderer.desktop_size().map_or((0.0, 0.0), |(w, h)| (f32::from(w), f32::from(h)));
-    render_part(gpu, renderer, format, size, viewport, Viewport { x: 0.0, y: 0.0, width: w, height: h })
+    render_part(gpu, renderer, format, size, viewport, Viewport { x: 0.0, y: 0.0, width: w, height: h }, 0.0)
 }
 
 /// Clears a `width` x `height` target of `format` to black, draws the `source` part of the desktop
@@ -47,6 +47,7 @@ fn render_part(
     (width, height): (u32, u32),
     viewport: Viewport,
     source: Viewport,
+    dim: f32,
 ) -> Vec<u32> {
     let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
     let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
@@ -80,7 +81,7 @@ fn render_part(
             })],
             ..Default::default()
         });
-        renderer.draw(&gpu.queue, &mut pass, viewport, source);
+        renderer.draw(&gpu.queue, &mut pass, viewport, source, dim);
     }
     encoder.copy_texture_to_buffer(
         target.as_image_copy(),
@@ -198,7 +199,23 @@ fn a_cropped_source_shows_that_part_unscaled() {
     let mut renderer = Renderer::new(&gpu.device, FORMAT);
     renderer.upload(&gpu.device, &gpu.queue, 4, 4, &desktop, full(4, 4));
     let full_view = Viewport { x: 0.0, y: 0.0, width: 2.0, height: 2.0 };
-    let shown = render_part(&gpu, &renderer, FORMAT, (2, 2), full_view, Viewport { x: 1.0, y: 2.0, width: 2.0, height: 2.0 });
+    let shown = render_part(&gpu, &renderer, FORMAT, (2, 2), full_view, Viewport { x: 1.0, y: 2.0, width: 2.0, height: 2.0 }, 0.0);
     // Pixels (1,2), (2,2), (1,3), (2,3) of the desktop, i.e. indices 9, 10, 13, 14.
     assert_eq!(shown, opaque(&[desktop[9], desktop[10], desktop[13], desktop[14]]));
+}
+
+#[test]
+fn dimming_darkens_the_picture() {
+    // Behind the reconnect card the frozen picture is drawn darker, so it is clear input is paused.
+    let Some(gpu) = gpu("dimming_darkens_the_picture") else { return };
+    let mut renderer = Renderer::new(&gpu.device, FORMAT);
+    renderer.upload(&gpu.device, &gpu.queue, 1, 1, &[0x00C8_6432], full(1, 1));
+    let whole = Viewport { x: 0.0, y: 0.0, width: 1.0, height: 1.0 };
+    let shown = render_part(&gpu, &renderer, FORMAT, (1, 1), whole, whole, 0.5);
+    // 0xC8, 0x64, 0x32 at half brightness: 0x64, 0x32, 0x19 (rounding may differ by one).
+    let got = shown[0];
+    let channels = [(got >> 16) & 0xFF, (got >> 8) & 0xFF, got & 0xFF];
+    for (c, want) in channels.into_iter().zip([0x64u32, 0x32, 0x19]) {
+        assert!(c.abs_diff(want) <= 1, "got {got:08x}");
+    }
 }

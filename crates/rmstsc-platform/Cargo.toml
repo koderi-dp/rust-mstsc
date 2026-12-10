@@ -8,6 +8,7 @@ description = "OS integration that needs unsafe code: the only crate in the work
 [dependencies]
 anyhow = "1"
 zeroize = "1"
+tracing.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 keyring.workspace = true

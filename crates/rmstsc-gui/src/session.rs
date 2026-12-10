@@ -3,7 +3,9 @@
 use std::thread::JoinHandle;
 
 use rmstsc_resilience::{Backoff, Limits, ReconnectController};
-use rmstsc_session::{InputHandle, IronRdpEngine, SessionEvent, SharedFramebuffer, Supervisor, Target, input_channel};
+use rmstsc_session::{
+    InputHandle, IronRdpEngine, RetryNow, SessionEvent, SharedFramebuffer, Supervisor, Target, input_channel,
+};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use winit::event_loop::EventLoopProxy;
@@ -18,6 +20,8 @@ pub enum UserEvent {
 pub struct SessionHandle {
     pub input: InputHandle,
     pub framebuffer: SharedFramebuffer,
+    /// Ends the wait before the next reconnect attempt (the reconnect card's "Try now").
+    pub retry_now: RetryNow,
     close: CancellationToken,
     thread: Option<JoinHandle<()>>,
 }
@@ -49,6 +53,7 @@ pub fn start(target: Target, proxy: EventLoopProxy<UserEvent>) -> anyhow::Result
     let close = CancellationToken::new();
     let supervisor =
         Supervisor::new(engine, ReconnectController::new(Backoff::default(), Limits::default())).with_input(source);
+    let retry_now = supervisor.retry_now();
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     let run_close = close.clone();
     let thread = std::thread::Builder::new().name("rmstsc-session".into()).spawn(move || {
@@ -64,5 +69,5 @@ pub fn start(target: Target, proxy: EventLoopProxy<UserEvent>) -> anyhow::Result
             drop(supervisor.await);
         });
     })?;
-    Ok(SessionHandle { input, framebuffer, close, thread: Some(thread) })
+    Ok(SessionHandle { input, framebuffer, retry_now, close, thread: Some(thread) })
 }

@@ -17,12 +17,18 @@ fn vs_main(@builtin(vertex_index) index: u32) -> VertexOut {
 
 @group(0) @binding(0) var desktop: texture_2d<f32>;
 @group(0) @binding(1) var desktop_sampler: sampler;
-// The part of the desktop to show, in texture coordinates: xy = origin, zw = size.
-@group(0) @binding(2) var<uniform> source: vec4<f32>;
+struct Params {
+    // The part of the desktop to show, in texture coordinates: xy = origin, zw = size.
+    source: vec4<f32>,
+    // x: how much to darken the picture (0 = not at all), behind the reconnect card.
+    dim: vec4<f32>,
+};
+@group(0) @binding(2) var<uniform> params: Params;
 
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
-    let uv = source.xy + in.uv * source.zw;
+    let uv = params.source.xy + in.uv * params.source.zw;
     // The desktop's fourth byte is padding (IronRDP's 0x00RRGGBB), not alpha.
-    return vec4<f32>(textureSample(desktop, desktop_sampler, uv).rgb, 1.0);
+    let rgb = textureSample(desktop, desktop_sampler, uv).rgb * (1.0 - params.dim.x);
+    return vec4<f32>(rgb, 1.0);
 }

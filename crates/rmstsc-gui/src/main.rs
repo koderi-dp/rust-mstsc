@@ -1,30 +1,36 @@
-//! Windowed RDP client (plan 2). Until the connection dialog (Task 7), the connection comes from
-//! the command line and the password only from `RMSTSC_PASSWORD`, as in the headless client.
+//! Windowed RDP client (plan 2). Without a host, user and password the connection dialog opens;
+//! the password comes from the dialog, a password saved with "Remember password", or (for scripted
+//! runs) the `RMSTSC_PASSWORD` environment variable. It is never a command-line option.
 
 mod app;
+mod dialog;
 mod gpu;
+mod remember;
 mod resize;
+mod scrollbar;
 mod session;
+mod status;
+mod style;
+mod ui;
 
 use std::process::ExitCode;
 
 use clap::Parser;
 use rmstsc_render::ScaleMode;
 use rmstsc_resilience::StopReason;
-use rmstsc_session::{Secret, Target};
+use rmstsc_session::Secret;
 use winit::event_loop::EventLoop;
 
-const EXIT_NO_PASSWORD: u8 = 64;
-
-/// The password is deliberately not an option: it is read from `RMSTSC_PASSWORD`.
+/// The password is deliberately not an option.
 #[derive(clap::Parser, Debug)]
 #[command(name = "rmstsc-gui", about = "Windowed RDP client")]
-struct Args {
-    host: String,
+pub struct Args {
+    /// The computer to connect to; without it the connection dialog opens.
+    host: Option<String>,
     #[arg(long, default_value_t = 3389)]
     port: u16,
     #[arg(long)]
-    user: String,
+    user: Option<String>,
     #[arg(long)]
     domain: Option<String>,
     /// Initial window width in physical pixels; the remote desktop follows the window.
@@ -84,10 +90,8 @@ fn exit_code(reason: StopReason) -> u8 {
 
 fn main() -> ExitCode {
     let args = Args::parse();
-    let Ok(password) = std::env::var("RMSTSC_PASSWORD") else {
-        eprintln!("RMSTSC_PASSWORD is not set");
-        return ExitCode::from(EXIT_NO_PASSWORD);
-    };
+    // Optional: lets scripted runs connect without the dialog.
+    let env_password = std::env::var("RMSTSC_PASSWORD").ok().map(Secret::new);
     {
         use tracing_subscriber::layer::SubscriberExt;
         use tracing_subscriber::util::SubscriberInitExt;
@@ -96,21 +100,6 @@ fn main() -> ExitCode {
             .with(rmstsc::logging::log_filter(args.log_graphics))
             .init();
     }
-    let target = Target {
-        host: args.host.clone(),
-        port: args.port,
-        username: args.user.clone(),
-        domain: args.domain.clone(),
-        password: Secret::new(password),
-        width: args.width,
-        height: args.height,
-        accept_invalid_certificate: args.insecure_accept_any_certificate,
-        allow_tls_only: args.allow_tls_only,
-        pinned_cert_sha256: args.cert_sha256,
-        silence_timeout: None,
-        // Set from the window's monitor when the window exists (app.rs).
-        scale_factor: None,
-    };
     let event_loop = match EventLoop::<session::UserEvent>::with_user_event().build() {
         Ok(event_loop) => event_loop,
         Err(e) => {
@@ -118,7 +107,20 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let mut app = app::App::new(target, args.scale.into(), args.fullscreen, event_loop.create_proxy());
+    let settings = app::Settings {
+        host: args.host,
+        port: args.port,
+        user: args.user,
+        domain: args.domain,
+        size: (args.width, args.height),
+        fullscreen: args.fullscreen,
+        scale: args.scale.into(),
+        pinned_cert_sha256: args.cert_sha256,
+        accept_invalid_certificate: args.insecure_accept_any_certificate,
+        allow_tls_only: args.allow_tls_only,
+        env_password,
+    };
+    let mut app = app::App::new(settings, event_loop.create_proxy());
     if let Err(e) = event_loop.run_app(&mut app) {
         eprintln!("error: {e}");
         return ExitCode::FAILURE;

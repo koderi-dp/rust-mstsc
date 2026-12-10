@@ -1,0 +1,121 @@
+//! What the window shows about the session: nothing while connected, a card while reconnecting.
+
+use std::time::Instant;
+
+use rmstsc_resilience::StopReason;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    /// The first connection; the window still shows the dialog or an empty picture.
+    Connecting,
+    Connected,
+    /// The link dropped at `down_since`; attempt `attempt` starts at `next_try`.
+    Reconnecting { attempt: u32, down_since: Instant, next_try: Instant },
+}
+
+impl Status {
+    /// The reconnect card's title and detail line, or `None` when no card is shown.
+    pub fn text(&self, now: Instant) -> Option<(String, String)> {
+        let Status::Reconnecting { attempt, down_since, next_try } = *self else { return None };
+        let down = now.saturating_duration_since(down_since).as_secs();
+        let next = if next_try > now {
+            format!("next try in {} s", next_try.duration_since(now).as_secs_f32().ceil() as u64)
+        } else {
+            "trying now".to_owned()
+        };
+        Some((
+            "Reconnecting…".to_owned(),
+            format!("Connection lost {}:{:02} ago · attempt {attempt} · {next}", down / 60, down % 60),
+        ))
+    }
+
+    /// Keyboard and mouse go to the session only while connected; otherwise they would be lost or
+    /// queued against a connection that is not there.
+    pub fn accepts_input(&self) -> bool {
+        matches!(self, Status::Connected)
+    }
+}
+
+/// Whether the full-screen pin bar shows, given whether it showed and the pointer's height in
+/// physical pixels: it appears when the pointer touches the top edge and stays while the pointer is
+/// over it, so its buttons can be clicked.
+pub fn pin_bar_visible(shown: bool, pointer_y: f64, pixels_per_point: f64) -> bool {
+    const EDGE_PIXELS: f64 = 6.0;
+    const BAR_POINTS: f64 = 40.0;
+    if shown { pointer_y <= BAR_POINTS * pixels_per_point } else { pointer_y <= EDGE_PIXELS }
+}
+
+/// Why the session stopped, in plain words for the dialog.
+pub fn stop_message(reason: StopReason) -> &'static str {
+    match reason {
+        StopReason::UserClosed => "Disconnected.",
+        StopReason::AuthFailed => "Wrong user name or password.",
+        StopReason::NegotiationFailed => {
+            "Couldn't connect securely. Check the computer name, or the certificate it presents."
+        }
+        StopReason::ConnectRejected => "The remote computer refused the connection.",
+        StopReason::ServerClosed => "The remote computer ended the session.",
+        StopReason::AttemptsExhausted | StopReason::OutageTooLong => "Couldn't reconnect to the computer.",
+    }
+}
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use rmstsc_resilience::StopReason;
+
+    use super::*;
+
+    fn s(n: u64) -> Duration {
+        Duration::from_secs(n)
+    }
+
+    #[test]
+    fn banner_text_for_each_status() {
+        let now = Instant::now();
+        assert_eq!(Status::Connecting.text(now), None, "the first connection shows no card");
+        assert_eq!(Status::Connected.text(now), None);
+        let reconnecting = Status::Reconnecting { attempt: 4, down_since: now - s(42), next_try: now + s(6) };
+        assert_eq!(
+            reconnecting.text(now),
+            Some(("Reconnecting…".to_owned(), "Connection lost 0:42 ago · attempt 4 · next try in 6 s".to_owned()))
+        );
+        // Once the wait is over the attempt is running.
+        let trying = Status::Reconnecting { attempt: 4, down_since: now - s(125), next_try: now - s(1) };
+        assert_eq!(trying.text(now).unwrap().1, "Connection lost 2:05 ago · attempt 4 · trying now");
+    }
+
+    #[test]
+    fn stop_reasons_in_plain_words() {
+        assert_eq!(stop_message(StopReason::AuthFailed), "Wrong user name or password.");
+        assert_eq!(stop_message(StopReason::AttemptsExhausted), "Couldn't reconnect to the computer.");
+        assert_eq!(stop_message(StopReason::OutageTooLong), "Couldn't reconnect to the computer.");
+        assert_eq!(stop_message(StopReason::ServerClosed), "The remote computer ended the session.");
+        assert!(stop_message(StopReason::NegotiationFailed).contains("certificate"));
+    }
+
+    #[test]
+    fn input_goes_to_the_session_only_when_connected() {
+        let now = Instant::now();
+        assert!(Status::Connected.accepts_input());
+        assert!(!Status::Connecting.accepts_input());
+        assert!(!Status::Reconnecting { attempt: 1, down_since: now, next_try: now }.accepts_input());
+    }
+}
+
+#[cfg(test)]
+mod pin_bar_tests {
+    use super::*;
+
+    #[test]
+    fn pin_bar_appears_at_the_top_edge_and_stays_while_hovered() {
+        let ppp = 1.75;
+        // Hidden: appears only when the pointer reaches the top edge.
+        assert!(!pin_bar_visible(false, 20.0, ppp));
+        assert!(pin_bar_visible(false, 2.0, ppp));
+        // Shown: stays while the pointer is over the bar (40 points tall at 175%: 70 pixels).
+        assert!(pin_bar_visible(true, 60.0, ppp));
+        assert!(!pin_bar_visible(true, 90.0, ppp));
+    }
+}

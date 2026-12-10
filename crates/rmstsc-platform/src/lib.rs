@@ -5,10 +5,24 @@
 
 mod credentials;
 mod fallback;
+mod ui_font;
 #[cfg(windows)]
 mod windows;
 
 pub use credentials::{CredentialKey, CredentialStore};
+pub use ui_font::UiFont;
+
+/// The system's UI font (Segoe UI on Windows); `None` keeps egui's built-in font.
+pub fn ui_font() -> Option<UiFont> {
+    #[cfg(windows)]
+    {
+        windows::ui_font::read()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
 
 /// The OS store for saved passwords: Windows Credential Manager on Windows, the fallback (stores
 /// nothing) elsewhere for now.

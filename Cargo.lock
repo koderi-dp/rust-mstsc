@@ -5055,6 +5055,7 @@ dependencies = [
  "tracing-subscriber",
  "wgpu",
  "winit",
+ "zeroize",
 ]
 
 [[package]]
@@ -5073,6 +5074,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "keyring",
+ "tracing",
  "windows",
  "zeroize",
 ]
