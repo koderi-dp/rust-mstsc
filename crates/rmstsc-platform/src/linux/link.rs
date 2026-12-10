@@ -35,8 +35,9 @@ pub fn stats(socket: &SockRef<'_>) -> io::Result<Option<LinkStats>> {
     }
     Ok(Some(LinkStats {
         round_trip: Duration::from_micros(u64::from(read_u32(&info, RTT_MICROS))),
-        // Bytes the peer has acknowledged: what has really been sent.
-        bytes_out: read_u64(&info, BYTES_ACKED),
+        // Bytes the peer has acknowledged: what has really been sent. The kernel counts the
+        // connection's SYN in it (one sequence number), so take that one off.
+        bytes_out: read_u64(&info, BYTES_ACKED).saturating_sub(1),
         bytes_in: read_u64(&info, BYTES_RECEIVED),
     }))
 }
