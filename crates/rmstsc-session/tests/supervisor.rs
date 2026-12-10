@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use rmstsc_resilience::{Backoff, ConnectFailure, Limits, ReconnectController, SessionEnd};
 use rmstsc_resilience::StopReason;
-use rmstsc_session::{Engine, EngineEvent, InputHandle, PointerEvent, RetryNow, SessionEvent, SessionInput, Supervisor, input_channel};
+use rmstsc_session::{Engine, EngineEvent, InputHandle, NetworkChanges, PointerEvent, RetryNow, SessionEvent, SessionInput, Supervisor, input_channel};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -97,6 +97,7 @@ impl Engine for ScriptedEngine {
 
 struct Harness {
     retry_now: RetryNow,
+    network: NetworkChanges,
     starts: Arc<AtomicU32>,
     answers: Arc<Mutex<Vec<bool>>>,
     received: Received,
@@ -121,12 +122,15 @@ fn setup_with(backoff: Backoff, scripts: Vec<Vec<Step>>) -> Harness {
         received: received.clone(),
     };
     let (input, source) = input_channel(16);
-    let sup = Supervisor::new(engine, ReconnectController::new(backoff, Limits::default())).with_input(source);
+    let network = NetworkChanges::default();
+    let sup = Supervisor::new(engine, ReconnectController::new(backoff, Limits::default()))
+        .with_input(source)
+        .with_network_changes(network.clone());
     let retry_now = sup.retry_now();
     let (tx, rx) = mpsc::channel(64);
     let close = CancellationToken::new();
     let task = tokio::spawn(sup.run(tx, close.clone()));
-    Harness { retry_now, starts, answers, received, input, close, rx, task }
+    Harness { retry_now, network, starts, answers, received, input, close, rx, task }
 }
 
 /// Labels for the control events. `InputReset` is left out here (tests about it use `label_all`),
@@ -509,4 +513,87 @@ async fn retry_now_while_connected_does_not_shorten_a_later_wait() {
     // tokio's timer rounds to whole milliseconds, so the wait can end up to 1 ms past the delay.
     let (waited, wanted) = (waited.expect("no second retry"), wanted_delay.expect("no second wait"));
     assert!(waited + Duration::from_millis(1) >= wanted, "the full backoff must be waited: {waited:?} < {wanted:?}");
+}
+
+/// Runs a session that drops, fails one reconnect and then reconnects, with a backoff whose second
+/// wait is at least 5 s. `signal_on` picks the event at which the network change is signalled.
+/// Returns the delay announced for the second attempt and how long the supervisor really waited.
+async fn second_wait_with_a_network_change(
+    failed_attempt: Vec<Step>,
+    signal_on: fn(&SessionEvent) -> bool,
+) -> (Duration, Duration) {
+    let backoff = Backoff { base: s(10), cap: s(15) };
+    let mut h = setup_with(
+        backoff,
+        vec![
+            vec![Step::Connected, Step::Wait(s(60)), Step::Ended(SessionEnd::TransportLost)],
+            failed_attempt,
+            vec![Step::Connected, Step::WaitForClose],
+        ],
+    );
+    let mut waiting_since = None;
+    let mut announced = None;
+    let mut waited = None;
+    let mut signalled = false;
+    while let Some(e) = h.rx.recv().await {
+        if !signalled && signal_on(&e) {
+            signalled = true;
+            h.network.signal();
+        }
+        match e {
+            SessionEvent::Reconnecting { attempt: 2, delay } => {
+                waiting_since = Some(tokio::time::Instant::now());
+                announced = Some(delay);
+            }
+            SessionEvent::Connecting { attempt: 2 } => waited = waiting_since.map(|t| t.elapsed()),
+            SessionEvent::Connected if waited.is_some() => h.close.cancel(),
+            _ => {}
+        }
+    }
+    assert!(signalled, "the event to signal on never came");
+    let announced = announced.expect("no second retry");
+    assert!(announced >= s(5), "the test needs a real wait, got {announced:?}");
+    (announced, waited.expect("no second attempt"))
+}
+
+#[tokio::test(start_paused = true)]
+async fn network_change_during_the_wait_starts_the_next_attempt_at_once() {
+    let (_, waited) = second_wait_with_a_network_change(
+        vec![Step::Ended(SessionEnd::ConnectFailed(ConnectFailure::Network))],
+        |e| matches!(e, SessionEvent::Reconnecting { attempt: 2, .. }),
+    )
+    .await;
+    assert!(waited < s(1), "a returning network must start the attempt at once, waited {waited:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn network_change_during_a_failed_attempt_skips_the_wait_after_it() {
+    // The network returns while an attempt is still running into its timeout: that attempt was
+    // made without a network, so the next one must not wait for the backoff.
+    let (_, waited) = second_wait_with_a_network_change(
+        vec![Step::Wait(s(2)), Step::Ended(SessionEnd::ConnectFailed(ConnectFailure::Network))],
+        |e| matches!(e, SessionEvent::Connecting { attempt: 1 }),
+    )
+    .await;
+    assert!(waited < s(1), "the wait after the failed attempt must be skipped, waited {waited:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn network_change_while_connected_does_not_shorten_a_later_wait() {
+    let (announced, waited) = second_wait_with_a_network_change(
+        vec![Step::Ended(SessionEnd::ConnectFailed(ConnectFailure::Network))],
+        |e| matches!(e, SessionEvent::Connected),
+    )
+    .await;
+    assert!(waited >= announced, "waited {waited:?}, announced {announced:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn without_a_network_change_the_full_backoff_is_waited() {
+    let (announced, waited) = second_wait_with_a_network_change(
+        vec![Step::Ended(SessionEnd::ConnectFailed(ConnectFailure::Network))],
+        |e| matches!(e, SessionEvent::Stopped(_)),
+    )
+    .await;
+    assert!(waited >= announced, "waited {waited:?}, announced {announced:?}");
 }

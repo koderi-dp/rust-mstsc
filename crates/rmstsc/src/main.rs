@@ -5,7 +5,7 @@ use clap::Parser;
 use rmstsc::args::{Args, target_from};
 use rmstsc::metrics::Metrics;
 use rmstsc_resilience::{Backoff, Limits, ReconnectController, StopReason};
-use rmstsc_session::{IronRdpEngine, SessionEvent, Supervisor};
+use rmstsc_session::{IronRdpEngine, NetworkChanges, SessionEvent, Supervisor, watch_route};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -56,9 +56,11 @@ fn main() -> ExitCode {
 async fn run(args: Args, password: String) -> anyhow::Result<u8> {
     let target = target_from(&args, password);
     let engine = IronRdpEngine::new(&target)?;
+    let network = NetworkChanges::default();
+    let _route_watch = watch_route(target.host.clone(), target.port, network.clone());
     drop(target);
     let controller = ReconnectController::new(Backoff::default(), Limits::default());
-    let supervisor = Supervisor::new(engine, controller);
+    let supervisor = Supervisor::new(engine, controller).with_network_changes(network);
 
     let close = CancellationToken::new();
     {

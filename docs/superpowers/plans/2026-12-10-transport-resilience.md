@@ -1,0 +1,148 @@
+# Transport Resilience Implementation Plan (plan 4)
+
+> **Status: draft (2026-12-10).** Task 1 needs no decision and is started. Tasks 2 to 5 wait for
+> Decision 1 (switching the workspace to the IronRDP fork); see "Decisions" at the end.
+
+**Goal:** The client notices a dead link in seconds instead of minutes, reconnects the moment the
+network is back, shows round-trip time and traffic in the connection-info panel, and uses RDP's UDP
+transport where the server offers it. Every rule of plans 1 and 2 still holds.
+
+**What plan 1 and 2 left open** (`CLAUDE.md`, "Known limits"; `docs/verification.md`):
+
+1. A silently dead link is noticed only when TCP gives up, which can take minutes.
+2. After a long drop, reconnecting waits on backoff (up to about 15 s) although the network is back;
+   on the real host this cost 16.8 s.
+3. The info panel has no round-trip time and no traffic numbers: the test VM sent no network
+   measurements in three sessions.
+4. Sessions are TCP only.
+5. The server's disconnect code is recovered by looking up IronRDP's description text.
+
+## Facts checked while writing this plan (2026-12-10, IronRDP at `5f0c63d`)
+
+- IronRDP opens the socket itself: `connect_tcp` in `crates/ironrdp-client/src/rdp.rs` calls
+  `TcpStream::connect` and wraps the stream at once. There is no hook, no way to pass a connected
+  stream in, and no socket option is set. So keepalive, kernel round-trip time and byte counts all
+  need a change in IronRDP.
+- `ironrdp-echo` implements the ECHO channel, where the **server** asks and the client answers. It
+  is not a probe the client can send. The statement in `CLAUDE.md` stands.
+- `RdpOutputEvent::NetworkCharacteristics` exists and is already shown when a server sends it; the
+  test VM never did.
+- `ironrdp-client` has a `udp` feature (`ConfigBuilder::with_udp_transport(true)`,
+  `with_udp_offer_version`): reliable MS-RDPEUDP / RDPEUDP2 only, with fallback to TCP when the UDP
+  bootstrap fails. We do not enable it today.
+- The fork `koderi-dp/Iron-rdp` (`master`) is the pinned commit plus three upstream commits; it has
+  no changes of ours yet.
+- The local address the OS would use to reach the server can be read with safe, portable `std`
+  code: bind a UDP socket, `connect` it to the server address (this sends nothing), read
+  `local_addr`. With no route, `connect` fails.
+
+## Global Constraints
+
+- Plans 1 and 2 constraints stay: no password in arguments, logs or metrics; a wrong password is
+  never retried; the reconnect cookie stays inside IronRDP; `unsafe` only in `rmstsc-platform`;
+  OS-specific code only there, with a fallback; tests first; no test weakened.
+- IronRDP is always pinned by commit, also when the source is the fork.
+- A change to IronRDP is kept small and written so it can be proposed upstream.
+- CI minutes are limited: no new CI jobs.
+
+## Task 1: Reconnect at once when the network returns (no IronRDP change)
+
+**Files:** `crates/rmstsc-session/src/network.rs` (new), `supervisor.rs`, `lib.rs`,
+`tests/supervisor.rs`; `crates/rmstsc/src/main.rs`; `crates/rmstsc-gui/src/session.rs`.
+
+- [x] `NetworkChanges`: a cloneable counter plus notifier. `signal()` records a change;
+  the supervisor reads `count()` and waits on `changed()`.
+- [x] Supervisor: remember the count when an attempt starts. Before a backoff wait, skip the wait
+  if the count has moved since then; during the wait, a change ends it. Both waits (fresh run and
+  cookie prompt) behave the same. The attempt and outage budgets are unchanged, so a flapping
+  network cannot cause unlimited attempts.
+- [x] `route_changed(before, after)`: pure rule. A change is a route that appears or a different
+  local address; a route that disappears is not (there is nothing to connect over).
+- [x] `watch_route(server, changes, interval)`: polls the local address once a second with the UDP
+  socket method and signals changes. The server address is resolved once and kept, so the probe
+  needs no DNS while the network is down.
+- [x] Tests first: supervisor tests with the scripted engine and paused time (a change during the
+  wait starts the next attempt at once; a change during the failed attempt skips the wait; no
+  change keeps the full delay); unit tests for `route_changed`; a test that the probe reports a
+  local address for a loopback server.
+- [x] Wire into `rmstsc` and `rmstsc-gui`.
+- [ ] Hand check on the real host: Wi-Fi off for 75 s, then on; reconnect time after the radio is
+  back, compared with 16.8 s. Record in `docs/verification.md`.
+
+Commit: `feat: reconnect at once when the network returns`
+
+Done 2026-12-10 except the hand check: `just check` clean, 189 tests pass (11 new). What the
+route probe reports on Windows while Wi-Fi is off is not yet observed; the hand check covers it.
+
+## Task 2: Socket hook in IronRDP (fork) and the switch to it
+
+- [ ] In the fork, on a branch from the pinned commit: `ConfigBuilder::with_tcp_stream_hook`, a
+  callback `Fn(&tokio::net::TcpStream) -> io::Result<()>` called for every TCP stream right after
+  it connects (direct connections and redirection targets). No other behaviour change. One test.
+- [ ] Workspace: point the IronRDP dependencies at the fork, pinned to that commit. `just check`,
+  `just test`, `just e2e` unchanged and green.
+- [ ] Update the pin rule in `CLAUDE.md` and the risk list in the roadmap.
+
+Commit (fork): `feat(client): hook for a freshly connected TCP stream`.
+Commit (here): `build: IronRDP from our fork, pinned`
+
+## Task 3: Fast dead-link detection
+
+- [ ] In the hook: TCP keepalive through `socket2::SockRef` (safe API): idle 5 s, interval 1 s,
+  5 probes, so an idle dead link ends in about 10 s.
+- [ ] A link with unacknowledged data (our 10 s input keepalive guarantees some) is bounded by the
+  retransmission limit: `TCP_USER_TIMEOUT` on Linux (`socket2`), `TCP_MAXRT` on Windows (platform
+  crate if `socket2` lacks it). Target: link declared dead within 15 s.
+- [ ] Test first with `rmstsc-chaos`: a new fault that swallows packets without closing; the
+  session must report `TransportLost` within the bound. Today that test would wait for minutes.
+- [ ] Remove the "off by default" caveat of `--silence-timeout` from the docs if keepalive makes it
+  unnecessary; keep the flag.
+- [ ] Hand check: pull the network on the VM side (no FIN, no RST) and time the reconnect card.
+
+Commit: `feat: TCP keepalive and retransmission bound on the session socket`
+
+## Task 4: Round-trip time and traffic in the info panel
+
+- [ ] Keep a duplicate handle of the session socket (from the hook). `LinkStats` adapter in
+  `rmstsc-platform`: round-trip time and bytes in and out from the kernel (`SIO_TCP_INFO` on
+  Windows, `TCP_INFO` on Linux, fallback: nothing).
+- [ ] Info panel, NETWORK section: round-trip time, receive and send rate, totals. Rows are left
+  out where the platform reports nothing. Server-reported values stay when a server sends them.
+- [ ] `rmstsc` metrics: the same numbers.
+
+Commit: `feat: round-trip time and traffic from the session socket`
+
+## Task 5: UDP transport, enabled and measured
+
+- [ ] Enable the `udp` feature; `--no-udp` in both binaries; default on.
+- [ ] Find out how IronRDP reports that the UDP transport is up, and show "Transport: TCP" or
+  "TCP + UDP" in the info panel. If nothing reports it, that is a second small fork change.
+- [ ] Measure against the test VM (does it accept UDP at all, which version) and record it. If the
+  UDP path makes sessions less stable or reconnects slower, the default becomes off.
+- [ ] e2e: the reconnect tests pass with UDP on (the test server has no UDP; this checks fallback).
+
+Commit: `feat: RDP UDP transport where the server offers it`
+
+## Task 6: Server error codes (fork) and connect phases
+
+- [ ] Fork: carry the Set Error Info code through `GracefulDisconnectReason` (or a new output
+  event). Here: classify by code; delete the description lookup table and keep its tests, changed
+  to codes.
+- [ ] Connect timeouts per phase where IronRDP's events let us tell phases apart (TCP: 5 s today;
+  TLS and NLA share one 15 s budget). Shorten only with a measurement that shows it is safe.
+
+Commit: `feat: classify disconnects by the server's error code`
+
+## Task 7: Verification and docs
+
+- [ ] `just check`, `just test`, `just e2e`; CI green on all three runners.
+- [ ] Hand checks from tasks 1, 3, 4 and 5 in `docs/verification.md`.
+- [ ] `CLAUDE.md`: remove the fixed "Known limits", update "State and next". `README.md`: new flags.
+
+## Decisions
+
+1. **Switch the workspace to the fork** (tasks 2 to 6 depend on it). Proposed: yes, pinned by
+   commit, with the hook as the fork's first change, also proposed upstream. Open.
+2. **Kill a session when its local address disappears?** Proposed: no. A short Wi-Fi drop that
+   returns with the same address keeps the TCP connection today (`docs/verification.md`), and
+   keepalive (task 3) covers a link that stays dead. Open.

@@ -2,12 +2,14 @@ mod clipboard;
 mod engine;
 mod framebuffer;
 mod input;
+mod network;
 mod pointer;
 mod supervisor;
 
 pub use clipboard::ClipboardFactory;
 pub use engine::{Engine, EngineEvent};
 pub use framebuffer::{FrameSnapshot, Rect, SharedFramebuffer};
+pub use network::{NetworkChanges, watch_route};
 pub use input::{InputHandle, InputSource, SessionInput, input_channel};
 pub use pointer::{PointerEvent, PointerShape};
 pub use supervisor::{RetryNow, SessionEvent, Supervisor};
