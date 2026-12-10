@@ -7,7 +7,7 @@ use clap::Parser;
 use rmstsc::args::{Args, target_from};
 use rmstsc::metrics::Metrics;
 use rmstsc_resilience::StopReason;
-use rmstsc_session::SessionEvent;
+use rmstsc_session::{LinkStats, SessionEvent};
 
 fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
@@ -29,6 +29,45 @@ fn metrics_records_outage_duration() {
     assert_eq!(m.first_connect_ms, Some(400));
     assert_eq!(m.outages_ms, vec![2500]);
     assert_eq!(m.stop_reason.as_deref(), Some("UserClosed"));
+}
+
+fn link(round_trip_ms: u64, bytes_in: u64, bytes_out: u64) -> LinkStats {
+    LinkStats { round_trip: ms(round_trip_ms), bytes_in, bytes_out }
+}
+
+#[test]
+fn metrics_record_the_round_trip_and_traffic() {
+    let mut m = Metrics::default();
+    assert_eq!((m.round_trip_ms_min, m.round_trip_ms_last, m.bytes_in, m.bytes_out), (None, None, 0, 0));
+    m.record_link(link(30, 1_000, 200));
+    m.record_link(link(12, 5_000, 900));
+    m.record_link(link(20, 8_000, 1_000));
+    assert_eq!(m.round_trip_ms_min, Some(12.0));
+    assert_eq!(m.round_trip_ms_last, Some(20.0));
+    assert_eq!((m.bytes_in, m.bytes_out), (8_000, 1_000));
+}
+
+#[test]
+fn traffic_is_summed_over_reconnects() {
+    let mut m = Metrics::default();
+    m.record_link(link(10, 50_000, 4_000));
+    // A new connection counts from zero again.
+    m.record_link(link(10, 300, 100));
+    m.record_link(link(10, 1_300, 600));
+    assert_eq!((m.bytes_in, m.bytes_out), (51_300, 4_600));
+}
+
+#[test]
+fn a_round_trip_not_measured_yet_is_not_the_minimum() {
+    let mut m = Metrics::default();
+    m.record_link(link(0, 0, 0));
+    assert_eq!(m.round_trip_ms_min, None);
+    m.record_link(link(15, 100, 100));
+    m.record_link(link(0, 0, 0)); // a fresh connection before any data
+    assert_eq!(m.round_trip_ms_min, Some(15.0));
+    let json = serde_json::to_string(&m).unwrap();
+    assert!(json.contains("\"round_trip_ms_min\":15.0"), "{json}");
+    assert!(json.contains("\"bytes_in\":100"), "{json}");
 }
 
 #[test]

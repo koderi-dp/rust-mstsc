@@ -25,6 +25,7 @@ use crate::clipboard::ClipboardFactory;
 use crate::engine::{Engine, EngineEvent, offer_frame};
 use crate::framebuffer::SharedFramebuffer;
 use crate::input::SessionInput;
+use crate::link::SharedLink;
 use crate::pointer::{PointerEvent, PointerShape};
 
 /// IronRDP's own cookie-reconnect budget; our supervisor applies the real policy
@@ -162,6 +163,8 @@ pub struct IronRdpEngine {
     silence_timeout: Option<Duration>,
     /// Shared with the window and kept across engine runs, so the picture survives reconnects.
     framebuffer: SharedFramebuffer,
+    /// The current connection's socket, for its statistics.
+    link: SharedLink,
 }
 
 impl IronRdpEngine {
@@ -180,6 +183,7 @@ impl IronRdpEngine {
         } else {
             CertificateValidation::Strict
         };
+        let link = SharedLink::default();
         let mut builder = ConfigBuilder::new()
             .with_certificate_validation(validation)
             // NLA (CredSSP) is always offered; plain TLS only on explicit opt-in.
@@ -201,7 +205,17 @@ impl IronRdpEngine {
             // Periodic synthetic input makes a dead TCP link fail on write instead of idling forever.
             .with_input_keepalive_interval(KEEPALIVE_INTERVAL)
             .with_tcp_connect_attempt_timeout(TCP_CONNECT_TIMEOUT)
-            .with_tcp_stream_hook(std::sync::Arc::new(prepare_socket))
+            .with_tcp_stream_hook({
+                let link = link.clone();
+                std::sync::Arc::new(move |stream: &tokio::net::TcpStream| {
+                    prepare_socket(stream)?;
+                    // Statistics are a nicety: without them the session goes on.
+                    if let Err(error) = link.attach(stream) {
+                        tracing::warn!(kind = ?error.kind(), "cannot keep a handle on the session socket; no link statistics");
+                    }
+                    Ok(())
+                })
+            })
             .with_sound(target.sound)
             .with_clipboard(if target.clipboard.is_some() { ClipboardType::Enable } else { ClipboardType::Disable });
         if let Some(domain) = &target.domain {
@@ -222,6 +236,7 @@ impl IronRdpEngine {
             clipboard: target.clipboard.clone(),
             silence_timeout: target.silence_timeout,
             framebuffer: SharedFramebuffer::new(),
+            link,
         })
     }
 
@@ -229,6 +244,12 @@ impl IronRdpEngine {
     /// supervisor; `SessionEvent::FrameReady` says when to read it.
     pub fn framebuffer(&self) -> SharedFramebuffer {
         self.framebuffer.clone()
+    }
+
+    /// The connection every engine run uses, for round-trip time and traffic. Clone it before
+    /// handing the engine to the supervisor.
+    pub fn link(&self) -> SharedLink {
+        self.link.clone()
     }
 }
 
@@ -383,6 +404,7 @@ impl Engine for IronRdpEngine {
         let silence_timeout = self.silence_timeout;
         let framebuffer = self.framebuffer.clone();
         let clipboard = self.clipboard.clone();
+        let link = self.link.clone();
         let (done_tx, done_rx) = oneshot::channel::<()>();
         // `RdpClient::run` is not `Send`, so each run lives on its own thread with a
         // current-thread runtime and a `LocalSet`.
@@ -391,7 +413,14 @@ impl Engine for IronRdpEngine {
             match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                 Ok(rt) => {
                     let local = tokio::task::LocalSet::new();
-                    local.block_on(&rt, drive(config, clipboard, silence_timeout, framebuffer, thread_events, input, close));
+                    let run = drive(config, clipboard, silence_timeout, framebuffer, thread_events.clone(), input, close);
+                    let end = local.block_on(&rt, run);
+                    // However the run ended, the duplicate must not keep its connection open. Before
+                    // `Ended`: the supervisor may then start the next run, which attaches its own socket.
+                    link.detach();
+                    if let Some(end) = end {
+                        drop(thread_events.blocking_send(EngineEvent::Ended(end)));
+                    }
                 }
                 Err(e) => {
                     tracing::error!("cannot build runtime for IronRDP engine: {e}");
@@ -491,7 +520,7 @@ pub(crate) fn map_input(input: SessionInput) -> RdpInputEvent {
 }
 
 /// Runs one IronRDP client to completion, translating its output events and forwarding input.
-/// Must be called inside a `LocalSet`.
+/// Returns how the run ended, or `None` when nobody listens any more. Must be called inside a `LocalSet`.
 async fn drive(
     config: Config,
     clipboard: Option<ClipboardFactory>,
@@ -500,7 +529,7 @@ async fn drive(
     events: mpsc::Sender<EngineEvent>,
     mut input_rx: mpsc::Receiver<SessionInput>,
     close: CancellationToken,
-) {
+) -> Option<SessionEnd> {
     let (out_tx, mut out_rx) = output_channel(64);
     // Desktop updates carry only the changed region, which the framebuffer accumulates; full-image
     // events would copy the whole desktop for every change.
@@ -583,7 +612,7 @@ async fn drive(
                 offer_frame(&events, EngineEvent::FrameReady);
                 if events.is_closed() {
                     run.abort();
-                    return;
+                    return None;
                 }
                 None
             }
@@ -618,10 +647,10 @@ async fn drive(
             && events.send(ev).await.is_err()
         {
             run.abort();
-            return;
+            return None;
         }
     };
-    drop(events.send(EngineEvent::Ended(end)).await);
+    Some(end)
 }
 
 #[cfg(test)]
@@ -648,6 +677,29 @@ mod tests {
         assert_eq!(rmstsc_platform::keepalive_idle(&socket).unwrap(), Duration::from_secs(5));
         #[cfg(any(windows, target_os = "linux"))]
         assert_eq!(rmstsc_platform::unacked_limit(&socket).unwrap(), Some(Duration::from_secs(15)));
+    }
+    #[cfg(any(windows, target_os = "linux"))]
+    #[tokio::test] async fn the_engine_reads_statistics_from_the_latest_session_socket() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let engine = IronRdpEngine::new(&target()).unwrap();
+        let hook = engine.config.tcp_stream_hook().unwrap();
+        let link = engine.link();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let first = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (_first_server, _) = listener.accept().await.unwrap();
+        assert_eq!(link.stats(), None, "nothing is attached before IronRDP connects");
+        hook(&first).unwrap();
+        assert_eq!(link.stats().map(|s| s.bytes_out), Some(0));
+        // A reconnect: IronRDP hands over a new stream, which replaces the first.
+        let mut second = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut second_server, _) = listener.accept().await.unwrap();
+        hook(&second).unwrap();
+        second.write_all(&[1u8; 1234]).await.unwrap();
+        let mut buffer = [0u8; 1234];
+        second_server.read_exact(&mut buffer).await.unwrap();
+        assert_eq!(link.stats().map(|s| s.bytes_out), Some(1234));
+        engine.link.detach();
+        assert_eq!(link.stats(), None);
     }
     #[test] fn a_dead_link_is_noticed_within_fifteen_seconds() {
         assert!(LIVENESS.dead_idle_link_noticed_after() <= Duration::from_secs(15));

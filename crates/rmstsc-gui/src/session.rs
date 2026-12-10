@@ -4,7 +4,7 @@ use std::thread::JoinHandle;
 
 use rmstsc_resilience::{Backoff, Limits, ReconnectController};
 use rmstsc_session::{
-    InputHandle, IronRdpEngine, NetworkChanges, RetryNow, SessionEvent, SharedFramebuffer, Supervisor, Target, input_channel, watch_route,
+    InputHandle, IronRdpEngine, NetworkChanges, RetryNow, SessionEvent, SharedFramebuffer, SharedLink, Supervisor, Target, input_channel, watch_route,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -48,6 +48,8 @@ impl ironrdp_cliprdr::backend::ClipboardMessageProxy for ClipboardToSession {
 pub struct SessionHandle {
     pub input: InputHandle,
     pub framebuffer: SharedFramebuffer,
+    /// The current connection's round-trip time and traffic, for the connection-info panel.
+    pub link: SharedLink,
     /// Ends the wait before the next reconnect attempt (the reconnect card's "Try now").
     pub retry_now: RetryNow,
     close: CancellationToken,
@@ -78,6 +80,7 @@ pub fn start(target: Target, proxy: EventLoopProxy<UserEvent>) -> anyhow::Result
     let (host, port) = (target.host.clone(), target.port);
     drop(target);
     let framebuffer = engine.framebuffer();
+    let link = engine.link();
     let (input, source) = input_channel(256);
     let close = CancellationToken::new();
     let network = NetworkChanges::default();
@@ -102,5 +105,5 @@ pub fn start(target: Target, proxy: EventLoopProxy<UserEvent>) -> anyhow::Result
             drop(supervisor.await);
         });
     })?;
-    Ok(SessionHandle { input, framebuffer, retry_now, close, thread: Some(thread) })
+    Ok(SessionHandle { input, framebuffer, link, retry_now, close, thread: Some(thread) })
 }

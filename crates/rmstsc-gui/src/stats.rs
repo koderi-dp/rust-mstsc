@@ -1,6 +1,6 @@
-//! What the connection-info panel shows: rates counted in the window, the session's uptime and its
-//! outages. Pure and clock-driven (`now` is passed in), so every number is unit-tested. Round-trip
-//! time and data rates need our own socket (plan 4) and are not here yet.
+//! What the connection-info panel shows: rates counted in the window, data rates from the session
+//! socket's byte counters, the session's uptime and its outages. Pure and clock-driven (`now` is
+//! passed in), so every number is unit-tested.
 
 use std::time::{Duration, Instant};
 
@@ -42,6 +42,67 @@ impl Rate {
     }
 }
 
+/// Bytes per second from a growing byte counter, over windows of at least one second, holding the
+/// last complete window like `Rate`.
+#[derive(Clone, Debug, Default)]
+pub struct ByteRate {
+    /// When the current window started and the total then.
+    window: Option<(Instant, u64)>,
+    previous_total: u64,
+    last: Option<f64>,
+}
+
+impl ByteRate {
+    /// Takes the connection's byte total at `now`; returns the rate of the last complete window,
+    /// `None` until one has passed.
+    pub fn sample(&mut self, now: Instant, total: u64) -> Option<f64> {
+        let fell = total < self.previous_total;
+        self.previous_total = total;
+        let Some((start, start_total)) = self.window.filter(|_| !fell) else {
+            // The first sample, or a new connection whose counter started again at zero.
+            self.window = Some((now, total));
+            self.last = None;
+            return None;
+        };
+        let elapsed = now.saturating_duration_since(start);
+        if elapsed >= RATE_WINDOW {
+            self.last = Some((total - start_total) as f64 / elapsed.as_secs_f64());
+            self.window = Some((now, total));
+        }
+        self.last
+    }
+}
+
+/// "12 ms", or "< 1 ms" on a fast local network.
+pub fn format_round_trip(d: Duration) -> String {
+    if d < Duration::from_millis(1) { "< 1 ms".to_owned() } else { format!("{} ms", d.as_millis()) }
+}
+
+/// "850 kbit/s", "12.4 Mbit/s" (decimal units), or "…" while the first second is measured.
+pub fn format_bit_rate(bytes_per_second: Option<f64>) -> String {
+    let Some(bytes_per_second) = bytes_per_second else { return "…".to_owned() };
+    let bits = (bytes_per_second * 8.0).max(0.0);
+    let kbits = (bits / 1e3).round();
+    // Megabits from where kilobits would round to 1000.
+    if kbits < 1000.0 { format!("{kbits} kbit/s") } else { format!("{:.1} Mbit/s", bits / 1e6) }
+}
+
+/// "512 B", "34 kB", "34.5 MB", "1.2 GB" (decimal units).
+pub fn format_bytes(bytes: u64) -> String {
+    if bytes < 1000 {
+        return format!("{bytes} B");
+    }
+    let b = bytes as f64;
+    let kb = (b / 1e3).round();
+    if kb < 1000.0 {
+        format!("{kb} kB")
+    } else if (b / 1e5).round() < 10_000.0 {
+        format!("{:.1} MB", b / 1e6)
+    } else {
+        format!("{:.1} GB", b / 1e9)
+    }
+}
+
 /// Session statistics kept by the window.
 #[derive(Clone, Debug)]
 pub struct SessionStats {
@@ -53,6 +114,9 @@ pub struct SessionStats {
     pub updates: Rate,
     /// Frames drawn that carried new remote content.
     pub frames: Rate,
+    /// Bytes received and sent on the session socket.
+    pub received: ByteRate,
+    pub sent: ByteRate,
 }
 
 impl SessionStats {
@@ -64,6 +128,8 @@ impl SessionStats {
             last_outage: None,
             updates: Rate::new(now),
             frames: Rate::new(now),
+            received: ByteRate::default(),
+            sent: ByteRate::default(),
         }
     }
 
@@ -188,6 +254,75 @@ mod tests {
         assert_eq!(format_duration(Duration::from_secs(45)), "45 s");
         assert_eq!(format_duration(Duration::from_secs(725)), "12 min 05 s");
         assert_eq!(format_duration(Duration::from_secs(7380)), "2 h 03 min");
+    }
+
+    #[test]
+    fn a_byte_rate_is_unknown_until_a_whole_second_has_passed() {
+        let t = Instant::now();
+        let mut rate = ByteRate::default();
+        assert_eq!(rate.sample(t, 0), None);
+        assert_eq!(rate.sample(at(t, 500), 1_000), None);
+        assert_eq!(rate.sample(at(t, 999), 2_000), None);
+    }
+
+    #[test]
+    fn a_byte_rate_counts_bytes_per_second_of_the_last_window() {
+        let t = Instant::now();
+        let mut rate = ByteRate::default();
+        rate.sample(t, 10_000);
+        rate.sample(at(t, 300), 11_000);
+        assert_eq!(rate.sample(at(t, 1000), 13_000), Some(3_000.0));
+        // Samples closer together than a second hold the last complete window.
+        assert_eq!(rate.sample(at(t, 1200), 20_000), Some(3_000.0));
+        assert_eq!(rate.sample(at(t, 1900), 21_000), Some(3_000.0));
+        assert_eq!(rate.sample(at(t, 2000), 23_000), Some(10_000.0));
+        // A long gap is one window.
+        assert_eq!(rate.sample(at(t, 6000), 31_000), Some(2_000.0));
+    }
+
+    #[test]
+    fn a_byte_rate_starts_over_on_a_new_connection() {
+        let t = Instant::now();
+        let mut rate = ByteRate::default();
+        rate.sample(t, 50_000);
+        assert_eq!(rate.sample(at(t, 1000), 60_000), Some(10_000.0));
+        // The new connection counts from zero: no negative rate, and a fresh first window.
+        assert_eq!(rate.sample(at(t, 1500), 400), None);
+        assert_eq!(rate.sample(at(t, 2500), 2_400), Some(2_000.0));
+    }
+
+    #[test]
+    fn round_trip_times_read_naturally() {
+        assert_eq!(format_round_trip(Duration::from_micros(300)), "< 1 ms");
+        assert_eq!(format_round_trip(Duration::ZERO), "< 1 ms");
+        assert_eq!(format_round_trip(Duration::from_millis(1)), "1 ms");
+        assert_eq!(format_round_trip(Duration::from_micros(12_400)), "12 ms");
+        assert_eq!(format_round_trip(Duration::from_millis(1250)), "1250 ms");
+    }
+
+    #[test]
+    fn bit_rates_read_naturally() {
+        assert_eq!(format_bit_rate(None), "…");
+        assert_eq!(format_bit_rate(Some(0.0)), "0 kbit/s");
+        assert_eq!(format_bit_rate(Some(10.0)), "0 kbit/s");
+        assert_eq!(format_bit_rate(Some(106_250.0)), "850 kbit/s");
+        assert_eq!(format_bit_rate(Some(124_900.0)), "999 kbit/s");
+        // What would round to "1000 kbit/s" reads as megabits.
+        assert_eq!(format_bit_rate(Some(124_999.0)), "1.0 Mbit/s");
+        assert_eq!(format_bit_rate(Some(125_000.0)), "1.0 Mbit/s");
+        assert_eq!(format_bit_rate(Some(1_550_000.0)), "12.4 Mbit/s");
+        assert_eq!(format_bit_rate(Some(125_000_000.0)), "1000.0 Mbit/s");
+    }
+
+    #[test]
+    fn byte_counts_read_naturally() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(34_000), "34 kB");
+        assert_eq!(format_bytes(34_499), "34 kB");
+        assert_eq!(format_bytes(999_700), "1.0 MB");
+        assert_eq!(format_bytes(34_500_000), "34.5 MB");
+        assert_eq!(format_bytes(1_200_000_000), "1.2 GB");
     }
 
     #[test]

@@ -15,6 +15,7 @@ struct Rig {
     _server: support::TestServer,
     proxy: ChaosProxy,
     framebuffer: rmstsc_session::SharedFramebuffer,
+    link: rmstsc_session::SharedLink,
     rx: mpsc::Receiver<SessionEvent>,
     close: CancellationToken,
     task: tokio::task::JoinHandle<StopReason>,
@@ -35,11 +36,12 @@ async fn rig_on(server: support::TestServer, password: &str, tweak: impl FnOnce(
     tweak(&mut target);
     let engine = IronRdpEngine::new(&target).unwrap();
     let framebuffer = engine.framebuffer();
+    let link = engine.link();
     let (tx, rx) = mpsc::channel(256);
     let close = CancellationToken::new();
     let supervisor = Supervisor::new(engine, ReconnectController::new(Backoff::default(), Limits::default()));
     let task = tokio::spawn(supervisor.run(tx, close.clone()));
-    Rig { _server: server, proxy, framebuffer, rx, close, task }
+    Rig { _server: server, proxy, framebuffer, link, rx, close, task }
 }
 
 /// Consumes events until `pred` matches one; returns it.
@@ -151,6 +153,23 @@ async fn user_close_stops_cleanly() {
         .await
         .expect("no stop within 5 s");
         assert!(matches!(ev, SessionEvent::Stopped(StopReason::UserClosed)), "got {ev:?}");
+    })
+    .await;
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[tokio::test]
+async fn the_link_reports_traffic_and_lets_go_of_the_socket_when_the_session_ends() {
+    limit(async {
+        let mut r = rig("pass").await;
+        wait_for(&mut r.rx, |e| matches!(e, SessionEvent::Connected)).await;
+        wait_for(&mut r.rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+        let stats = r.link.stats().expect("a connected session has link statistics");
+        assert!(stats.bytes_in > 0 && stats.bytes_out > 0, "{stats:?}");
+        r.close.cancel();
+        wait_for(&mut r.rx, |e| matches!(e, SessionEvent::Stopped(_))).await;
+        // A duplicate still held would keep the connection open after IronRDP closed it.
+        assert_eq!(r.link.stats(), None);
     })
     .await;
 }

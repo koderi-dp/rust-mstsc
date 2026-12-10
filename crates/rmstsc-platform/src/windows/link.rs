@@ -5,7 +5,11 @@ use std::os::windows::io::AsRawSocket;
 use std::time::Duration;
 
 use socket2::SockRef;
-use windows::Win32::Networking::WinSock::{IPPROTO_TCP, SOCKET, SOCKET_ERROR, TCP_MAXRT, getsockopt, setsockopt};
+use windows::Win32::Networking::WinSock::{
+    IPPROTO_TCP, SIO_TCP_INFO, SOCKET, SOCKET_ERROR, TCP_INFO_v0, TCP_MAXRT, WSAIoctl, getsockopt, setsockopt,
+};
+
+use crate::link::LinkStats;
 use windows::core::PSTR;
 
 /// `TCP_KEEPIDLE` from `ws2ipdef.h`: seconds of idle time before the first keepalive probe.
@@ -52,4 +56,36 @@ fn get_u32(socket: &SockRef<'_>, option: i32) -> io::Result<u32> {
         return Err(io::Error::last_os_error());
     }
     Ok(u32::from_ne_bytes(bytes))
+}
+
+/// The connection's statistics from `SIO_TCP_INFO` (Windows 10 version 1703 and later).
+pub fn stats(socket: &SockRef<'_>) -> io::Result<LinkStats> {
+    // The request names the version of the structure wanted.
+    let version = 0u32;
+    let mut info = TCP_INFO_v0::default();
+    let mut returned = 0u32;
+    // SAFETY: `socket` borrows an open socket for the whole call. The input is a readable DWORD
+    // and the output a writable `TCP_INFO_v0`, each passed with its exact size, and both outlive
+    // the call. No overlapped structure or completion routine is used, so the call is synchronous.
+    let result = unsafe {
+        WSAIoctl(
+            handle(socket),
+            SIO_TCP_INFO,
+            Some((&raw const version).cast()),
+            size_of::<u32>() as u32,
+            Some((&raw mut info).cast()),
+            size_of::<TCP_INFO_v0>() as u32,
+            &raw mut returned,
+            None,
+            None,
+        )
+    };
+    if result == SOCKET_ERROR {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(LinkStats {
+        round_trip: Duration::from_micros(u64::from(info.RttUs)),
+        bytes_in: info.BytesIn,
+        bytes_out: info.BytesOut,
+    })
 }

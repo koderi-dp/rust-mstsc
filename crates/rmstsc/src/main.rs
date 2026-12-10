@@ -11,6 +11,8 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 const EXIT_NO_PASSWORD: u8 = 64;
+/// How often the round-trip time and the byte counters are read for the metrics.
+const LINK_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 
 fn exit_code(reason: StopReason) -> u8 {
     match reason {
@@ -56,6 +58,7 @@ fn main() -> ExitCode {
 async fn run(args: Args, password: String) -> anyhow::Result<u8> {
     let target = target_from(&args, password);
     let engine = IronRdpEngine::new(&target)?;
+    let link = engine.link();
     let network = NetworkChanges::default();
     let _route_watch = watch_route(target.host.clone(), target.port, network.clone());
     drop(target);
@@ -85,7 +88,19 @@ async fn run(args: Args, password: String) -> anyhow::Result<u8> {
     let sup = tokio::spawn(supervisor.run(tx, close));
 
     let mut metrics = Metrics::default();
-    while let Some(event) = rx.recv().await {
+    let mut link_sample = tokio::time::interval(LINK_SAMPLE_INTERVAL);
+    link_sample.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        let event = tokio::select! {
+            event = rx.recv() => event,
+            _ = link_sample.tick() => {
+                if let Some(stats) = link.stats() {
+                    metrics.record_link(stats);
+                }
+                continue;
+            }
+        };
+        let Some(event) = event else { break };
         metrics.record(&event, start.elapsed());
         match &event {
             // The headless client sends no input, so there is no input state to reset.

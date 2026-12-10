@@ -116,14 +116,26 @@ settings do not disturb a healthy idle link.
 
 ## Task 4: Round-trip time and traffic in the info panel
 
-- [ ] Keep a duplicate handle of the session socket (from the hook). `LinkStats` adapter in
-  `rmstsc-platform`: round-trip time and bytes in and out from the kernel (`SIO_TCP_INFO` on
-  Windows, `TCP_INFO` on Linux, fallback: nothing).
-- [ ] Info panel, NETWORK section: round-trip time, receive and send rate, totals. Rows are left
-  out where the platform reports nothing. Server-reported values stay when a server sends them.
-- [ ] `rmstsc` metrics: the same numbers.
+- [x] `rmstsc-platform`: `link_stats` reads round-trip time and bytes in and out from the kernel
+  (`SIO_TCP_INFO` on Windows, `TCP_INFO` on Linux, nothing elsewhere).
+- [x] `rmstsc-session`: `SharedLink` keeps a duplicate of the session socket (from the hook) and
+  releases it when the engine run ends, before the supervisor hears `Ended`. While a duplicate is
+  held the OS keeps the connection open, so the release is tested (unit and end-to-end).
+- [x] Info panel, NETWORK section: "Round-trip time", "Receiving" and "Sending" (rate and total);
+  "—" while reconnecting or where the OS reports nothing.
+- [x] `rmstsc` metrics: `round_trip_ms_min`, `round_trip_ms_last`, `bytes_in`, `bytes_out`.
+- [ ] Hand check: open the panel in a session and look at the three rows while idle and while
+  dragging a window.
 
 Commit: `feat: round-trip time and traffic from the session socket`
+
+Done 2026-12-10 except the hand check: `just check` clean, 210 tests and 14 end-to-end pass. Against
+the test VM (20 s, headless): round trip 10.9 ms at best and 30.4 ms at the end, 466 kB received,
+11 kB sent; `ping` to the same host measured 4 to 7 ms. TCP's figure is its smoothed estimate and
+includes the server's delayed acknowledgements, so it reads higher than `ping`. The Linux reader is
+compiled and linted here but has run only in CI. Known small errors: the headless totals miss up to
+a second of traffic at the end of each connection, and the panel can show the dead socket's last
+values for a moment during a cookie reconnect.
 
 ## Task 5: UDP transport, enabled and measured
 

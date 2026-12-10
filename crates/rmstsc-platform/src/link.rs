@@ -82,3 +82,31 @@ pub fn keepalive_idle(socket: &SockRef<'_>) -> io::Result<Duration> {
         socket.tcp_keepalive_time()
     }
 }
+
+/// What the OS knows about a TCP connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinkStats {
+    /// The smoothed round-trip time TCP measures from its own acknowledgements.
+    pub round_trip: Duration,
+    /// Bytes received on this connection since it was opened.
+    pub bytes_in: u64,
+    /// Bytes sent on this connection since it was opened.
+    pub bytes_out: u64,
+}
+
+/// The connection's statistics from the OS; `None` where the OS has none to give.
+pub fn link_stats(socket: &SockRef<'_>) -> io::Result<Option<LinkStats>> {
+    #[cfg(windows)]
+    {
+        crate::windows::link::stats(socket).map(Some)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::link::stats(socket)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = socket;
+        Ok(None)
+    }
+}

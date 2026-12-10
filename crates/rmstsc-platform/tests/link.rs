@@ -4,7 +4,7 @@
 use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
 
-use rmstsc_platform::{Liveness, apply_liveness, keepalive_idle, unacked_limit};
+use rmstsc_platform::{Liveness, apply_liveness, keepalive_idle, link_stats, unacked_limit};
 use socket2::SockRef;
 
 fn connected_pair() -> (TcpStream, TcpStream) {
@@ -64,4 +64,48 @@ fn the_socket_still_carries_data_after_the_settings() {
     let mut buffer = [0u8; 4];
     server.read_exact(&mut buffer).unwrap();
     assert_eq!(&buffer, b"ping");
+}
+
+/// Sends 10 000 bytes one way and 5 000 back, so both counters and a round trip exist.
+fn exchange(client: &mut TcpStream, server: &mut TcpStream) {
+    use std::io::{Read, Write};
+    client.write_all(&[7u8; 10_000]).unwrap();
+    let mut buffer = vec![0u8; 10_000];
+    server.read_exact(&mut buffer).unwrap();
+    server.write_all(&[9u8; 5_000]).unwrap();
+    client.read_exact(&mut buffer[..5_000]).unwrap();
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn link_statistics_count_the_traffic_and_give_a_round_trip_time() {
+    let (mut client, mut server) = connected_pair();
+    let before = link_stats(&SockRef::from(&client)).unwrap().expect("this OS reports statistics");
+    assert_eq!((before.bytes_out, before.bytes_in), (0, 0));
+    exchange(&mut client, &mut server);
+    // The acknowledgement of the last bytes may still be on its way.
+    std::thread::sleep(Duration::from_millis(100));
+    let after = link_stats(&SockRef::from(&client)).unwrap().expect("this OS reports statistics");
+    assert_eq!(after.bytes_out, 10_000);
+    assert_eq!(after.bytes_in, 5_000);
+    assert!(after.round_trip < Duration::from_secs(1), "loopback round trip was {:?}", after.round_trip);
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn a_duplicate_of_the_socket_reports_the_same_statistics() {
+    // The session keeps a duplicate, because IronRDP owns the stream itself.
+    let (mut client, mut server) = connected_pair();
+    let duplicate = SockRef::from(&client).try_clone().unwrap();
+    exchange(&mut client, &mut server);
+    std::thread::sleep(Duration::from_millis(100));
+    let stats = link_stats(&SockRef::from(&duplicate)).unwrap().unwrap();
+    assert_eq!((stats.bytes_out, stats.bytes_in), (10_000, 5_000));
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+#[test]
+fn link_statistics_are_absent_where_the_os_has_none() {
+    let (client, _server) = connected_pair();
+    assert_eq!(link_stats(&SockRef::from(&client)).unwrap(), None);
 }
