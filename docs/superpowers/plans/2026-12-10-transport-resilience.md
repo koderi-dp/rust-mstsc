@@ -93,18 +93,26 @@ The hook is not yet used by our code and not yet proposed upstream.
 
 ## Task 3: Fast dead-link detection
 
-- [ ] In the hook: TCP keepalive through `socket2::SockRef` (safe API): idle 5 s, interval 1 s,
-  5 probes, so an idle dead link ends in about 10 s.
-- [ ] A link with unacknowledged data (our 10 s input keepalive guarantees some) is bounded by the
-  retransmission limit: `TCP_USER_TIMEOUT` on Linux (`socket2`), `TCP_MAXRT` on Windows (platform
-  crate if `socket2` lacks it). Target: link declared dead within 15 s.
-- [ ] Test first with `rmstsc-chaos`: a new fault that swallows packets without closing; the
-  session must report `TransportLost` within the bound. Today that test would wait for minutes.
-- [ ] Remove the "off by default" caveat of `--silence-timeout` from the docs if keepalive makes it
-  unnecessary; keep the flag.
-- [ ] Hand check: pull the network on the VM side (no FIN, no RST) and time the reconnect card.
+- [x] `rmstsc-platform` (`link.rs`, `windows/link.rs`): `apply_liveness` sets TCP keepalive through
+  `socket2` (idle 5 s, interval 1 s, 5 probes, so an idle dead link ends in about 10 s) and bounds
+  unacknowledged data to 15 s: `TCP_USER_TIMEOUT` on Linux (`socket2`), `TCP_MAXRT` on Windows
+  (`setsockopt`, the one new `unsafe` block pair, with tests). Other systems get keepalive only.
+- [x] `rmstsc-session`: the engine installs the hook from task 2 for every session socket. A
+  failure to set the options is logged and the connection goes on.
+- [x] Tests first: the settings are read back from a real loopback socket, in the platform crate
+  and through the engine's hook.
+- [ ] Not done, and not possible as planned: a `rmstsc-chaos` test with a fault that swallows
+  packets. The proxy is a second TCP connection on this machine, so its kernel answers keepalive
+  probes and acknowledges data whatever the proxy does. A dead link needs a real one.
+- [ ] Hand check: cut the network on the VM side (no FIN, no RST) and time the reconnect card,
+  once with an idle desktop and once while typing.
+- [ ] `--silence-timeout` keeps its "off by default" wording until the hand check is done.
 
 Commit: `feat: TCP keepalive and retransmission bound on the session socket`
+
+Done 2026-12-10 except the hand check: `just check` clean, 196 tests and 13 end-to-end pass. A 75 s
+headless session against the test VM stayed up (one connect, no reconnect, no warning), so the
+settings do not disturb a healthy idle link.
 
 ## Task 4: Round-trip time and traffic in the info panel
 

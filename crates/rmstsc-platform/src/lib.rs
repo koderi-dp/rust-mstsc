@@ -8,6 +8,7 @@ mod clipboard;
 mod credentials;
 mod system_keys;
 mod fallback;
+mod link;
 mod ui_font;
 #[cfg(windows)]
 mod windows;
@@ -15,6 +16,7 @@ mod windows;
 pub use credentials::{CredentialKey, CredentialStore};
 pub use accent::AccentColours;
 pub use clipboard::ClipboardAdapter;
+pub use link::{Liveness, apply_liveness, keepalive_idle, unacked_limit};
 pub use system_keys::{CaptureState, KeySink, SystemKeyCapture, is_system_combo, should_capture};
 pub use ui_font::UiFont;
 

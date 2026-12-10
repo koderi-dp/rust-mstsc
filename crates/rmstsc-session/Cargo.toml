@@ -6,6 +6,9 @@ license.workspace = true
 
 [dependencies]
 rmstsc-resilience = { path = "../rmstsc-resilience" }
+# Socket options for noticing a dead link (the OS-specific part lives there).
+rmstsc-platform = { path = "../rmstsc-platform" }
+socket2 = "=0.6.5"
 ironrdp-client.workspace = true
 ironrdp-connector.workspace = true
 ironrdp-session.workspace = true

@@ -13,6 +13,7 @@ use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
 use ironrdp_pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode};
 use ironrdp_pdu::rdp::session_info::LogonErrorNotificationType;
 use ironrdp_session::GracefulDisconnectReason;
+use rmstsc_platform::{Liveness, apply_liveness};
 use rmstsc_resilience::{ConnectFailure, SessionEnd};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -31,6 +32,16 @@ use crate::pointer::{PointerEvent, PointerShape};
 const IRONRDP_RECONNECT_ATTEMPTS: u32 = 20;
 
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+/// When the OS gives up on a silent link. An idle connection is probed after 5 s and dropped after
+/// 5 unanswered probes one second apart (10 s). Data in flight, which the input keepalive above
+/// guarantees every 10 s, drops the connection when it stays unacknowledged for 15 s. Without
+/// these settings a dead link was noticed after 28 s at best and after minutes at worst.
+const LIVENESS: Liveness = Liveness {
+    idle: Duration::from_secs(5),
+    probe_interval: Duration::from_secs(1),
+    probes: 5,
+    unacked_limit: Duration::from_secs(15),
+};
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// A connection attempt (TCP, TLS, NLA, capability exchange) that produces no event for this long is abandoned.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -190,6 +201,7 @@ impl IronRdpEngine {
             // Periodic synthetic input makes a dead TCP link fail on write instead of idling forever.
             .with_input_keepalive_interval(KEEPALIVE_INTERVAL)
             .with_tcp_connect_attempt_timeout(TCP_CONNECT_TIMEOUT)
+            .with_tcp_stream_hook(std::sync::Arc::new(prepare_socket))
             .with_sound(target.sound)
             .with_clipboard(if target.clipboard.is_some() { ClipboardType::Enable } else { ClipboardType::Disable });
         if let Some(domain) = &target.domain {
@@ -218,6 +230,15 @@ impl IronRdpEngine {
     pub fn framebuffer(&self) -> SharedFramebuffer {
         self.framebuffer.clone()
     }
+}
+
+/// Called by IronRDP for every freshly connected session socket. A failure is logged and the
+/// connection goes on: slower detection of a dead link is better than no session.
+fn prepare_socket(stream: &tokio::net::TcpStream) -> std::io::Result<()> {
+    if let Err(error) = apply_liveness(&socket2::SockRef::from(stream), &LIVENESS) {
+        tracing::warn!(kind = ?error.kind(), "cannot set keepalive on the session socket; a dead link will be noticed late");
+    }
+    Ok(())
 }
 
 /// `ironrdp_error::Error` has no context accessor; its `Display` starts with `[context]`.
@@ -609,6 +630,31 @@ mod tests {
     use super::*;
     use ironrdp_cliprdr::backend::ClipboardMessage;
 
+    fn target() -> Target {
+        Target { host: "h".into(), port: 3389, username: "u".into(), domain: None,
+                 password: Secret::new("p".into()), width: 800, height: 600,
+                 accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None,
+                 silence_timeout: None, scale_factor: None, sound: false, clipboard: None }
+    }
+    #[tokio::test] async fn the_session_socket_gets_keepalive_and_a_bound_on_unacknowledged_data() {
+        let engine = IronRdpEngine::new(&target()).unwrap();
+        let hook = engine.config.tcp_stream_hook().expect("the engine must configure the socket");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let socket = socket2::SockRef::from(&stream);
+        assert!(!socket.keepalive().unwrap());
+        hook(&stream).unwrap();
+        assert!(socket.keepalive().unwrap());
+        assert_eq!(rmstsc_platform::keepalive_idle(&socket).unwrap(), Duration::from_secs(5));
+        #[cfg(any(windows, target_os = "linux"))]
+        assert_eq!(rmstsc_platform::unacked_limit(&socket).unwrap(), Some(Duration::from_secs(15)));
+    }
+    #[test] fn a_dead_link_is_noticed_within_fifteen_seconds() {
+        assert!(LIVENESS.dead_idle_link_noticed_after() <= Duration::from_secs(15));
+        assert!(LIVENESS.unacked_limit <= Duration::from_secs(15));
+        // The probe must come before the input keepalive would hide an idle link.
+        assert!(LIVENESS.idle < KEEPALIVE_INTERVAL);
+    }
     #[test] fn secret_is_redacted() {
         let s = Secret::new("hunter2".into());
         assert_eq!(format!("{s:?}"), "***");

@@ -1,0 +1,55 @@
+//! TCP options that `socket2` does not cover on Windows.
+
+use std::io;
+use std::os::windows::io::AsRawSocket;
+use std::time::Duration;
+
+use socket2::SockRef;
+use windows::Win32::Networking::WinSock::{IPPROTO_TCP, SOCKET, SOCKET_ERROR, TCP_MAXRT, getsockopt, setsockopt};
+use windows::core::PSTR;
+
+/// `TCP_KEEPIDLE` from `ws2ipdef.h`: seconds of idle time before the first keepalive probe.
+const TCP_KEEPIDLE: i32 = 3;
+
+/// `TCP_MAXRT`: how long, in whole seconds, TCP keeps retransmitting unacknowledged data before
+/// it drops the connection. Rounded up, and at least one second (zero means the system default).
+pub fn set_max_retransmit_time(socket: &SockRef<'_>, limit: Duration) -> io::Result<()> {
+    let seconds = u32::try_from(limit.as_millis().div_ceil(1000)).unwrap_or(u32::MAX).max(1);
+    set_u32(socket, TCP_MAXRT, seconds)
+}
+
+/// `None` while the system default applies.
+pub fn max_retransmit_time(socket: &SockRef<'_>) -> io::Result<Option<Duration>> {
+    let seconds = get_u32(socket, TCP_MAXRT)?;
+    Ok((seconds != 0).then(|| Duration::from_secs(u64::from(seconds))))
+}
+
+pub fn keepalive_idle(socket: &SockRef<'_>) -> io::Result<Duration> {
+    Ok(Duration::from_secs(u64::from(get_u32(socket, TCP_KEEPIDLE)?)))
+}
+
+fn handle(socket: &SockRef<'_>) -> SOCKET {
+    // A socket handle fits in `usize` on every Windows target.
+    SOCKET(socket.as_raw_socket() as usize)
+}
+
+fn set_u32(socket: &SockRef<'_>, option: i32, value: u32) -> io::Result<()> {
+    let bytes = value.to_ne_bytes();
+    // SAFETY: `socket` borrows an open socket for the whole call, and the option value is a
+    // four-byte buffer that outlives the call; the options used here take a DWORD.
+    let result = unsafe { setsockopt(handle(socket), IPPROTO_TCP.0, option, Some(&bytes)) };
+    if result == SOCKET_ERROR { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+fn get_u32(socket: &SockRef<'_>, option: i32) -> io::Result<u32> {
+    let mut bytes = [0u8; 4];
+    let mut length = 4i32;
+    // SAFETY: `socket` borrows an open socket for the whole call; `bytes` is a writable buffer
+    // of `length` bytes and both outlive the call. The options used here return a DWORD.
+    let result =
+        unsafe { getsockopt(handle(socket), IPPROTO_TCP.0, option, PSTR(bytes.as_mut_ptr()), &raw mut length) };
+    if result == SOCKET_ERROR {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(u32::from_ne_bytes(bytes))
+}

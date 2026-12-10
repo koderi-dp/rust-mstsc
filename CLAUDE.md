@@ -107,18 +107,21 @@ just e2e     # end-to-end reconnect tests (host architecture only)
 - IronRDP's `RdpClient::run()` is not `Send`. The adapter runs it on its own
   thread with a single-threaded runtime.
 
-## Known limits (for plan 4)
+## Known limits (plan 4 is working on these)
 
-- IronRDP at the pinned commit has no client-initiated probe a server must
-  answer, so the silence watchdog (`--silence-timeout`) is off by default. A
-  silently dead link is noticed only when TCP gives up, which can take
-  minutes. Plan 4 must fix this (own the socket for TCP keepalive, or add a
-  probe upstream).
-- A short drop with an unchanged address does not break TCP, so it causes no
-  reconnect; see `docs/verification.md`.
-- After a long drop, reconnecting waits on backoff (up to about 15 s) even
-  once the network is back; on the real host this added 16.8 s. Plan 4's
-  network-change detection should retry immediately.
+- A silently dead link: the session socket now has TCP keepalive (probe after
+  5 s idle, dropped after 5 unanswered probes) and a 15 s bound on
+  unacknowledged data (`LIVENESS` in `ironrdp_engine.rs`), so the OS should
+  end the connection within about 15 s. The settings are verified to be on
+  the socket; the time to notice a really dead link is not yet measured by
+  hand. It cannot be tested through `rmstsc-chaos`: the proxy's own kernel
+  answers keepalive probes and acknowledges data. `--silence-timeout` stays
+  off by default (IronRDP has no probe a server must answer).
+- A drop shorter than those limits with an unchanged address does not break
+  TCP, so it causes no reconnect; see `docs/verification.md`.
+- After a long drop, the next attempt now starts when the route to the server
+  returns (`network.rs`) instead of waiting out the backoff, which cost
+  16.8 s on the real host. Not yet measured by hand.
 
 ## State and next
 
@@ -136,5 +139,6 @@ Alt after switching away.
 Plan 4 (transport resilience,
 `docs/superpowers/plans/2026-12-10-transport-resilience.md`) is in progress on
 branch `feat/transport-resilience`: tasks 1 (reconnect when the network
-returns) and 2 (socket hook in the fork, workspace pinned to it) are done.
-Next: task 3 (TCP keepalive). Plan 3 (hardware decode) follows.
+returns), 2 (socket hook in the fork, workspace pinned to it) and 3 (TCP
+keepalive) are done, apart from their hand checks. Next: task 4 (round-trip
+time and traffic in the info panel). Plan 3 (hardware decode) follows.
