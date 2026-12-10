@@ -226,13 +226,48 @@ Design chosen from that:
 
 Steps:
 
-- [ ] 4a. Proof on this GPU, throwaway code: decode with Media Foundation on D3D11, copy to a
-  shared NV12 texture, open it in wgpu on DirectX 12, convert in a shader, compare with the CPU
-  result. It also has to answer the question the task-3 numbers raise: **how long the GPU takes
-  to decode one picture when nobody waits to read it back.** Task 3 measured 12 ms per AVC444
-  frame, almost all of it waiting for the GPU. If the chip itself needs about 6 ms per
-  2880 x 1800 picture, keeping the picture on the GPU saves CPU time and the copies, but it does
-  not show a frame sooner than CPU decode (6.3 ms) does on this machine for desktop content.
+- [x] 4a. Proof on this GPU (2026-12-10; throwaway project outside both repositories;
+  Snapdragon X2 Elite, Adreno X2-90, 2880 x 1800, synthetic streams from Windows' own encoder).
+
+  **The transport works.** Decoder output (a 2880 x 1808 texture, one slice) copied with one
+  `CopySubresourceRegion` into a shared NV12 texture, a shared fence signalled on D3D11 and
+  waited on through wgpu-hal's `add_wait_fence`, the texture opened with
+  `ID3D12Device::OpenSharedHandle`, wrapped with `texture_from_raw` and
+  `create_texture_from_hal` (initial state `RESOURCE`, so wgpu emits no barrier), planes viewed
+  as `R8Unorm` and `Rg8Unorm`, and a shader doing IronRDP's integer arithmetic. 300 pictures
+  each of two streams: bit-exact with the CPU conversion, each picture its own. Without the
+  fence wait 299 of 300 pictures were the previous picture. Decoder and wgpu were on the same
+  adapter. No step needed a workaround.
+
+  **How fast the GPU really is**, per AVC444-like pair of pictures, median:
+
+  | | Desktop-like | Heavy (every frame changes) |
+  |---|---|---|
+  | GPU, picture stays on the GPU, fed back to back | 6.0 to 6.7 ms | 5.9 ms |
+  | GPU, picture stays on the GPU, **paced at 63 per second** | **12.8 ms** | **12.5 ms** |
+  | GPU with read-back (task 3), paced | 18.6 ms | 21.5 ms |
+  | CPU decoder, paced | 9.0 ms | 37.8 ms |
+  | CPU time used by the process per pair: GPU without read-back / CPU decoder | 0.4 ms / 24 ms | 0.4 ms / 56 ms |
+
+  The GPU needs about 6 ms for a pair when it is kept busy and about 12 ms at 63 frames per
+  second: the chip lowers its clock between frames (same curve for both contents, unchanged by
+  loading the CPU cores; mains power, Balanced plan). So the 12 ms of task 3 was mostly this,
+  not the read-back. `ProcessOutput` returns in 0.15 ms; the decode finishes later on the video
+  engine, and decodes overlap (425 pictures per second flat out).
+
+  **Reading:** for desktop content on this machine, keeping the picture on the GPU does not
+  show a frame sooner than CPU decode (about 12.7 ms against 6.3 ms in the product); it saves
+  the CPU (0.4 ms against 24 ms of CPU time per frame, which at 63 frames per second is more
+  than one core). For heavy content it is the only path that holds 63 frames per second.
+
+  **A defect found on the way:** the Adreno's hardware H.264 decoder decodes one of the four
+  test streams wrongly (518 of 600 pictures differ from the CPU decoder, and the GPU is the one
+  further from the source; damage starts partway down a picture and persists until refreshed).
+  The other three are bit-exact. Cause unknown. It applies to `--gpu-decode` as merged.
+
+  Limits: the streams are synthetic and baseline profile, not what a Windows host sends; the
+  desktop-like stream is a single view; untried ways to keep the GPU's clock up (power mode,
+  the renderer's own load); nothing was presented to a screen.
 - [ ] 4b. Decide from 4a whether the rest is worth building now, and for which content.
 - [ ] 4c. Fork: command sink and opaque decoder picture. 4d. Client: surfaces as textures,
   NV12 shader with IronRDP's integer coefficients as reference. 4e. Renderer on DirectX 12.
