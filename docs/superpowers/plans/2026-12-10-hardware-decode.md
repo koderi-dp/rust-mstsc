@@ -279,6 +279,28 @@ Steps:
   texture from the GPU decoder. So every machine gets the conversion and the copies off the
   CPU, and the GPU decoder is an extra that can be switched per machine (it stays off by
   default while the Adreno defect is unexplained).
+- [x] Research on the web (2026-12-10; sources in the session, the reliable ones are Chromium's
+  GPU driver bug list and Moonlight's D3D11VA renderer source):
+  - Nothing published matches the Adreno decode defect, and no Qualcomm driver note mentions a
+    decode fix. Our streams are large (2880 x 1800 is H.264 level 5.0 or higher), which few
+    programs feed this decoder. Unreported, as far as could be found.
+  - Nothing published on a GPU lowering its clock between frames and adding decode latency, and
+    no documented remedy. `SetGPUThreadPriority` is a scheduling hint, not a clock control.
+  - Sharing decoded NV12 between D3D11 and D3D12 has driver bugs elsewhere too: Chromium works
+    around corruption on some Intel GPUs and on AMD (shared decoder output textures), and
+    around Intel drivers that decode wrongly into array textures. Moonlight copies the slice
+    out on every vendor except Intel and excludes Qualcomm from its shared-device path.
+  - Importing D3D11 textures and fences into Vulkan is reported unsupported on the Adreno
+    X1-85, so DirectX 12 is the right backend for the import here.
+  - D3D12 video decode outputs an ordinary D3D12 texture (no sharing step at all); Qualcomm's
+    support for it is unknown. Vulkan Video does not exist on Qualcomm or Intel on Windows.
+  - HEVC over RDP is documented only for Azure Virtual Desktop hosts with an NVIDIA GPU and
+    Microsoft's own clients; AV1 is not in Microsoft's protocol.
+
+  Consequences: the GPU decoder is a per-machine option with CPU decode as the fallback, never
+  the only path; the decoder-independent compositor above is what every machine gets; the copy
+  to our own texture (not binding the decoder's array) is kept. To try later: D3D12 video
+  decode, `CODECAPI_AVLowLatencyMode`, whether a busy renderer keeps the GPU's clock up.
 - [ ] 4c. Fork: external composition. The embedder supplies the graphics handler; IronRDP then
   does not compose and hands over every command with full data: StartFrame, RGBA for the
   non-H.264 codecs, raw alpha, cache imports, and for H.264 the regions, QP values, the AVC444
