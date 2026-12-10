@@ -29,6 +29,10 @@ Crates under `crates/`:
 | `rmstsc-session` | Supervisor, IronRDP adapter, end-to-end tests. |
 | `rmstsc-chaos` | TCP fault-injection proxy for tests. |
 | `rmstsc` | Headless command-line client with metrics. |
+| `rmstsc-input` | winit keys and mouse to RDP input events. |
+| `rmstsc-render` | wgpu renderer: the desktop texture, scaling and dimming in a shader. |
+| `rmstsc-platform` | OS adapters, one module per OS plus fallbacks: saved passwords, clipboard, system keys, fonts, accent colour. The only crate that may contain `unsafe`. |
+| `rmstsc-gui` | Windowed client: winit window, egui overlay (dialog, reconnect card, toolbar). |
 
 ## Verify
 
@@ -91,6 +95,11 @@ just e2e     # end-to-end reconnect tests (host architecture only)
   `cargo.exe`; put `~/.cargo/bin` first. The justfile needs `just` 1.59 or
   newer (`cargo install just --locked`); Ubuntu's packaged 1.21 cannot parse
   it. WSLg has no GPU acceleration on the Snapdragon laptop (`llvmpipe`).
+- The window must not register for raw keyboard input: `rmstsc-gui` calls
+  `listen_device_events(DeviceEvents::Never)`. With winit's default, Windows
+  does not call the system-key hook reliably while our window is in front.
+- A test or script that presses keys system-wide (`SendInput`, `keybd_event`)
+  reaches whatever window is in front. Never send Escape that way.
 - IronRDP's `RdpClient::run()` is not `Send`. The adapter runs it on its own
   thread with a single-threaded runtime.
 
@@ -114,6 +123,13 @@ Plan 1 (nine tasks, two review fix passes) is merged into `master`
 Windows host, including a 75 s Wi-Fi drop with one reconnect
 (`docs/verification.md`). Start each new plan on its own branch from `master`.
 
-Next: implement plan 2 on branch `feat/windowed-client` (windowed client,
-Windows first, Linux in CI; `docs/superpowers/plans/2026-12-09-windowed-client.md`). Plans 4 and 5 do not depend on plan 2 and can run in parallel
-with it.
+Plan 2 (windowed client, `docs/superpowers/plans/2026-12-09-windowed-client.md`)
+is implemented on branch `feat/windowed-client` and verified on Windows ARM64
+(2026-12-10, `docs/verification.md`); not merged. Still to check by hand:
+audio playback, file copy, image from remote to local, AltGr typing, no stuck
+Alt after switching away.
+
+Next: plan 4 (transport resilience: own the socket for keepalive, round-trip
+time and traffic numbers in the connection-info panel, UDP) or plan 3
+(hardware decode). IronRDP extensions go into the fork
+`koderi-dp/Iron-rdp`; switching the workspace to it is a deliberate step.
