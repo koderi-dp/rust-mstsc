@@ -129,9 +129,28 @@ Hardware decode cannot help while no H.264 arrives, so this comes first.
   `AVC420_ENABLED` bit. With H.264 off, `0x40` becomes `0x20` (AVC disabled).
 - [ ] Not checked: the picture itself. IronRDP's AVC444 path carries a note that pairing the two
   views is untested, so colours and sharpness need a look in the window before this is a default.
-- [ ] Next: a fork change that lets the embedder choose the advertised capability sets, then
-  `AVC_THIN_CLIENT` from our client when an H.264 decoder is available; measure full screen, the
-  size the user works at.
+- [x] Fork commit `1305c1f3`: `ConfigBuilder::with_graphics_capabilities` lets the embedder
+  supply the sets; without it nothing changes. Here: `--h264` in both clients advertises
+  mstsc's eight sets. Off by default until the picture has been looked at.
+- [x] Measured at the laptop's screen size, 2880 x 1800, headless, release build, 15 s each,
+  testufo running (2026-12-10):
+
+  | | Without `--h264` | With `--h264` |
+  |---|---|---|
+  | Server confirmed | 10.7 | 10.6, thin client |
+  | Codecs | ClearCodec, Progressive | AVC444v2, every frame |
+  | Frames from the server | 70 per second | 63 per second |
+  | Received in 15 s | 15.1 MB | 2.5 MB |
+  | Decode per frame | (not separately timed) | 6.6 ms median, 7.6 ms at p90, on the CPU |
+  | Conversion per frame | | 0.3 ms |
+  | Total in IronRDP per frame | 1.6 ms median, 3.2 ms at p90 | 7.0 ms median, 8.1 ms at p90 |
+  | Frame notifications dropped | about 240 per second | none |
+
+  H.264 needs a sixth of the bandwidth and costs about 7 ms of CPU per frame at this size,
+  which is 40% of one core at 63 frames per second and inside the 16 ms a frame may take. This
+  7 ms is what hardware decode (task 3) can remove.
+- [ ] Not done: the window at full screen (upload and present at 2880 x 1800), and the look at
+  the picture with `--h264`.
 
 ## Task 3: Hardware decode, picture still read back
 
