@@ -149,8 +149,15 @@ Hardware decode cannot help while no H.264 arrives, so this comes first.
   H.264 needs a sixth of the bandwidth and costs about 7 ms of CPU per frame at this size,
   which is 40% of one core at 63 frames per second and inside the 16 ms a frame may take. This
   7 ms is what hardware decode (task 3) can remove.
-- [ ] Not done: the window at full screen (upload and present at 2880 x 1800), and the look at
-  the picture with `--h264`.
+- [x] The user looked at the window with `--h264` at 2880 x 1800 (2026-12-10, 140 s): picture
+  otherwise fine; visible "waves" running top to bottom when content changes, which the user has
+  also seen in mstsc. Taken to be the server's refinement in strips, not checked further.
+  mstsc smooths the unrefined state with its QP-driven deblock shader (doc 03, 2.3), which we
+  do not have (task 5). In that run: AVC444v2 only, decode 6.6 ms median on the CPU, upload
+  about 0.9 ms, present about 3 ms, 80 to 89 frames per second while testufo was visible, no
+  warnings.
+- [ ] Not explained: stretches of 10 to 18 s without any frame in that run; the user did not
+  report a frozen picture, so possibly just a still screen.
 
 ## Task 3: Hardware decode, picture still read back
 
