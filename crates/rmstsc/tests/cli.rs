@@ -173,6 +173,14 @@ fn udp_is_off_by_default_and_udp_turns_it_on() {
 }
 
 #[test]
+fn h264_is_off_by_default_and_h264_turns_it_on() {
+    let args = Args::try_parse_from(["rmstsc", "h", "--user", "u"]).unwrap();
+    assert!(!target_from(&args, "p".into()).h264);
+    let args = Args::try_parse_from(["rmstsc", "h", "--user", "u", "--h264"]).unwrap();
+    assert!(target_from(&args, "p".into()).h264);
+}
+
+#[test]
 fn udp_version_requires_udp() {
     assert!(Args::try_parse_from(["rmstsc", "h", "--user", "u", "--udp-version", "2"]).is_err());
 }
@@ -203,6 +211,13 @@ fn log_graphics_raises_only_the_graphics_pipeline_to_debug() {
     let graphics = log_filter(args.log_graphics);
     assert!(graphics.would_enable("ironrdp_egfx::client", &Level::DEBUG));
     assert!(!graphics.would_enable("ironrdp_egfx::client", &Level::TRACE));
+    // The H.264 decoder and our own frame-path summaries come with it.
+    assert!(graphics.would_enable("ironrdp_egfx_native::media_foundation", &Level::DEBUG));
+    assert!(!graphics.would_enable("ironrdp_egfx_native::media_foundation", &Level::TRACE));
+    assert!(graphics.would_enable("rmstsc_frames", &Level::DEBUG));
+    assert!(!graphics.would_enable("rmstsc_frames", &Level::TRACE));
+    assert!(!quiet.would_enable("rmstsc_frames", &Level::DEBUG));
+    assert!(!quiet.would_enable("ironrdp_egfx_native::media_foundation", &Level::DEBUG));
     // Authentication and connection crates stay at info: their debug output is not audited for secrets.
     for target in ["sspi", "ironrdp_connector", "ironrdp_client", "ironrdp_tokio", "rmstsc_session"] {
         assert!(!graphics.would_enable(target, &Level::DEBUG), "{target} must stay at info");

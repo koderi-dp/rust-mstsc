@@ -18,6 +18,7 @@ use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{CursorIcon, CustomCursor, Fullscreen, Window, WindowId};
 
 use crate::dialog::{ConnectRequest, ConnectionForm, DisplayChoice};
+use crate::frame_log::{FrameLog, Redraw};
 use crate::gpu::{Gpu, UiFrame};
 use crate::remember;
 use crate::resize::{clamp_size, scale_percent};
@@ -49,6 +50,9 @@ pub struct Settings {
     pub clipboard: bool,
     /// Also use RDP's UDP side channel when the server offers it (off by default; experimental).
     pub udp: bool,
+    /// Ask the server for H.264 with the graphics capability sets mstsc advertises (off by default;
+    /// experimental).
+    pub h264: bool,
     pub env_password: Option<Secret>,
 }
 
@@ -106,6 +110,8 @@ pub struct App {
     info_open: bool,
     /// Counters for the connection-info panel, reset for each new session.
     stats: SessionStats,
+    /// The once-a-second `rmstsc_frames` summary of redraws, uploads and presentation.
+    frame_log: FrameLog,
     /// The system icon font was installed (toolbar icons rather than text labels).
     has_icons: bool,
     translator: InputTranslator,
@@ -165,6 +171,7 @@ impl App {
             pin_bar_shown: false,
             info_open: false,
             stats: SessionStats::new(Instant::now()),
+            frame_log: FrameLog::default(),
             has_icons: false,
             translator: InputTranslator::new(),
             modifiers: ModifiersState::empty(),
@@ -281,6 +288,7 @@ impl App {
             sound: s.sound,
             clipboard: self.clipboard.backend_factory().map(rmstsc_session::ClipboardFactory::new),
             udp: s.udp.then_some(rmstsc_session::UdpOffer::Default),
+            h264: s.h264,
         };
         self.current = Some(Current {
             key: Self::credential_key(&request.host, request.port, &request.user),
@@ -620,9 +628,13 @@ impl App {
         // Full screen and the session come and go between frames; keep the capture in step.
         self.update_capture();
         let Some(window) = self.window.clone() else { return };
-        if let (Some(gpu), Some(session)) = (&mut self.gpu, &self.session)
-            && gpu.upload(&session.framebuffer)
-        {
+        let uploading = Instant::now();
+        let uploaded_pixels = match (&mut self.gpu, &self.session) {
+            (Some(gpu), Some(session)) => gpu.upload(&session.framebuffer),
+            _ => None,
+        };
+        let upload = uploading.elapsed();
+        if uploaded_pixels.is_some() {
             self.stats.frames.add(Instant::now());
         }
         let empty = Viewport { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
@@ -692,8 +704,9 @@ impl App {
         egui.state.handle_platform_output(&window, output.platform_output);
         let paint_jobs = egui.ctx.tessellate(output.shapes, output.pixels_per_point);
         let frame = UiFrame { paint_jobs, textures: output.textures_delta, pixels_per_point: output.pixels_per_point };
-        if let Some(gpu) = &mut self.gpu {
-            gpu.draw(layout, dim, frame);
+        let present = self.gpu.as_mut().and_then(|gpu| gpu.draw(layout, dim, frame));
+        if self.session.is_some() {
+            self.frame_log.redraw(Instant::now(), Redraw { uploaded_pixels, upload, present });
         }
         // While the dialog is shown the window is exactly the dialog, like mstsc's connection dialog.
         if let Some(size) = dialog_size.filter(|_| self.form.is_some()) {

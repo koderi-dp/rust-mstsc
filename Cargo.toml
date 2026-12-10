@@ -8,16 +8,16 @@ license = "MIT"
 
 [workspace.dependencies]
 # rustls backend (aws-lc-rs): ARM64 Windows builds need clang-cl on PATH (see docs/reference.md).
-ironrdp-client = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "8802edecf64c12e10f16d8190e6117f2d107ff3d", features = ["rustls", "clipboard", "sound", "udp"] }
-ironrdp-input = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "8802edecf64c12e10f16d8190e6117f2d107ff3d" }
-ironrdp-connector = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "8802edecf64c12e10f16d8190e6117f2d107ff3d" }
-ironrdp-session = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "8802edecf64c12e10f16d8190e6117f2d107ff3d" }
-ironrdp-pdu = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "8802edecf64c12e10f16d8190e6117f2d107ff3d" }
-ironrdp-graphics = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "8802edecf64c12e10f16d8190e6117f2d107ff3d" }
-ironrdp-tls = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "8802edecf64c12e10f16d8190e6117f2d107ff3d" }
-ironrdp-cliprdr = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "8802edecf64c12e10f16d8190e6117f2d107ff3d" }
-ironrdp-cliprdr-native = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "8802edecf64c12e10f16d8190e6117f2d107ff3d" }
-ironrdp-server = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "8802edecf64c12e10f16d8190e6117f2d107ff3d", default-features = false }
+ironrdp-client = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "1305c1f376ea352b7e01b32caf7e7d4c7c177e4f", features = ["rustls", "clipboard", "sound", "udp"] }
+ironrdp-input = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "1305c1f376ea352b7e01b32caf7e7d4c7c177e4f" }
+ironrdp-connector = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "1305c1f376ea352b7e01b32caf7e7d4c7c177e4f" }
+ironrdp-session = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "1305c1f376ea352b7e01b32caf7e7d4c7c177e4f" }
+ironrdp-pdu = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "1305c1f376ea352b7e01b32caf7e7d4c7c177e4f" }
+ironrdp-graphics = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "1305c1f376ea352b7e01b32caf7e7d4c7c177e4f" }
+ironrdp-tls = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "1305c1f376ea352b7e01b32caf7e7d4c7c177e4f" }
+ironrdp-cliprdr = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "1305c1f376ea352b7e01b32caf7e7d4c7c177e4f" }
+ironrdp-cliprdr-native = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "1305c1f376ea352b7e01b32caf7e7d4c7c177e4f" }
+ironrdp-server = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "1305c1f376ea352b7e01b32caf7e7d4c7c177e4f", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
 tokio-util = "0.7"
 tracing = "0.1"

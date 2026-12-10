@@ -1,6 +1,7 @@
 mod clipboard;
 mod engine;
 mod framebuffer;
+pub mod frame_stats;
 mod input;
 mod link;
 mod network;

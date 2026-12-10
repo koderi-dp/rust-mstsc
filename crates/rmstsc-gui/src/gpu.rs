@@ -1,6 +1,7 @@
 //! The window's wgpu surface and the desktop renderer.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use rmstsc_render::{DirtyRect, Layout, Renderer};
@@ -48,6 +49,13 @@ impl Gpu {
             config.present_mode = wgpu::PresentMode::Mailbox;
         }
         surface.configure(&device, &config);
+        tracing::debug!(
+            target: rmstsc_session::frame_stats::FRAMES_TARGET,
+            backend = ?info.backend,
+            present_mode = ?config.present_mode,
+            format = ?config.format,
+            "window surface"
+        );
         let renderer = Renderer::new(&device, config.format);
         let egui = egui_wgpu::Renderer::new(&device, config.format, egui_wgpu::RendererOptions::default());
         Ok(Self { egui, surface, device, queue, config, renderer })
@@ -73,20 +81,19 @@ impl Gpu {
     }
 
     /// Uploads what changed in the framebuffer to the desktop texture.
-    /// Uploads what changed since the last frame; `true` when there was anything.
-    pub fn upload(&mut self, framebuffer: &SharedFramebuffer) -> bool {
+    /// Uploads what changed since the last frame; the number of pixels written, `None` when
+    /// nothing changed.
+    pub fn upload(&mut self, framebuffer: &SharedFramebuffer) -> Option<u64> {
         let (device, queue, renderer) = (&self.device, &self.queue, &mut self.renderer);
-        framebuffer
-            .take_dirty(|s| {
+        framebuffer.take_dirty(|s| {
             let dirty = DirtyRect {
                 x: u32::from(s.dirty.x),
                 y: u32::from(s.dirty.y),
                 width: u32::from(s.dirty.width),
                 height: u32::from(s.dirty.height),
             };
-            renderer.upload(device, queue, s.width, s.height, s.pixels, dirty);
-            })
-            .is_some()
+            renderer.upload(device, queue, s.width, s.height, s.pixels, dirty)
+        })
     }
 
     /// The device's largest texture side, for egui's font atlas.
@@ -95,17 +102,19 @@ impl Gpu {
     }
 
     /// Draws a frame: the desktop with `layout`, then the egui overlay on top. Skips the frame when
-    /// the surface is unavailable right now.
-    pub fn draw(&mut self, layout: Layout, dim: f32, ui: UiFrame) {
+    /// the surface is unavailable right now. Returns the time from acquiring the surface texture
+    /// through presenting it, `None` for a skipped frame.
+    pub fn draw(&mut self, layout: Layout, dim: f32, ui: UiFrame) -> Option<Duration> {
+        let started = Instant::now();
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame) | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
             wgpu::CurrentSurfaceTexture::Outdated => {
                 self.surface.configure(&self.device, &self.config);
-                return;
+                return None;
             }
             other => {
                 tracing::debug!(?other, "skipping a frame");
-                return;
+                return None;
             }
         };
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -142,5 +151,6 @@ impl Gpu {
             self.egui.free_texture(id);
         }
         self.queue.present(frame);
+        Some(started.elapsed())
     }
 }

@@ -48,6 +48,9 @@ pub struct Args {
     /// The highest RDP-UDP protocol version to offer with --udp (1, 2 or 3; default 2).
     #[arg(long, value_name = "1|2|3", requires = "udp", value_parser = clap::value_parser!(u8).range(1..=3))]
     pub udp_version: Option<u8>,
+    /// Ask the server for H.264 (as mstsc does). Experimental: the picture has not been checked yet.
+    #[arg(long)]
+    pub h264: bool,
 }
 
 pub fn target_from(args: &Args, password: String) -> Target {
@@ -74,5 +77,6 @@ pub fn target_from(args: &Args, password: String) -> Target {
             Some(2) => UdpOffer::V2,
             Some(_) => UdpOffer::V3,
         }),
+        h264: args.h264,
     }
 }

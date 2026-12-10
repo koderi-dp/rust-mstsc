@@ -102,6 +102,20 @@ async fn asking_for_udp_does_no_harm_when_the_server_offers_none() {
 }
 
 #[tokio::test]
+async fn asking_for_h264_does_no_harm_when_the_server_sends_none() {
+    limit(async {
+        // The test server sends its picture as plain bitmaps, not through the graphics pipeline,
+        // so this checks only that advertising mstsc's graphics sets does not break a session.
+        let mut r = rig_with("pass", |t| t.h264 = true).await;
+        wait_for(&mut r.rx, |e| matches!(e, SessionEvent::Connected)).await;
+        wait_for(&mut r.rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+        r.close.cancel();
+        assert_eq!(r.task.await.unwrap(), StopReason::UserClosed);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn recovers_after_connection_is_killed() {
     limit(async {
         let mut r = rig("pass").await;

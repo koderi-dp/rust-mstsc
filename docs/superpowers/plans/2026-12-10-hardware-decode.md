@@ -1,0 +1,193 @@
+# Plan 3: Hardware decode
+
+> **Status: started (2026-12-10).** Task 1 is done: the client keeps up, the server sends 32
+> frames per second and no H.264. Task 2 found both causes (a host setting, and a capability flag
+> IronRDP does not send). Tasks 3 to 6 are an outline.
+
+**Goal (the user's, 2026-12-10):** 60 frames per second with GPU decode, and a 3 to 5 ms round
+trip, against the test VM. mstsc on the same machine and host: 38 FPS, AVC decoded on the GPU,
+3 ms over UDP.
+
+**Where we are:** about 5 frames per second while dragging a window (plan 2 check, 1280 x 800).
+H.264 is decoded by Microsoft's decoder without a D3D device, so on the CPU.
+
+## What the code does today (read 2026-12-10, fork commit `8802edec`)
+
+The server confirms graphics capability 10.7 with AVC420 and AVC444, so it sends H.264. One
+picture then takes this path, all on the CPU:
+
+| # | Step | Where |
+|---|---|---|
+| 1 | Decode: `CLSID_MSH264DecoderMFT`, no D3D manager, `MF_LOW_LATENCY` set. The session loop waits for it | `ironrdp-egfx-native/src/media_foundation.rs` |
+| 2 | Copy the whole NV12 picture out of the sample | same, `sample_bytes` |
+| 3 | Split NV12 into Y, U, V planes, newly allocated each frame | same, `nv12_to_yuv420` |
+| 4 | YUV to RGBA per region, one pixel at a time (AVC444: view merge first) | `ironrdp-egfx/src/decode.rs`, `avc444.rs` |
+| 5 | Copy into the surface canvas | `ironrdp-egfx/src/client/compositor.rs` |
+| 6 | Copy out of the canvas at EndFrame | same, `materialize` |
+| 7 | Copy into the session framebuffer | `ironrdp-session` `DecodedImage::apply_rgba32` |
+| 8 | Repack RGBA to `0x00RRGGBB` words, one new buffer per damage region | `ironrdp-client/src/rdp.rs` `pack_desktop_update` |
+| 9 | Copy into our `SharedFramebuffer` under a mutex | `rmstsc-session/src/framebuffer.rs` |
+| 10 | `write_texture` of the bounding box of everything dirty | `rmstsc-render/src/renderer.rs` |
+
+Other facts that matter:
+
+- The frame acknowledgement goes out when IronRDP has processed EndFrame, before the picture
+  reaches us. It reports no queue depth. The embedder cannot influence it.
+- No layer between the decoder and the application can carry a GPU texture: every type is an
+  owned CPU buffer, and `ironrdp-client` hard-codes its graphics handler. Replacing the decoder
+  alone cannot give a texture at the wgpu end.
+- Nothing measures decode time. The window's "Frame rate" counts our redraws, and the headless
+  `frames` counts damage-region events, so neither is the server's frame rate.
+- A 1280 x 720 picture is 3.7 MB as RGBA. Ten copies of that do not explain 5 frames per second
+  on this CPU, so something else is likely involved (decoder latency, the 1 s decode wait,
+  pacing by acknowledgements, dropped `FrameReady` events). Task 1 is there to find out.
+
+## Task 1: Measure before changing anything
+
+- [x] Fork commit `e00a841d`: one debug line per graphics frame (`Frame done`: codecs, H.264
+  bytes, decode, convert and total time, regions), and one when the decoder is created.
+- [x] Here: `--log-graphics` also raises `rmstsc_frames`, which reports once a second what the
+  session loop applied, what was dropped, and what the window uploaded and presented.
+- [x] Measured against the test VM with `testufo.com` running in the session (release build,
+  1280 x 720, 20 to 25 s, 2026-12-10):
+
+  | | Headless | Window |
+  |---|---|---|
+  | Frames from the server | 32 per second, steady | 32 per second, steady |
+  | Codecs in those frames | ClearCodec, RemoteFX Progressive, cache and surface copies | the same |
+  | H.264 | none (0 bytes) | none |
+  | Time in IronRDP per frame | 0.6 ms median, 1.0 ms at p90 | 3.5 ms median, 4.2 ms at p90 |
+  | Copy into our framebuffer | about 1 ms per second in total | not separately read |
+  | Texture upload | | 0.3 ms per frame, 0.7 ms at most |
+  | Present | | under 1 ms per frame once running; Vulkan, Mailbox |
+  | Frames shown | | 32 to 35 per second: every frame the server sent |
+
+  **Result: the client is not the limit.** It shows every frame the server sends and spends
+  under 5 ms on each. The server sends 32 frames per second (testufo in the VM reports the same
+  32) and no H.264 at all, although it confirmed AVC420 and AVC444. To mstsc the same server
+  sends AVC at 38 frames per second (user's screenshot).
+- [ ] Not explained: in the window run the server sent almost nothing for about 5 s shortly
+  after connecting (0 to 6 frames per second), then ran steadily. Not seen headless.
+- [ ] Not measured: larger sizes than 1280 x 720; the 5 frames per second seen while dragging a
+  window in plan 2 (a debug build then, release now); `wgpu` picks Vulkan on this machine, not
+  DirectX 12, which matters for task 4.
+
+## Task 2: Get the server to send what it sends to mstsc
+
+Hardware decode cannot help while no H.264 arrives, so this comes first.
+
+- [x] Frame rate: the host's default was the cap. The user set `DWMFRAMEINTERVAL` = 15
+  (`HKLM\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations`) on the VM and
+  restarted it (2026-12-10). Same measurement afterwards, 1280 x 720, release build:
+
+  | | Headless | Window |
+  |---|---|---|
+  | Frames from the server | 67 per second | 65 per second |
+  | Time in IronRDP per frame | 1.7 ms median, 3.6 ms at p90 | 2.6 ms median, 3.9 ms at p90 |
+  | Uploads and presents | | 70 to 96 per second; upload 0.2 ms, present under 0.5 ms each |
+  | H.264 | none | none |
+
+  So at this size the client shows 60 frames per second and more without H.264 and without the
+  GPU decoding anything. Not checked: larger sizes, full-screen video, what the eye sees
+  (stutter, tearing); the numbers are counts from the log.
+- [ ] Not explained: one window run, started right after a headless session ended, received 26
+  frames in its first second and then nothing for 23 s. The next run was normal. The 5 s gap in
+  the first measurement may be the same thing.
+- [x] Codec: found (2026-12-10). The host sends H.264 when the client sets the
+  `AVC_THIN_CLIENT` flag (0x40) in its graphics capability sets (versions 10.3 and later).
+  IronRDP never sets it. Tried with a throwaway build that changed only the advertised sets,
+  headless, 1280 x 720, 12 s each, testufo running:
+
+  | Advertised | Server confirmed | Codecs received |
+  |---|---|---|
+  | as IronRDP does (small cache) | 10.7 | ClearCodec, Progressive |
+  | without the small-cache flag | 10.7 | ClearCodec, Progressive |
+  | only 8.1 with AVC420 | 8.0 | ClearCodec, Progressive |
+  | only 10.0 | 10.0 | ClearCodec, Progressive |
+  | 10.3 to 10.7 with `AVC_THIN_CLIENT` | 10.7 | AVC444v2 for every frame |
+
+  Also without effect: `--udp`, 1920 x 1080, a 70 s session.
+  With the flag: 63 frames per second, 2.7 kB of H.264 per frame at the median, decode 1.5 ms
+  median and 2.7 ms at p90 (Microsoft's decoder on the CPU), conversion 0.1 ms, 1.7 ms in total.
+- [x] mstsc sets the same flag (the user's static analysis of `mstscax.dll` 10.0.26100,
+  SHA-256 `18b3aa9c…ccce`, 2026-12-10). Its capability builder sets `AVC_THINCLIENT` (0x40)
+  when H.264 is enabled for the session and `AVC_DISABLE` (0x20) when it is not, per version
+  where the version's descriptor allows the flag. Reported as allowed for 10.6, 10.7 and two
+  versions beyond the public specification, 11.1 (`0x000B0101`) and 11.2 (`0x000B0200`); mstsc
+  knows twelve versions in all. Its flag names also include `HEVC_ENABLE` (0x400),
+  `WATERMARK_DISABLE` (0x200) and `SCP_DISABLE` (0x100).
+  In a default session with H.264 on, mstsc advertises eight sets in one message (same
+  analysis, read from the builder's loop and the per-version masks):
+
+  | Version | Flags |
+  |---|---|
+  | 8.0, 8.1, 10.0, 10.2 | `0x02` (small cache) |
+  | 10.3 | `0x40` (AVC thin client) |
+  | 10.4, 10.5, 10.6 | `0x42` (small cache, AVC thin client) |
+
+  It skips 10.1, 10.7, 11.1 and 11.2, so 10.6 is the highest it offers. It never sets the 8.1
+  `AVC420_ENABLED` bit. With H.264 off, `0x40` becomes `0x20` (AVC disabled).
+- [ ] Not checked: the picture itself. IronRDP's AVC444 path carries a note that pairing the two
+  views is untested, so colours and sharpness need a look in the window before this is a default.
+- [x] Fork commit `1305c1f3`: `ConfigBuilder::with_graphics_capabilities` lets the embedder
+  supply the sets; without it nothing changes. Here: `--h264` in both clients advertises
+  mstsc's eight sets. Off by default until the picture has been looked at.
+- [x] Measured at the laptop's screen size, 2880 x 1800, headless, release build, 15 s each,
+  testufo running (2026-12-10):
+
+  | | Without `--h264` | With `--h264` |
+  |---|---|---|
+  | Server confirmed | 10.7 | 10.6, thin client |
+  | Codecs | ClearCodec, Progressive | AVC444v2, every frame |
+  | Frames from the server | 70 per second | 63 per second |
+  | Received in 15 s | 15.1 MB | 2.5 MB |
+  | Decode per frame | (not separately timed) | 6.6 ms median, 7.6 ms at p90, on the CPU |
+  | Conversion per frame | | 0.3 ms |
+  | Total in IronRDP per frame | 1.6 ms median, 3.2 ms at p90 | 7.0 ms median, 8.1 ms at p90 |
+  | Frame notifications dropped | about 240 per second | none |
+
+  H.264 needs a sixth of the bandwidth and costs about 7 ms of CPU per frame at this size,
+  which is 40% of one core at 63 frames per second and inside the 16 ms a frame may take. This
+  7 ms is what hardware decode (task 3) can remove.
+- [ ] Not done: the window at full screen (upload and present at 2880 x 1800), and the look at
+  the picture with `--h264`.
+
+## Task 3: Hardware decode, picture still read back
+
+- [ ] Fork: the Media Foundation decoder gets a D3D11 device (`D3D11_CREATE_DEVICE_VIDEO_SUPPORT`)
+  through an `IMFDXGIDeviceManager` and `MFT_MESSAGE_SET_D3D_MANAGER`. Falls back to today's
+  path when any of that fails.
+- [ ] Measure again. If 60 frames per second is reached here at the user's resolution, tasks 4
+  and 5 become optional (decision 2).
+
+## Task 4: Picture stays on the GPU
+
+The decoder's NV12 texture is shared into wgpu's DirectX 12 device
+(`create_texture_from_hal`), converted in a WGSL shader with mstsc's BT.709 full-range constants
+(doc 03, 2.1), and composed there. Needs a fork change that lets the embedder receive graphics
+commands instead of finished pixels, because surface-to-surface copies and the bitmap cache read
+pixels that H.264 produced. This is the large piece of the plan.
+
+## Task 5: AVC444 merge in a shader, optional deblock
+
+Doc 03, 2.2 and 2.3. Until then AVC444 stays on the CPU path or is not advertised.
+
+## Task 6: Fallbacks and device loss
+
+Hardware decode with shader conversion, else software decode. Recreate the device after
+`DXGI_ERROR_DEVICE_REMOVED` without dropping the session.
+
+## Task 7: Verification and docs
+
+NVIDIA and Intel machines are not available here; the Snapdragon laptop is. Linux (VA-API or
+Vulkan Video) and macOS follow the Windows work and are not part of this plan's first pass.
+
+## Decisions
+
+1. **Measure first.** Done; it moved the first problem to the server side (task 2).
+2. **How far to go on the GPU.** Task 3 keeps IronRDP's structure and costs one read-back per
+   frame. Task 4 is mstsc's design and the roadmap's "zero-copy", and means carrying a larger
+   change in our fork. The user (2026-12-10): a fork change is fine if it is pluggable, so task 4
+   is designed as an interface the embedder implements, not as a rewrite inside IronRDP.
+3. **AVC444.** While only the CPU can merge the views, it may be cheaper to negotiate AVC420
+   only. The embedder cannot restrict that today. Proposed: decide from task 1's numbers.

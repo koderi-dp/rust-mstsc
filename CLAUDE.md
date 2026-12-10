@@ -65,9 +65,10 @@ just e2e     # end-to-end reconnect tests (host architecture only)
   connection crates is not audited for secrets. `--log-graphics` raises only
   `ironrdp_egfx` to debug.
 - IronRDP comes from our fork `koderi-dp/Iron-rdp`, pinned to commit
-  `8802edecf64c12e10f16d8190e6117f2d107ff3d` (branch `rmstsc/tcp-stream-hook`:
+  `1305c1f376ea352b7e01b32caf7e7d4c7c177e4f` (branch `rmstsc/tcp-stream-hook`:
   upstream `5f0c63d7db4e93ec759afaef003a968358e7eec2` plus our changes, since
-  2026-12-10: the TCP stream hook and the disconnect code). Never depend on a branch; moving the pin or the upstream base
+  2026-12-10: the TCP stream hook, the disconnect code, per-frame timing
+  in the graphics client, and embedder-chosen graphics capability sets). Never depend on a branch; moving the pin or the upstream base
   is a deliberate task. A change to IronRDP is made in a clone of the fork,
   tested there, pushed, and then pinned here. Keep each change small enough
   to propose upstream.
@@ -141,10 +142,13 @@ audio playback, file copy, image from remote to local, AltGr typing, no stuck
 Alt after switching away.
 
 Plan 4 (transport resilience,
-`docs/superpowers/plans/2026-12-10-transport-resilience.md`) is implemented on
-branch `feat/transport-resilience` (2026-12-10); not merged. Still to check by
+`docs/superpowers/plans/2026-12-10-transport-resilience.md`) is merged into
+`master` (2026-12-10). Still to check by
 hand: reconnect time after a 75 s Wi-Fi drop, time to notice a network cut on
 the server side (idle and while typing), the NETWORK rows of the info panel.
 Left open on purpose: UDP is opt-in (`--udp`, see the plan's task 5), no
-"TCP + UDP" indicator, connect timeouts unchanged. Next: plan 3 (hardware
-decode).
+"TCP + UDP" indicator, connect timeouts unchanged.
+
+Plan 3 (hardware decode) is in progress on branch `feat/hardware-decode`.
+The goal to judge it by: 60 frames per second with GPU decode and a 3 to 5 ms
+round trip against the test VM.
