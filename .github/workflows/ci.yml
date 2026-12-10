@@ -1,10 +1,12 @@
 name: CI
 
-# Kept lean on purpose: this is a private repository with a limited Actions minutes budget, and
-# Windows runners cost more than Linux ones. Each job builds the workspace as few times as possible.
+# Kept lean on purpose: each job builds the workspace as few times as possible. Runs for pull
+# requests and for pushes to master only, so a branch without a pull request costs nothing and a
+# branch with one runs once per push. To test a branch, open a (draft) pull request or start the
+# workflow by hand.
 on:
   push:
-    branches: ["**"]
+    branches: [master]
     paths-ignore:
       - "**.md"
       - "docs/**"
