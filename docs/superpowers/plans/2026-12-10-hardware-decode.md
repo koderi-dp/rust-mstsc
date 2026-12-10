@@ -75,10 +75,23 @@ Other facts that matter:
 
 Hardware decode cannot help while no H.264 arrives, so this comes first.
 
-- [ ] Frame rate: a Windows RDP host sends about 30 frames per second unless told otherwise
-  (the `DWMFRAMEINTERVAL` registry value under `Terminal Server\WinStations`, 15 for 60 per
-  second). That is a setting on the VM, so the user's to change. To check: whether it explains
-  32, and why mstsc reads 38.
+- [x] Frame rate: the host's default was the cap. The user set `DWMFRAMEINTERVAL` = 15
+  (`HKLM\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations`) on the VM and
+  restarted it (2026-12-10). Same measurement afterwards, 1280 x 720, release build:
+
+  | | Headless | Window |
+  |---|---|---|
+  | Frames from the server | 67 per second | 65 per second |
+  | Time in IronRDP per frame | 1.7 ms median, 3.6 ms at p90 | 2.6 ms median, 3.9 ms at p90 |
+  | Uploads and presents | | 70 to 96 per second; upload 0.2 ms, present under 0.5 ms each |
+  | H.264 | none | none |
+
+  So at this size the client shows 60 frames per second and more without H.264 and without the
+  GPU decoding anything. Not checked: larger sizes, full-screen video, what the eye sees
+  (stutter, tearing); the numbers are counts from the log.
+- [ ] Not explained: one window run, started right after a headless session ended, received 26
+  frames in its first second and then nothing for 23 s. The next run was normal. The 5 s gap in
+  the first measurement may be the same thing.
 - [ ] Codec: find what makes the host choose AVC for mstsc and Progressive for us. Candidates:
   capability flags of the sets we advertise, the connection type and performance flags in the
   Client Info PDU, the bandwidth the server measured, colour depth, a host policy. A capture of
