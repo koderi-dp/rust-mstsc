@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use rmstsc_session::{Secret, Target, UdpOffer};
+use rmstsc_session::{H264Decode, Secret, Target, UdpOffer};
 
 /// The password is deliberately not an option: it is read from `RMSTSC_PASSWORD`.
 #[derive(clap::Parser, Debug)]
@@ -51,6 +51,10 @@ pub struct Args {
     /// Ask the server for H.264 (as mstsc does). Experimental: the picture has not been checked yet.
     #[arg(long)]
     pub h264: bool,
+    /// Decode H.264 on the GPU. Experimental: the picture is copied back to memory, which is slower
+    /// than CPU decode for desktop content (measured 2026-12-10).
+    #[arg(long)]
+    pub gpu_decode: bool,
 }
 
 pub fn target_from(args: &Args, password: String) -> Target {
@@ -78,5 +82,6 @@ pub fn target_from(args: &Args, password: String) -> Target {
             Some(_) => UdpOffer::V3,
         }),
         h264: args.h264,
+        decode: if args.gpu_decode { H264Decode::Gpu } else { H264Decode::Cpu },
     }
 }

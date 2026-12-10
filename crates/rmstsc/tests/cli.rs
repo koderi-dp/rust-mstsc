@@ -7,7 +7,7 @@ use clap::Parser;
 use rmstsc::args::{Args, target_from};
 use rmstsc::metrics::Metrics;
 use rmstsc_resilience::StopReason;
-use rmstsc_session::{LinkStats, SessionEvent, UdpOffer};
+use rmstsc_session::{H264Decode, LinkStats, SessionEvent, UdpOffer};
 
 fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
@@ -178,6 +178,15 @@ fn h264_is_off_by_default_and_h264_turns_it_on() {
     assert!(!target_from(&args, "p".into()).h264);
     let args = Args::try_parse_from(["rmstsc", "h", "--user", "u", "--h264"]).unwrap();
     assert!(target_from(&args, "p".into()).h264);
+}
+
+#[test]
+fn h264_decodes_on_the_cpu_by_default_and_gpu_decode_moves_it_to_the_gpu() {
+    let args = Args::try_parse_from(["rmstsc", "h", "--user", "u"]).unwrap();
+    assert_eq!(target_from(&args, "p".into()).decode, H264Decode::Cpu);
+    let args = Args::try_parse_from(["rmstsc", "h", "--user", "u", "--gpu-decode"]).unwrap();
+    assert_eq!(target_from(&args, "p".into()).decode, H264Decode::Gpu);
+    assert!(Args::try_parse_from(["rmstsc", "h", "--user", "u", "--cpu-decode"]).is_err());
 }
 
 #[test]

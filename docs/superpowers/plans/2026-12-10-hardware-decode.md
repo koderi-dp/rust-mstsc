@@ -149,16 +149,50 @@ Hardware decode cannot help while no H.264 arrives, so this comes first.
   H.264 needs a sixth of the bandwidth and costs about 7 ms of CPU per frame at this size,
   which is 40% of one core at 63 frames per second and inside the 16 ms a frame may take. This
   7 ms is what hardware decode (task 3) can remove.
-- [ ] Not done: the window at full screen (upload and present at 2880 x 1800), and the look at
-  the picture with `--h264`.
+- [x] The user looked at the window with `--h264` at 2880 x 1800 (2026-12-10, 140 s): picture
+  otherwise fine; visible "waves" running top to bottom when content changes, which the user has
+  also seen in mstsc. Taken to be the server's refinement in strips, not checked further.
+  mstsc smooths the unrefined state with its QP-driven deblock shader (doc 03, 2.3), which we
+  do not have (task 5). In that run: AVC444v2 only, decode 6.6 ms median on the CPU, upload
+  about 0.9 ms, present about 3 ms, 80 to 89 frames per second while testufo was visible, no
+  warnings.
+- [ ] Not explained: stretches of 10 to 18 s without any frame in that run; the user did not
+  report a frozen picture, so possibly just a still screen.
 
 ## Task 3: Hardware decode, picture still read back
 
-- [ ] Fork: the Media Foundation decoder gets a D3D11 device (`D3D11_CREATE_DEVICE_VIDEO_SUPPORT`)
-  through an `IMFDXGIDeviceManager` and `MFT_MESSAGE_SET_D3D_MANAGER`. Falls back to today's
-  path when any of that fails.
-- [ ] Measure again. If 60 frames per second is reached here at the user's resolution, tasks 4
-  and 5 become optional (decision 2).
+- [x] Fork commit `2e8b9e82`: the Media Foundation decoder takes a D3D11 device
+  (`D3D11_CREATE_DEVICE_VIDEO_SUPPORT`) through an `IMFDXGIDeviceManager` when the embedder asks
+  (`MediaFoundationOptions { hardware: HardwareDecode::Auto }`), reads each picture back with
+  `IMF2DBuffer2::Lock2DSize`, and builds a CPU decoder instead when any setup step fails. The
+  default for other embedders is unchanged (CPU).
+- [x] Tested on the Snapdragon laptop's GPU: pictures are bit-exact with the CPU decoder's
+  (maximum difference 0 in the visible area, 12 access units each at 1920 x 1080 and
+  1366 x 768), and each access unit returns its own picture. Limit: the test streams are
+  baseline profile, which never reorders frames.
+- [x] Here: `Target.decode` (`Cpu` by default, `Gpu`), `--gpu-decode` in both clients.
+- [x] Measured against the test VM (2026-12-10; 2880 x 1800, headless, release build, AVC444v2,
+  testufo visible, 63 frames per second, two runs of 15 s and about 930 frames each):
+
+  | | GPU decode | CPU decode |
+  |---|---|---|
+  | Decode per frame, median | 12.0 ms, 12.0 ms | 6.3 ms, 6.3 ms |
+  | Decode per frame, p90 | 13.1 ms, 12.8 ms | 7.0 ms, 7.0 ms |
+  | Total in IronRDP per frame, median | 12.5 ms | 6.7 ms |
+
+  **With read-back the GPU path is about twice as slow as the CPU here**, so the CPU is the
+  default and the GPU is opt-in. An earlier run with a nearly still screen gave the same
+  figures. Likely reasons, not separated: an AVC444 frame is two pictures, so two round trips
+  to the GPU and two read-backs per frame; and the wait for the GPU dominates (the copy itself
+  is about 0.2 ms). The agent's synthetic runs at the same size: desktop-like content GPU 8 to
+  10 ms against CPU about 10 ms; heavy content (every frame changes, 40 Mbit/s) GPU 8 to 11 ms
+  against CPU 22 ms.
+- [ ] Not done: a measurement with heavy content from a real host (full-screen video), where
+  the synthetic runs say the GPU wins. Device loss is reported as an error and not recovered
+  (task 6).
+
+Task 3 by itself does not make the client faster. It is the decoder half of task 4, where the
+picture is not read back.
 
 ## Task 4: Picture stays on the GPU
 
@@ -168,9 +202,11 @@ The decoder's NV12 texture is shared into wgpu's DirectX 12 device
 commands instead of finished pixels, because surface-to-surface copies and the bitmap cache read
 pixels that H.264 produced. This is the large piece of the plan.
 
-## Task 5: AVC444 merge in a shader, optional deblock
+## Task 5: AVC444 merge in a shader, and mstsc's deblock filter
 
-Doc 03, 2.2 and 2.3. Until then AVC444 stays on the CPU path or is not advertised.
+Doc 03, 2.2 and 2.3. The deblock filter is wanted, not optional (the user, 2026-12-10, after
+seeing the refinement waves). It needs the per-region QP values from the AVC420 metablock, which
+IronRDP parses but does not hand on. Until then AVC444 stays on the CPU path or is not advertised.
 
 ## Task 6: Fallbacks and device loss
 
