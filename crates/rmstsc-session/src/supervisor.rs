@@ -1,11 +1,14 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use rmstsc_resilience::{Decision, ReconnectController, SessionEnd, StopReason};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::engine::{Engine, EngineEvent, Frame, offer_frame};
+use crate::engine::{Engine, EngineEvent, offer_frame};
+use crate::input::{InputSource, SessionInput, input_channel};
+use crate::pointer::PointerEvent;
 
 /// IronRDP adds its own fixed one-second delay after we answer a reconnect prompt.
 const IRONRDP_OWN_DELAY: Duration = Duration::from_secs(1);
@@ -13,25 +16,62 @@ const IRONRDP_OWN_DELAY: Duration = Duration::from_secs(1);
 const MAX_COOKIE_ATTEMPTS: u32 = 1;
 /// How long to wait for an engine to acknowledge a close request.
 const CLOSE_GRACE: Duration = Duration::from_secs(5);
+/// Input queued for one engine run.
+const RUN_INPUT_CAPACITY: usize = 64;
 
 #[derive(Clone, Debug)]
 pub enum SessionEvent {
     /// attempt 0 = first connect
     Connecting { attempt: u32 },
+    /// Sent right before every `Connected`: the new connection has no keys or buttons held, so the
+    /// window must clear its own input state before sending more input.
+    InputReset,
     Connected,
     Reconnecting { attempt: u32, delay: Duration },
-    Frame(Frame),
+    /// The framebuffer changed; read it with `SharedFramebuffer::take_dirty`. Notifications are
+    /// dropped when the consumer is slow, which loses nothing.
+    FrameReady,
+    /// The server changed or moved the pointer. Shape changes are never dropped; positions may be.
+    Pointer(PointerEvent),
     Stopped(StopReason),
+}
+
+/// Ends the current wait before a reconnect attempt, so the next attempt starts at once (the
+/// reconnect card's "Try now"). A trigger while nothing is waiting is not remembered. Cloneable.
+#[derive(Clone, Debug, Default)]
+pub struct RetryNow(Arc<Notify>);
+
+impl RetryNow {
+    pub fn trigger(&self) {
+        self.0.notify_waiters();
+    }
 }
 
 pub struct Supervisor<E: Engine> {
     engine: E,
     controller: ReconnectController,
+    input: InputSource,
+    retry_now: RetryNow,
 }
 
 impl<E: Engine> Supervisor<E> {
     pub fn new(engine: E, controller: ReconnectController) -> Self {
-        Self { engine, controller }
+        // Without `with_input` there is no input: the sender is dropped at once.
+        let (_, input) = input_channel(1);
+        Self { engine, controller, input, retry_now: RetryNow::default() }
+    }
+
+    /// A handle that cuts short the wait before the next reconnect attempt.
+    pub fn retry_now(&self) -> RetryNow {
+        self.retry_now.clone()
+    }
+
+    /// Takes the window's input. It is forwarded to the current connection only while one is up;
+    /// input that arrives while connecting, backing off or answering a reconnect prompt is discarded.
+    #[must_use]
+    pub fn with_input(mut self, input: InputSource) -> Self {
+        self.input = input;
+        self
     }
 
     /// Runs until a stop decision. Always sends `Stopped` last.
@@ -42,6 +82,8 @@ impl<E: Engine> Supervisor<E> {
     }
 
     async fn run_inner(&mut self, out: &mpsc::Sender<SessionEvent>, close: &CancellationToken) -> StopReason {
+        let Self { engine, controller, input, retry_now } = self;
+        let input = &mut input.0;
         let mut attempt = 0u32;
         loop {
             if close.is_cancelled() {
@@ -49,8 +91,11 @@ impl<E: Engine> Supervisor<E> {
             }
             drop(out.send(SessionEvent::Connecting { attempt }).await);
             let (tx, mut rx) = mpsc::channel(64);
+            let (run_input, run_input_rx) = mpsc::channel::<SessionInput>(RUN_INPUT_CAPACITY);
             let run_close = close.child_token();
-            let handle = self.engine.start(tx, run_close.clone());
+            let handle = engine.start(tx, run_input_rx, run_close.clone());
+            // Whether a connection is up right now; input is forwarded only then.
+            let mut connected = false;
 
             // Drive one engine run until it ends or we decide to stop.
             let end = loop {
@@ -63,19 +108,40 @@ impl<E: Engine> Supervisor<E> {
                         return StopReason::UserClosed;
                     }
                     ev = rx.recv() => ev,
+                    Some(item) = input.recv() => {
+                        if connected {
+                            // Never wait: a full queue means the engine is stuck, and dropped
+                            // input is harmless because the window keeps its own key state.
+                            drop(run_input.try_send(item));
+                        }
+                        continue;
+                    }
                 };
                 match event {
                     None => break SessionEnd::TransportLost,
                     Some(EngineEvent::Ended(end)) => break end,
                     Some(EngineEvent::Connected | EngineEvent::Reconnected) => {
-                        self.controller.on_connected(now());
+                        // Drop whatever was queued while no connection was up.
+                        while input.try_recv().is_ok() {}
+                        controller.on_connected(now());
+                        drop(out.send(SessionEvent::InputReset).await);
                         drop(out.send(SessionEvent::Connected).await);
+                        connected = true;
                     }
-                    Some(EngineEvent::Frame(f)) => {
+                    Some(EngineEvent::Pointer(pointer)) => {
+                        if pointer.is_droppable() {
+                            offer_frame(out, SessionEvent::Pointer(pointer));
+                        } else {
+                            drop(out.send(SessionEvent::Pointer(pointer)).await);
+                        }
+                    }
+                    Some(EngineEvent::FrameReady) => {
                         // Droppable: never let a slow consumer delay control events.
-                        offer_frame(out, SessionEvent::Frame(f));
+                        offer_frame(out, SessionEvent::FrameReady);
                     }
                     Some(EngineEvent::ReconnectPrompt { attempt, respond }) => {
+                        // The link is down until the engine reports `Reconnected`.
+                        connected = false;
                         // IronRDP prompts again after every failed cookie reconnect and hides why it
                         // failed. A second prompt means the cookie did not work (possibly a wrong
                         // password, where more tries risk an account lockout). Declining makes IronRDP
@@ -84,7 +150,7 @@ impl<E: Engine> Supervisor<E> {
                             let _ = respond.send(false);
                             continue;
                         }
-                        match self.controller.on_end(SessionEnd::TransportLost, now(), fastrand::f64()) {
+                        match controller.on_end(SessionEnd::TransportLost, now(), fastrand::f64()) {
                             Decision::RetryAfter { attempt, delay } => {
                                 drop(out.send(SessionEvent::Reconnecting { attempt, delay }).await);
                                 let wait = delay.saturating_sub(IRONRDP_OWN_DELAY);
@@ -96,6 +162,7 @@ impl<E: Engine> Supervisor<E> {
                                         return StopReason::UserClosed;
                                     }
                                     () = tokio::time::sleep(wait) => {}
+                                    () = retry_now.0.notified() => {}
                                 }
                                 let _ = respond.send(true);
                             }
@@ -109,7 +176,7 @@ impl<E: Engine> Supervisor<E> {
                 }
             };
 
-            match self.controller.on_end(end, now(), fastrand::f64()) {
+            match controller.on_end(end, now(), fastrand::f64()) {
                 Decision::Stop(r) => return r,
                 Decision::RetryAfter { attempt: next, delay } => {
                     drop(out.send(SessionEvent::Reconnecting { attempt: next, delay }).await);
@@ -117,6 +184,7 @@ impl<E: Engine> Supervisor<E> {
                         biased;
                         () = close.cancelled() => return StopReason::UserClosed,
                         () = tokio::time::sleep(delay) => {}
+                        () = retry_now.0.notified() => {}
                     }
                     attempt = next;
                 }

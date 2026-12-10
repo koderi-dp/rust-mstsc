@@ -49,7 +49,7 @@ the client:
 
 - Window and input: `winit`. Rendering: `wgpu` (DirectX 12 on Windows, Vulkan
   on Linux, Metal on macOS) with WGSL shaders. Connection dialog and settings:
-  `egui` on the same renderer. Clipboard `arboard`, audio `cpal`.
+  `egui` on the same renderer. Clipboard through IronRDP's native backends (`WinClipboard` on Windows), audio through IronRDP's `cpal` playback.
 - Raw Direct3D 11 presentation was considered and rejected: it would suit a
   Windows-only client, but not a portable one.
 - Hardware decode is per platform behind one decoder interface: Media
@@ -95,9 +95,20 @@ how:
 Direction for plan 7, to be decided when the plan is written:
 
 - Build on QUIC (`quinn`) rather than a new UDP protocol: unreliable datagrams (RFC 9221) for
-  video frames, reliable streams for input, clipboard and control.
+  video frames, reliable streams for input, clipboard, files and control.
+- One stream per channel (input, clipboard, files, control). QUIC delivers in order only within a
+  stream (RFC 9000), so a lost packet holds up only its own stream: a large paste or file must not
+  delay a keystroke.
+- A frame spans many datagrams. A datagram must fit in one packet (`quinn`'s
+  `Connection::max_datagram_size`: path-MTU dependent, at least "a little over a kilobyte"), and a
+  compressed desktop frame is tens of kilobytes or more. Losing one piece breaks the frame, so the
+  design needs forward error correction (as Moonlight uses) or the encoder refreshing the damaged
+  area; text must end sharp.
+- Suggestion, not decided: audio as datagrams too, as Sunshine and Moonlight send it (RTP over
+  UDP with error correction); late sound is useless, so resending it does not help.
 - Connection migration: a QUIC connection survives a changed IP address or network (Wi-Fi to
-  Ethernet, a new DHCP lease) without a reconnect. On the real host a 75 s Wi-Fi drop cost a 64 s
+  Ethernet, a new DHCP lease) without a reconnect. Only the client can move (RFC 9000), which fits:
+  the laptop changes networks, the server stays put. On the real host a 75 s Wi-Fi drop cost a 64 s
   outage and a full reconnect (`verification.md`); with migration the session pauses and resumes.
 - Feed the congestion controller's estimate to the server's encoder as the target bitrate; drop
   frames that are already stale instead of queueing them.
@@ -118,6 +129,13 @@ separate client mode without RDP's sessions, clipboard and drives, and is not pl
   0.x and their APIs change. Each upgrade is a deliberate task.
 - Plan 3 depends on a trait change in IronRDP. If upstream declines it we
   carry a fork.
+- Live resize depends on an IronRDP change too. When the server has no Display
+  Control channel, IronRDP answers a resize request with a full reconnect at the
+  new size, and it does not report whether the channel is up. Against the test
+  VM (no Display Control; mstsc caps its window at the session size there) this
+  dropped the session on every resize and could land on the lock screen. Until
+  IronRDP reports Display Control readiness or lets the embedder turn the
+  reconnect fallback off, the window scales only (decided 2026-12-10).
 - Plan 1 has run and passed on Snapdragon X2 Elite hardware (see
   `verification.md`). The Media Foundation decoders there accept a D3D11
   device; no frame has yet been decoded on the GPU.

@@ -99,6 +99,55 @@ certificate.
   waited out a 12 s backoff. Network-change detection would retry as soon as
   the network is back.
 
+## Plan 2: windowed client on Windows ARM64 (2026-12-10)
+
+Snapdragon X2 Elite laptop, Windows 11 ARM64, display at 175%. Branch `feat/windowed-client`,
+Rust 1.100.1, egui 0.38, wgpu 30 (Vulkan on the Adreno X2-90). Server: the test VM (`nuck10.lan`,
+Windows 11, self-signed certificate pinned with `--cert-sha256`).
+
+- `just check` (x64 and ARM64, clippy), `just test` (178 tests) and `just e2e` (13 tests) pass
+  locally. CI passes on Windows x64, Windows ARM64 and Linux x64.
+- `cargo build --release -p rmstsc-gui`: native ARM64 (PE machine `0xAA64`), 25.8 MB.
+
+Checklist from the plan (Task 10). "Scripted" means driven by injected input and checked from
+logs or the foreground window; "by hand" means the user did it.
+
+| # | Check | Result |
+|---|---|---|
+| 1 | Connects; picture correct | Pass. Colours and the pointer shapes are right; 2880 x 1800 at 175% in full screen |
+| 2 | Typing | Pass for letters and digits (VM search box). AltGr characters, arrows, Home/End and Delete not checked separately |
+| 3 | Mouse | Pass: move, left click, drag. Right and middle click, double click and wheel not checked separately |
+| 4 | Window size and scaling | Pass by hand: native 1:1 with scrollbars, the window cannot grow past the session, Ctrl+Alt+S switches smart sizing, `--fullscreen` uses the monitor's resolution; no reconnect from any of it |
+| 5 | Full screen toggle; DPI change between monitors | Toggle passes. No second monitor, so the DPI change is not checked |
+| 6 | Clipboard | Pass: text local to remote and remote to local, an image local to remote. Image remote to local and file copy not checked |
+| 7 | Audio | Not checked (needs someone listening). The audio channel is on by default |
+| 8 | System keys | Pass by hand in full screen: the Windows key and Alt+Tab act on the VM only. Scripted in a normal window: the Windows key opens the local Start menu |
+| 9 | No stuck Alt after switching away with the mouse | Not checked |
+| 10 | Wi-Fi drop | Pass (60 s drop): the reconnect card appeared, the window stayed responsive, and the session returned 5.8 s after Wi-Fi came back |
+| 11 | Close the window | Pass: the process exits 0.1 s after the close request, exit code 0 |
+| 12 | Remember password | Pass: stored only after a successful login, and reused on the next start. Removing the entry by unticking not checked |
+
+Measurements:
+
+- Idle connection dialog: 0.3% GPU, 16 ms CPU in 6 s. Before the fix in `50c9e1a` it drew about
+  460 frames per second (each redraw requested the next through egui).
+- Connected in full screen with the connection-info panel open (one redraw a second): 0.2% GPU,
+  16 ms CPU in 6 s.
+- The test VM sent no network auto-detect measurements (round-trip time, bandwidth) in three
+  sessions of 60 to 90 s, with connection type LAN and with auto-detect. The panel's round-trip
+  and speed rows wait for plan 4 (our own socket).
+
+Findings worth keeping:
+
+- System keys needed two things beyond a low-level keyboard hook. winit registers the process for
+  raw keyboard input by default, and with that the hook was not called reliably while our window
+  was in front; `listen_device_events(DeviceEvents::Never)` fixes it. And the hook is installed
+  again whenever capture starts, because Windows asks the newest hook first (mstsc does the same;
+  seen by decompiling `mstscax.dll` on an x64 machine).
+- Like mstsc, the clipboard ignores local changes made while the session window is active.
+- The Windows clipboard backend must be created on the window's thread, and its messages must
+  go straight to the session: a paste blocks that thread until the data arrives.
+
 ## Hardware inventory
 
 For plans 2, 3 and 8. Reported only; no code uses it yet.

@@ -5,6 +5,7 @@
 use core::num::{NonZeroU16, NonZeroUsize};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use anyhow::Context as _;
 use sha2::Digest as _;
@@ -22,6 +23,8 @@ pub struct TestServer {
     pub addr: SocketAddr,
     /// SHA-256 over the DER bytes of the server's (self-signed) leaf certificate.
     pub cert_sha256: [u8; 32],
+    /// Keyboard input the server received, as (scancode, pressed).
+    pub keys: Arc<Mutex<Vec<(u8, bool)>>>,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
@@ -34,10 +37,19 @@ impl Drop for TestServer {
 struct Handler {
     /// After the first full frame the desktop never changes, so the server sends nothing more.
     static_desktop: bool,
+    keys: Arc<Mutex<Vec<(u8, bool)>>>,
 }
 
 impl RdpServerInputHandler for Handler {
-    fn keyboard(&mut self, _event: ironrdp_server::KeyboardEvent) {}
+    fn keyboard(&mut self, event: ironrdp_server::KeyboardEvent) {
+        use ironrdp_server::KeyboardEvent as K;
+        let key = match event {
+            K::Pressed { code, .. } => (code, true),
+            K::Released { code, .. } => (code, false),
+            _ => return,
+        };
+        self.keys.lock().unwrap().push(key);
+    }
     fn mouse(&mut self, _event: ironrdp_server::MouseEvent) {}
 }
 
@@ -141,6 +153,8 @@ async fn spawn_server(tls_only: bool, cookie: bool, static_desktop: bool) -> any
     // `RdpServer::run` is not `Send`, so the server lives on its own thread (as in IronRDP's example,
     // which uses a current-thread runtime).
     let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let keys = Arc::new(Mutex::new(Vec::new()));
+    let server_keys = keys.clone();
     std::thread::Builder::new().name("rmstsc-test-server".into()).spawn(move || {
         let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
             return;
@@ -149,8 +163,8 @@ async fn spawn_server(tls_only: bool, cookie: bool, static_desktop: bool) -> any
             let builder = RdpServer::builder().with_addr(addr);
             let builder = if tls_only { builder.with_tls(acceptor) } else { builder.with_hybrid(acceptor, pub_key) };
             let mut server = builder
-                .with_input_handler(Handler { static_desktop })
-                .with_display_handler(Handler { static_desktop })
+                .with_input_handler(Handler { static_desktop, keys: server_keys.clone() })
+                .with_display_handler(Handler { static_desktop, keys: server_keys })
                 .with_cliprdr_factory(None)
                 .with_sound_factory(None)
                 .with_auto_reconnect_cookie(cookie.then_some(ServerAutoReconnect { logon_id: 7, random_bits: [0x5A; 16] }))
@@ -168,7 +182,7 @@ async fn spawn_server(tls_only: bool, cookie: bool, static_desktop: bool) -> any
     })?;
     // Give the server a moment to bind.
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    Ok(TestServer { addr, cert_sha256, shutdown: Some(shutdown) })
+    Ok(TestServer { addr, cert_sha256, keys, shutdown: Some(shutdown) })
 }
 
 pub fn target(addr: SocketAddr, password: &str) -> Target {
@@ -185,5 +199,8 @@ pub fn target(addr: SocketAddr, password: &str) -> Target {
         allow_tls_only: false,
         pinned_cert_sha256: None,
         silence_timeout: None,
+        scale_factor: None,
+        sound: false,
+        clipboard: None,
     }
 }

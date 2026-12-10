@@ -1,0 +1,165 @@
+//! Windowed RDP client (plan 2). Without a host, user and password the connection dialog opens;
+//! the password comes from the dialog, a password saved with "Remember password", or (for scripted
+//! runs) the `RMSTSC_PASSWORD` environment variable. It is never a command-line option.
+
+mod app;
+mod dialog;
+mod gpu;
+mod icon;
+mod icons;
+mod remember;
+mod resize;
+mod scrollbar;
+mod session;
+mod stats;
+mod status;
+mod style;
+mod ui;
+
+use std::process::ExitCode;
+
+use clap::Parser;
+use rmstsc_render::ScaleMode;
+use rmstsc_resilience::StopReason;
+use rmstsc_session::Secret;
+use winit::event_loop::EventLoop;
+
+/// The password is deliberately not an option.
+#[derive(clap::Parser, Debug)]
+#[command(name = "rmstsc-gui", about = "Windowed RDP client")]
+pub struct Args {
+    /// The computer to connect to; without it the connection dialog opens.
+    host: Option<String>,
+    #[arg(long, default_value_t = 3389)]
+    port: u16,
+    #[arg(long)]
+    user: Option<String>,
+    #[arg(long)]
+    domain: Option<String>,
+    /// Initial window width in physical pixels; the remote desktop follows the window.
+    #[arg(long, default_value_t = 1280)]
+    width: u16,
+    /// Initial window height in physical pixels.
+    #[arg(long, default_value_t = 800)]
+    height: u16,
+    /// How the desktop is shown: native (1:1, like mstsc without smart sizing; default), fit (smart
+    /// sizing) or stretch. Ctrl+Alt+S switches between native and fit while connected.
+    #[arg(long, value_enum, default_value_t = Scale::Native)]
+    scale: Scale,
+    /// Start fullscreen; the session gets the monitor's resolution instead of --width/--height.
+    #[arg(long)]
+    fullscreen: bool,
+    /// Trust the server certificate with this SHA-256 fingerprint (see the README).
+    #[arg(long, value_name = "HEX", value_parser = rmstsc_session::parse_sha256_hex, conflicts_with = "insecure_accept_any_certificate")]
+    cert_sha256: Option<[u8; 32]>,
+    /// Do NOT validate the server certificate. Exposes the password to a man-in-the-middle.
+    #[arg(long)]
+    insecure_accept_any_certificate: bool,
+    /// Also offer plain TLS security (no NLA).
+    #[arg(long)]
+    allow_tls_only: bool,
+    /// Log the graphics pipeline at debug level (see the README).
+    #[arg(long)]
+    log_graphics: bool,
+    /// Do not play the session's audio here (it is played here by default, as in mstsc).
+    #[arg(long)]
+    no_sound: bool,
+    /// Do not share the clipboard with the session (shared by default, as in mstsc).
+    #[arg(long)]
+    no_clipboard: bool,
+}
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum Scale {
+    Fit,
+    Stretch,
+    Native,
+}
+
+impl From<Scale> for ScaleMode {
+    fn from(s: Scale) -> Self {
+        match s {
+            Scale::Fit => ScaleMode::Fit,
+            Scale::Stretch => ScaleMode::Stretch,
+            Scale::Native => ScaleMode::Native,
+        }
+    }
+}
+
+/// Same exit codes as the headless client (README).
+fn exit_code(reason: StopReason) -> u8 {
+    match reason {
+        StopReason::UserClosed => 0,
+        StopReason::AuthFailed => 2,
+        StopReason::NegotiationFailed | StopReason::ConnectRejected => 3,
+        StopReason::ServerClosed => 4,
+        StopReason::AttemptsExhausted | StopReason::OutageTooLong => 5,
+    }
+}
+
+fn main() -> ExitCode {
+    let args = Args::parse();
+    // Optional: lets scripted runs connect without the dialog.
+    let env_password = std::env::var("RMSTSC_PASSWORD").ok().map(Secret::new);
+    {
+        use tracing_subscriber::layer::SubscriberExt;
+        use tracing_subscriber::util::SubscriberInitExt;
+        tracing_subscriber::registry()
+            .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+            .with(rmstsc::logging::log_filter(args.log_graphics))
+            .init();
+    }
+    let event_loop = match EventLoop::<session::UserEvent>::with_user_event().build() {
+        Ok(event_loop) => event_loop,
+        Err(e) => {
+            eprintln!("error: cannot start the window system: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    // winit registers the process for raw keyboard and mouse input (device events) by default. We
+    // use none of them, and while a raw-keyboard process is in front Windows does not call
+    // low-level keyboard hooks reliably, so the system-key capture would miss the Windows key and
+    // Alt+Tab. mstsc registers raw input for the mouse only.
+    event_loop.listen_device_events(winit::event_loop::DeviceEvents::Never);
+    let settings = app::Settings {
+        host: args.host,
+        port: args.port,
+        user: args.user,
+        domain: args.domain,
+        size: (args.width, args.height),
+        fullscreen: args.fullscreen,
+        scale: args.scale.into(),
+        pinned_cert_sha256: args.cert_sha256,
+        accept_invalid_certificate: args.insecure_accept_any_certificate,
+        allow_tls_only: args.allow_tls_only,
+        sound: !args.no_sound,
+        clipboard: !args.no_clipboard,
+        env_password,
+    };
+    let mut app = app::App::new(settings, event_loop.create_proxy());
+    if let Err(e) = event_loop.run_app(&mut app) {
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
+    }
+    if let Some(e) = app.failed {
+        eprintln!("error: {e:#}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::from(app.stopped.map_or(0, exit_code))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use clap::Parser as _;
+
+    use super::Args;
+
+    #[test]
+    fn sound_and_clipboard_are_on_by_default_in_the_gui_args() {
+        let args = Args::try_parse_from(["rmstsc-gui"]).unwrap();
+        assert!(!args.no_sound && !args.no_clipboard);
+        let args = Args::try_parse_from(["rmstsc-gui", "--no-sound", "--no-clipboard"]).unwrap();
+        assert!(args.no_sound && args.no_clipboard);
+    }
+}

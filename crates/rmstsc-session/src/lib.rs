@@ -1,8 +1,16 @@
+mod clipboard;
 mod engine;
+mod framebuffer;
+mod input;
+mod pointer;
 mod supervisor;
 
-pub use engine::{Engine, EngineEvent, Frame};
-pub use supervisor::{SessionEvent, Supervisor};
+pub use clipboard::ClipboardFactory;
+pub use engine::{Engine, EngineEvent};
+pub use framebuffer::{FrameSnapshot, Rect, SharedFramebuffer};
+pub use input::{InputHandle, InputSource, SessionInput, input_channel};
+pub use pointer::{PointerEvent, PointerShape};
+pub use supervisor::{RetryNow, SessionEvent, Supervisor};
 mod ironrdp_engine;
 mod pinning;
 

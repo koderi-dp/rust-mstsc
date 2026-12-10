@@ -3,9 +3,10 @@ use std::fmt;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use ironrdp_client::config::{Config, ConfigBuilder, Destination};
+use ironrdp_client::config::{ClipboardType, Config, ConfigBuilder, Destination};
 use ironrdp_client::output_channel::output_channel;
-use ironrdp_client::rdp::{AutoReconnectDecision, RdpClient, RdpOutputEvent};
+use ironrdp_client::rdp::{AutoReconnectDecision, DesktopUpdate, RdpClient, RdpInputEvent, RdpOutputEvent};
+use ironrdp_pdu::geometry::InclusiveRectangle;
 use ironrdp_connector::{ConnectorError, ConnectorErrorKind};
 use ironrdp_tls::CertificateValidation;
 use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
@@ -19,7 +20,11 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
-use crate::engine::{Engine, EngineEvent, Frame, offer_frame};
+use crate::clipboard::ClipboardFactory;
+use crate::engine::{Engine, EngineEvent, offer_frame};
+use crate::framebuffer::SharedFramebuffer;
+use crate::input::SessionInput;
+use crate::pointer::{PointerEvent, PointerShape};
 
 /// IronRDP's own cookie-reconnect budget; our supervisor applies the real policy
 /// on every prompt, so this only bounds IronRDP's internal counter.
@@ -39,6 +44,34 @@ const CLIENT_DIR: &str = r"C:\Windows\System32\mstscax.dll";
 const FALLBACK_CLIENT_NAME: &str = "rmstsc";
 /// The client name field of the protocol holds 15 characters plus a terminator.
 const CLIENT_NAME_MAX_CHARS: usize = 15;
+
+/// The device scale factor for a desktop scale factor: the protocol allows only 100, 140 and 180
+/// ([MS-RDPBCGR] 2.2.1.3.2). Windows picks the nearest step the same way.
+pub(crate) fn device_scale_factor(desktop_scale: u32) -> u32 {
+    match desktop_scale {
+        0..=124 => 100,
+        125..=159 => 140,
+        _ => 180,
+    }
+}
+
+/// The platform reported to the server, from `std::env::consts::OS`.
+fn platform_type(os: &str) -> MajorPlatformType {
+    match os {
+        "windows" => MajorPlatformType::WINDOWS,
+        "macos" => MajorPlatformType::OSX,
+        "ios" => MajorPlatformType::IOS,
+        "android" => MajorPlatformType::ANDROID,
+        "linux" | "freebsd" | "netbsd" | "openbsd" | "dragonfly" | "solaris" | "illumos" => MajorPlatformType::UNIX,
+        _ => MajorPlatformType::UNSPECIFIED,
+    }
+}
+
+/// This computer's name: `COMPUTERNAME` where it is set (Windows, the name mstsc sends), otherwise
+/// the host name (Linux, macOS).
+fn computer_name(computer_name_env: Option<String>, host_name: Option<String>) -> Option<String> {
+    computer_name_env.filter(|name| !name.trim().is_empty()).or(host_name)
+}
 
 /// The client name sent to the server: the computer name (as mstsc does), shortened to fit the field.
 fn client_name_from(computer_name: Option<String>) -> String {
@@ -102,11 +135,22 @@ pub struct Target {
     /// echo), so no probe can tell the two cases apart. Set it only for links that really drop silently.
     /// The connecting phase always has its own fixed timeout.
     pub silence_timeout: Option<Duration>,
+    /// The local display's scale in percent (175 for 175%), sent at connect so the server draws text
+    /// and controls at the same size, as mstsc does. `None` sends nothing (the server uses 100%).
+    pub scale_factor: Option<u32>,
+    /// Play the session's audio on this computer (RDPSND).
+    pub sound: bool,
+    /// Share the clipboard with the server through this backend; `None` turns clipboard
+    /// redirection off.
+    pub clipboard: Option<ClipboardFactory>,
 }
 
 pub struct IronRdpEngine {
     config: Config,
+    clipboard: Option<ClipboardFactory>,
     silence_timeout: Option<Duration>,
+    /// Shared with the window and kept across engine runs, so the picture survives reconnects.
+    framebuffer: SharedFramebuffer,
 }
 
 impl IronRdpEngine {
@@ -137,14 +181,23 @@ impl IronRdpEngine {
             .with_desktop_height(target.height)
             .with_client_build(CLIENT_BUILD)
             .with_client_dir(CLIENT_DIR)
-            .with_platform(MajorPlatformType::WINDOWS)
-            .with_client_name(client_name_from(std::env::var("COMPUTERNAME").ok()))
+            .with_platform(platform_type(std::env::consts::OS))
+            .with_client_name(client_name_from(computer_name(
+                std::env::var("COMPUTERNAME").ok(),
+                gethostname::gethostname().into_string().ok(),
+            )))
             .with_graphics_pipeline(true)
             // Periodic synthetic input makes a dead TCP link fail on write instead of idling forever.
             .with_input_keepalive_interval(KEEPALIVE_INTERVAL)
-            .with_tcp_connect_attempt_timeout(TCP_CONNECT_TIMEOUT);
+            .with_tcp_connect_attempt_timeout(TCP_CONNECT_TIMEOUT)
+            .with_sound(target.sound)
+            .with_clipboard(if target.clipboard.is_some() { ClipboardType::Enable } else { ClipboardType::Disable });
         if let Some(domain) = &target.domain {
             builder = builder.with_domain(domain.clone());
+        }
+        if let Some(scale) = target.scale_factor {
+            let scale = scale.clamp(100, 500);
+            builder = builder.with_desktop_scale_factor(scale).with_device_scale_factor(device_scale_factor(scale));
         }
         // IronRDP runs strict validation first and consults the callback only when that fails, and a
         // callback forces strict validation, so it is installed only when validation is not disabled.
@@ -152,7 +205,18 @@ impl IronRdpEngine {
         if validation == CertificateValidation::Strict {
             builder = builder.with_certificate_validation_callback(crate::pinning::validation_callback(target.pinned_cert_sha256));
         }
-        Ok(Self { config: builder.build()?, silence_timeout: target.silence_timeout })
+        Ok(Self {
+            config: builder.build()?,
+            clipboard: target.clipboard.clone(),
+            silence_timeout: target.silence_timeout,
+            framebuffer: SharedFramebuffer::new(),
+        })
+    }
+
+    /// The framebuffer every engine run draws into. Clone it before handing the engine to the
+    /// supervisor; `SessionEvent::FrameReady` says when to read it.
+    pub fn framebuffer(&self) -> SharedFramebuffer {
+        self.framebuffer.clone()
     }
 }
 
@@ -288,9 +352,16 @@ pub(crate) fn classify_termination(result: &Result<GracefulDisconnectReason, imp
 }
 
 impl Engine for IronRdpEngine {
-    fn start(&self, events: mpsc::Sender<EngineEvent>, close: CancellationToken) -> JoinHandle<()> {
+    fn start(
+        &self,
+        events: mpsc::Sender<EngineEvent>,
+        input: mpsc::Receiver<SessionInput>,
+        close: CancellationToken,
+    ) -> JoinHandle<()> {
         let config = self.config.clone();
         let silence_timeout = self.silence_timeout;
+        let framebuffer = self.framebuffer.clone();
+        let clipboard = self.clipboard.clone();
         let (done_tx, done_rx) = oneshot::channel::<()>();
         // `RdpClient::run` is not `Send`, so each run lives on its own thread with a
         // current-thread runtime and a `LocalSet`.
@@ -299,7 +370,7 @@ impl Engine for IronRdpEngine {
             match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                 Ok(rt) => {
                     let local = tokio::task::LocalSet::new();
-                    local.block_on(&rt, drive(config, silence_timeout, thread_events, close));
+                    local.block_on(&rt, drive(config, clipboard, silence_timeout, framebuffer, thread_events, input, close));
                 }
                 Err(e) => {
                     tracing::error!("cannot build runtime for IronRDP engine: {e}");
@@ -326,7 +397,9 @@ pub(crate) enum Action {
     Ignore,
     Connected,
     Reconnected,
-    Frame(Frame),
+    /// A changed part of the remote desktop, to apply to the framebuffer.
+    Update(DesktopUpdate),
+    Pointer(PointerEvent),
     /// IronRDP asks whether to resume with the reconnect cookie; `response` carries our answer back.
     Prompt { attempt: u32, response: oneshot::Sender<AutoReconnectDecision> },
     /// The engine run is over.
@@ -338,9 +411,26 @@ pub(crate) fn map_output_event(event: RdpOutputEvent) -> Action {
     match event {
         RdpOutputEvent::Connected => Action::Connected,
         RdpOutputEvent::AutoReconnected => Action::Reconnected,
+        // The client is built with desktop updates, so full images should not come; if one does, it
+        // is an update covering the whole desktop.
         RdpOutputEvent::Image { buffer, width, height } => {
-            Action::Frame(Frame { width: width.get(), height: height.get(), pixels: buffer })
+            let whole = InclusiveRectangle { left: 0, top: 0, right: width.get() - 1, bottom: height.get() - 1 };
+            match DesktopUpdate::new(buffer, width, height, whole) {
+                Some(update) => Action::Update(update),
+                None => Action::Ignore,
+            }
         }
+        RdpOutputEvent::DesktopUpdate(update) => Action::Update(update),
+        RdpOutputEvent::PointerDefault => Action::Pointer(PointerEvent::Default),
+        RdpOutputEvent::PointerHidden => Action::Pointer(PointerEvent::Hidden),
+        RdpOutputEvent::PointerPosition { x, y } => Action::Pointer(PointerEvent::Position { x, y }),
+        RdpOutputEvent::PointerBitmap(pointer) => Action::Pointer(PointerEvent::Shape(PointerShape {
+            width: pointer.width,
+            height: pointer.height,
+            hotspot_x: pointer.hotspot_x,
+            hotspot_y: pointer.hotspot_y,
+            rgba: pointer.bitmap_data.as_slice().into(),
+        })),
         RdpOutputEvent::AutoReconnecting { response, attempt, .. } => Action::Prompt { attempt, response },
         RdpOutputEvent::LogonError(info) => {
             // Only the type is logged; the notification data can contain user details.
@@ -368,11 +458,37 @@ pub(crate) fn map_output_event(event: RdpOutputEvent) -> Action {
     }
 }
 
-/// Runs one IronRDP client to completion, translating its output events.
+/// Translates one input item for IronRDP.
+pub(crate) fn map_input(input: SessionInput) -> RdpInputEvent {
+    match input {
+        SessionInput::FastPath(events) => RdpInputEvent::FastPath(events),
+        SessionInput::Clipboard(message) => RdpInputEvent::Clipboard(message),
+        SessionInput::Resize { width, height, scale_factor } => {
+            RdpInputEvent::Resize { width, height, scale_factor, physical_size: None }
+        }
+    }
+}
+
+/// Runs one IronRDP client to completion, translating its output events and forwarding input.
 /// Must be called inside a `LocalSet`.
-async fn drive(config: Config, silence_timeout: Option<Duration>, events: mpsc::Sender<EngineEvent>, close: CancellationToken) {
+async fn drive(
+    config: Config,
+    clipboard: Option<ClipboardFactory>,
+    silence_timeout: Option<Duration>,
+    framebuffer: SharedFramebuffer,
+    events: mpsc::Sender<EngineEvent>,
+    mut input_rx: mpsc::Receiver<SessionInput>,
+    close: CancellationToken,
+) {
     let (out_tx, mut out_rx) = output_channel(64);
-    let client = RdpClient::new(config, out_tx).with_auto_reconnect(IRONRDP_RECONNECT_ATTEMPTS);
+    // Desktop updates carry only the changed region, which the framebuffer accumulates; full-image
+    // events would copy the whole desktop for every change.
+    let mut client = RdpClient::new(config, out_tx)
+        .with_auto_reconnect(IRONRDP_RECONNECT_ATTEMPTS)
+        .with_desktop_updates();
+    if let Some(clipboard) = clipboard {
+        client = client.with_cliprdr_backend_factory(Box::new(clipboard));
+    }
     let input = client.input_sender();
     let run = tokio::task::spawn_local(client.run());
     let mut close_sent = false;
@@ -391,6 +507,13 @@ async fn drive(config: Config, silence_timeout: Option<Duration>, events: mpsc::
             () = close.cancelled(), if !close_sent => {
                 input.request_close();
                 close_sent = true;
+                continue;
+            }
+            Some(item) = input_rx.recv(), if !close_sent => {
+                // Input is not a sign of life from the server, so the deadline is left alone.
+                if input.try_send(map_input(item)).is_err() {
+                    tracing::debug!("IronRDP input queue full or closed; input dropped");
+                }
                 continue;
             }
             Some(()) = answered_rx.recv() => {
@@ -432,14 +555,24 @@ async fn drive(config: Config, silence_timeout: Option<Duration>, events: mpsc::
                 Some(EngineEvent::Connected)
             }
             Action::Reconnected => Some(EngineEvent::Reconnected),
-            Action::Frame(frame) => {
-                // Droppable: control events must never queue behind frames.
-                offer_frame(&events, EngineEvent::Frame(frame));
+            Action::Update(update) => {
+                // Never dropped: the framebuffer keeps every region. Only the notification is
+                // droppable, so control events never queue behind frames.
+                framebuffer.apply(&update);
+                offer_frame(&events, EngineEvent::FrameReady);
                 if events.is_closed() {
                     run.abort();
                     return;
                 }
                 None
+            }
+            Action::Pointer(pointer) => {
+                if pointer.is_droppable() {
+                    offer_frame(&events, EngineEvent::Pointer(pointer));
+                    None
+                } else {
+                    Some(EngineEvent::Pointer(pointer))
+                }
             }
             Action::Prompt { attempt, response } => {
                 let (tx, rx) = oneshot::channel();
@@ -474,6 +607,7 @@ async fn drive(config: Config, silence_timeout: Option<Duration>, events: mpsc::
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use ironrdp_cliprdr::backend::ClipboardMessage;
 
     #[test] fn secret_is_redacted() {
         let s = Secret::new("hunter2".into());
@@ -481,8 +615,23 @@ mod tests {
         assert_eq!(s.expose(), "hunter2");
         let t = Target { host: "h".into(), port: 3389, username: "u".into(), domain: None,
                          password: s, width: 800, height: 600,
-                         accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, silence_timeout: None };
+                         accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, silence_timeout: None, scale_factor: None,
+                         sound: false, clipboard: None };
         assert!(!format!("{t:?}").contains("hunter2"));
+    }
+    #[test] fn input_is_mapped_to_ironrdp_events() {
+        let resize = map_input(SessionInput::Resize { width: 1920, height: 1080, scale_factor: 150 });
+        assert!(matches!(
+            resize,
+            RdpInputEvent::Resize { width: 1920, height: 1080, scale_factor: 150, physical_size: None }
+        ));
+        let mut db = ironrdp_input::Database::new();
+        let events = db.apply([ironrdp_input::Operation::KeyPressed(ironrdp_input::Scancode::from_u8(false, 0x1E))]);
+        let expected = events.clone();
+        let RdpInputEvent::FastPath(sent) = map_input(SessionInput::FastPath(events)) else {
+            panic!("fast-path input must stay fast-path input");
+        };
+        assert_eq!(sent, expected);
     }
     #[test] fn connect_errors_are_classified() {
         use ironrdp_connector::ConnectorErrorKind as K;
@@ -515,13 +664,68 @@ mod tests {
     #[test] fn engine_builds_from_a_target() {
         let t = Target { host: "127.0.0.1".into(), port: 3389, username: "u".into(), domain: None,
                          password: Secret::new("p".into()), width: 800, height: 600,
-                         accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, silence_timeout: None };
+                         accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, silence_timeout: None, scale_factor: None,
+                         sound: false, clipboard: None };
         assert!(IronRdpEngine::new(&t).is_ok());
     }
     fn secure_target() -> Target {
         Target { host: "h".into(), port: 3389, username: "u".into(), domain: None,
                  password: Secret::new("p".into()), width: 800, height: 600,
-                 accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, silence_timeout: None }
+                 accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, silence_timeout: None, scale_factor: None,
+                         sound: false, clipboard: None }
+    }
+    #[test] fn no_scale_factor_is_sent_by_default() {
+        let e = IronRdpEngine::new(&secure_target()).unwrap();
+        assert_eq!(e.config.connector().desktop_scale_factor, 0);
+        assert_eq!(e.config.connector().device_scale_factor, None);
+    }
+    #[test] fn scale_factor_is_sent_when_given() {
+        // A 175% display, as on the Snapdragon laptop: Windows on the server then draws at 175%.
+        let mut t = secure_target();
+        t.scale_factor = Some(175);
+        let e = IronRdpEngine::new(&t).unwrap();
+        assert_eq!(e.config.connector().desktop_scale_factor, 175);
+        assert_eq!(e.config.connector().device_scale_factor, Some(180));
+    }
+    #[test] fn device_scale_factor_follows_the_windows_steps() {
+        // The protocol allows only 100, 140 and 180 ([MS-RDPBCGR] 2.2.1.3.2).
+        for (desktop, device) in [(100, 100), (124, 100), (125, 140), (150, 140), (159, 140), (160, 180), (300, 180)] {
+            assert_eq!(device_scale_factor(desktop), device, "{desktop}%");
+        }
+    }
+    /// A factory that is never asked for a backend (configuration tests do not connect).
+    #[derive(Debug)]
+    struct UnusedClipboard;
+    impl ironrdp_cliprdr::backend::CliprdrBackendFactory for UnusedClipboard {
+        fn build_cliprdr_backend(&self) -> Box<dyn ironrdp_cliprdr::backend::CliprdrBackend> {
+            unreachable!("configuration tests never connect")
+        }
+    }
+    #[test] fn engine_enables_sound_only_when_asked() {
+        let off = IronRdpEngine::new(&secure_target()).unwrap();
+        assert!(!off.config.channels().sound);
+        assert_ne!(off.config.connector().audio_playback_mode, Some(ironrdp_connector::AudioPlaybackMode::Client));
+        let mut t = secure_target();
+        t.sound = true;
+        let on = IronRdpEngine::new(&t).unwrap();
+        assert!(on.config.channels().sound);
+        assert_eq!(on.config.connector().audio_playback_mode, Some(ironrdp_connector::AudioPlaybackMode::Client));
+    }
+    #[test] fn engine_redirects_the_clipboard_only_with_a_factory() {
+        // Without a factory IronRDP would build its own Windows clipboard on the session thread,
+        // which pumps no window messages, so local copies would never reach the server.
+        let off = IronRdpEngine::new(&secure_target()).unwrap();
+        assert!(matches!(off.config.channels().clipboard, ClipboardType::Disable));
+        assert!(off.clipboard.is_none());
+        let mut t = secure_target();
+        t.clipboard = Some(ClipboardFactory::new(Box::new(UnusedClipboard)));
+        let on = IronRdpEngine::new(&t).unwrap();
+        assert!(matches!(on.config.channels().clipboard, ClipboardType::Enable));
+        assert!(on.clipboard.is_some());
+    }
+    #[test] fn clipboard_input_is_forwarded_to_ironrdp() {
+        let sent = map_input(SessionInput::Clipboard(ClipboardMessage::SendInitiateCopy(Vec::new())));
+        assert!(matches!(sent, RdpInputEvent::Clipboard(ClipboardMessage::SendInitiateCopy(formats)) if formats.is_empty()));
     }
     #[test] fn engine_defaults_to_strict_certificates_and_nla_only() {
         let e = IronRdpEngine::new(&secure_target()).unwrap();
@@ -592,11 +796,33 @@ mod tests {
         let benign = ev(LogonErrorNotificationType::NtStatus(0x8000_0001), D::SessionId(3));
         assert!(matches!(map_output_event(benign), Action::Ignore));
     }
+    #[test] fn pointer_events_are_mapped() {
+        use crate::pointer::PointerEvent as P;
+        assert!(matches!(map_output_event(RdpOutputEvent::PointerDefault), Action::Pointer(P::Default)));
+        assert!(matches!(map_output_event(RdpOutputEvent::PointerHidden), Action::Pointer(P::Hidden)));
+        assert!(matches!(
+            map_output_event(RdpOutputEvent::PointerPosition { x: 5, y: 7 }),
+            Action::Pointer(P::Position { x: 5, y: 7 })
+        ));
+        let decoded = ironrdp_graphics::pointer::DecodedPointer {
+            width: 2,
+            height: 1,
+            hotspot_x: 1,
+            hotspot_y: 0,
+            bitmap_data: vec![1, 2, 3, 4, 5, 6, 7, 8],
+        };
+        let Action::Pointer(P::Shape(shape)) = map_output_event(RdpOutputEvent::PointerBitmap(std::sync::Arc::new(decoded))) else {
+            panic!("a pointer bitmap must become a pointer shape");
+        };
+        assert_eq!((shape.width, shape.height, shape.hotspot_x, shape.hotspot_y), (2, 1, 1, 0));
+        assert_eq!(&*shape.rgba, [1, 2, 3, 4, 5, 6, 7, 8]);
+    }
     #[test] fn lifecycle_events_are_mapped() {
         use ironrdp_session::GracefulDisconnectReason as R;
         assert!(matches!(map_output_event(RdpOutputEvent::Connected), Action::Connected));
         assert!(matches!(map_output_event(RdpOutputEvent::AutoReconnected), Action::Reconnected));
-        assert!(matches!(map_output_event(RdpOutputEvent::PointerHidden), Action::Ignore));
+        // Pointer events reach the window (pointer_events_are_mapped); other unhandled events are ignored.
+        assert!(matches!(map_output_event(RdpOutputEvent::LoginComplete), Action::Ignore));
         let user = RdpOutputEvent::Terminated(Ok(R::UserInitiated));
         assert!(matches!(map_output_event(user), Action::End(SessionEnd::UserClosed)));
         let server = RdpOutputEvent::Terminated(Ok(R::ServerInitiated));
@@ -606,7 +832,18 @@ mod tests {
             width: core::num::NonZeroU16::new(3).unwrap(),
             height: core::num::NonZeroU16::new(2).unwrap(),
         };
-        assert!(matches!(map_output_event(image), Action::Frame(f) if (f.width, f.height, f.pixels.len()) == (3, 2, 6)));
+        assert!(matches!(
+            map_output_event(image),
+            Action::Update(u) if (u.width().get(), u.height().get(), u.buffer().len()) == (3, 2, 6)
+                && u.region() == InclusiveRectangle { left: 0, top: 0, right: 2, bottom: 1 }
+        ));
+        let region = InclusiveRectangle { left: 1, top: 0, right: 1, bottom: 1 };
+        let update = DesktopUpdate::new(vec![7, 8], core::num::NonZeroU16::new(3).unwrap(),
+                                        core::num::NonZeroU16::new(2).unwrap(), region.clone()).unwrap();
+        assert!(matches!(
+            map_output_event(RdpOutputEvent::DesktopUpdate(update)),
+            Action::Update(u) if u.region() == region && u.buffer() == [7, 8]
+        ));
         let (tx, _rx) = oneshot::channel();
         let prompt = RdpOutputEvent::AutoReconnecting { disconnect_reason: 0, attempt: 2, maximum_attempts: 20, response: tx };
         assert!(matches!(map_output_event(prompt), Action::Prompt { attempt: 2, .. }));
@@ -673,6 +910,22 @@ mod tests {
         assert_eq!(client_name_from(Some("A-VERY-LONG-COMPUTER-NAME".into())), "A-VERY-LONG-COM");
         assert_eq!(client_name_from(Some("  ".into())), "rmstsc");
         assert_eq!(client_name_from(None), "rmstsc");
+    }
+    #[test] fn the_reported_platform_follows_the_os() {
+        assert_eq!(platform_type("windows"), MajorPlatformType::WINDOWS);
+        assert_eq!(platform_type("linux"), MajorPlatformType::UNIX);
+        assert_eq!(platform_type("freebsd"), MajorPlatformType::UNIX);
+        assert_eq!(platform_type("macos"), MajorPlatformType::OSX);
+        assert_eq!(platform_type("android"), MajorPlatformType::ANDROID);
+        assert_eq!(platform_type("ios"), MajorPlatformType::IOS);
+        assert_eq!(platform_type("something-else"), MajorPlatformType::UNSPECIFIED);
+    }
+    #[test] fn the_computer_name_falls_back_to_the_host_name() {
+        // Windows sets COMPUTERNAME (the name mstsc sends); Linux and macOS do not.
+        assert_eq!(computer_name(Some("WORKSTATION-01".into()), Some("ws01.lan".into())), Some("WORKSTATION-01".into()));
+        assert_eq!(computer_name(None, Some("laptop".into())), Some("laptop".into()));
+        assert_eq!(computer_name(Some(" ".into()), Some("laptop".into())), Some("laptop".into()));
+        assert_eq!(computer_name(None, None), None);
         let e = IronRdpEngine::new(&secure_target()).unwrap();
         assert_eq!(e.config.connector().client_build, CLIENT_BUILD);
         assert_eq!(e.config.connector().client_dir, CLIENT_DIR);

@@ -1,14 +1,10 @@
 use rmstsc_resilience::SessionEnd;
+
+use crate::input::SessionInput;
+use crate::pointer::PointerEvent;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-
-#[derive(Clone, Debug)]
-pub struct Frame {
-    pub width: u16,
-    pub height: u16,
-    pub pixels: Vec<u32>,
-}
 
 #[derive(Debug)]
 pub enum EngineEvent {
@@ -18,22 +14,32 @@ pub enum EngineEvent {
     /// successful connection; a high value means the previous cookie attempts failed.
     ReconnectPrompt { attempt: u32, respond: oneshot::Sender<bool> },
     Reconnected,
-    Frame(Frame),
+    /// The engine's framebuffer changed. Carries no pixels: they are in the framebuffer, so this
+    /// notification can be dropped without losing anything.
+    FrameReady,
+    /// The server changed or moved the pointer.
+    Pointer(PointerEvent),
     /// Always the last event of one engine run.
     Ended(SessionEnd),
 }
 
 /// One call = one connection attempt (plus any cookie reconnects the engine
 /// performs itself). The task ends after sending `Ended`. Cancelling `close`
-/// must make it send `Ended(SessionEnd::UserClosed)` promptly.
+/// must make it send `Ended(SessionEnd::UserClosed)` promptly. `input` carries the
+/// window's input for this run only; the supervisor sends on it only while connected.
 pub trait Engine: Send + Sync + 'static {
-    fn start(&self, events: mpsc::Sender<EngineEvent>, close: CancellationToken) -> JoinHandle<()>;
+    fn start(
+        &self,
+        events: mpsc::Sender<EngineEvent>,
+        input: mpsc::Receiver<SessionInput>,
+        close: CancellationToken,
+    ) -> JoinHandle<()>;
 }
 
 /// Slots kept free in a channel so control events always fit even when frames flood it.
 const CONTROL_RESERVE: usize = 8;
 
-/// Offers a droppable item (a frame) without waiting. Returns `false` and drops it when the
+/// Offers a droppable item (a frame notification) without waiting. Returns `false` and drops it when the
 /// channel is nearly full or closed, so a slow consumer can never delay control events behind frames.
 pub(crate) fn offer_frame<T>(tx: &mpsc::Sender<T>, item: T) -> bool {
     tx.capacity() > CONTROL_RESERVE && tx.try_send(item).is_ok()

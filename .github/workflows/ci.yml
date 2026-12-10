@@ -1,0 +1,183 @@
+name: CI
+
+# Kept lean on purpose: this is a private repository with a limited Actions minutes budget, and
+# Windows runners cost more than Linux ones. Each job builds the workspace as few times as possible.
+on:
+  push:
+    branches: ["**"]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+  pull_request:
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+  # Run by hand from the Actions tab; also builds the release binaries.
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Keep in step with rust-toolchain.toml.
+  RUST_TOOLCHAIN: "1.100.1"
+  JUST_VERSION: "1.59.0"
+  # No debug info in CI builds: faster compiles and a smaller cache.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  # The offscreen render tests fail instead of skipping when no wgpu adapter is found.
+  RMSTSC_REQUIRE_GPU_ADAPTER: "1"
+
+jobs:
+  linux-x64:
+    # The only job that runs `just check` (check + clippy for the whole workspace): Linux minutes
+    # are the cheapest.
+    name: Linux x64 (check, clippy, test, e2e)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: System packages
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q build-essential pkg-config clang cmake \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev libxcursor-dev \
+            libxrandr-dev libxi-dev libasound2-dev libvulkan-dev mesa-vulkan-drivers libva-dev
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt
+          rustc --version
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just@${{ env.JUST_VERSION }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - run: just check
+      - run: just test
+      - run: just e2e
+
+      - name: Release build
+        if: github.ref == 'refs/heads/master' || github.event_name == 'workflow_dispatch'
+        run: cargo build --release -p rmstsc -p rmstsc-gui
+      - uses: actions/upload-artifact@v4
+        if: github.ref == 'refs/heads/master' || github.event_name == 'workflow_dispatch'
+        with:
+          name: rmstsc-linux-x64
+          path: |
+            target/release/rmstsc
+            target/release/rmstsc-gui
+
+  windows-x64:
+    # Tests only: building the tests compiles every crate, so no separate check. Clippy for the
+    # Windows-only code in rmstsc-platform (its unsafe blocks must be documented) is cheap and runs here.
+    name: Windows x64 (test, e2e, platform clippy)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy
+          rustc --version
+
+      - name: LLVM on PATH (same setup as the first passing run)
+        shell: bash
+        run: |
+          if [ -x "/c/Program Files/LLVM/bin/clang-cl.exe" ]; then
+            echo "C:\\Program Files\\LLVM\\bin" >> "$GITHUB_PATH"
+          fi
+
+      # Not taiki-e/install-action: on Windows runners it fails intermittently on a bash startup
+      # bug (actions/partner-runner-images#169). The official release zip needs only PowerShell.
+      - name: just
+        shell: pwsh
+        run: |
+          $zip = "just-$env:JUST_VERSION-x86_64-pc-windows-msvc.zip"
+          Invoke-WebRequest "https://github.com/casey/just/releases/download/$env:JUST_VERSION/$zip" -OutFile $zip
+          Expand-Archive $zip -DestinationPath "$env:RUNNER_TEMP\just"
+          "$env:RUNNER_TEMP\just" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - run: just test
+      - run: just e2e
+      - run: cargo clippy -p rmstsc-platform --all-targets -- -D warnings
+
+      - name: Release build
+        if: github.ref == 'refs/heads/master' || github.event_name == 'workflow_dispatch'
+        run: cargo build --release -p rmstsc -p rmstsc-gui
+      - uses: actions/upload-artifact@v4
+        if: github.ref == 'refs/heads/master' || github.event_name == 'workflow_dispatch'
+        with:
+          name: rmstsc-windows-x64
+          path: |
+            target/release/rmstsc.exe
+            target/release/rmstsc-gui.exe
+
+  windows-arm64:
+    # GitHub's hosted Windows ARM64 runner (available to this repository, checked 2026-12-09).
+    name: Windows ARM64 (test, e2e)
+    runs-on: windows-11-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        shell: bash
+        run: |
+          if ! command -v rustup >/dev/null; then
+            curl -sSfL -o rustup-init.exe https://static.rust-lang.org/rustup/dist/aarch64-pc-windows-msvc/rustup-init.exe
+            ./rustup-init.exe -y --profile minimal --default-toolchain none
+            echo "$USERPROFILE\\.cargo\\bin" >> "$GITHUB_PATH"
+            export PATH="$USERPROFILE/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target aarch64-pc-windows-msvc
+          rustc --version --verbose
+
+      - name: clang-cl (aws-lc-sys for ARM64)
+        shell: bash
+        run: |
+          if [ ! -x "/c/Program Files/LLVM/bin/clang-cl.exe" ]; then
+            choco install llvm -y --no-progress
+          fi
+          echo "C:\\Program Files\\LLVM\\bin" >> "$GITHUB_PATH"
+
+      # Not taiki-e/install-action: on Windows runners it fails intermittently on a bash startup
+      # bug (actions/partner-runner-images#169). The official release zip needs only PowerShell.
+      - name: just
+        shell: pwsh
+        run: |
+          $zip = "just-$env:JUST_VERSION-aarch64-pc-windows-msvc.zip"
+          Invoke-WebRequest "https://github.com/casey/just/releases/download/$env:JUST_VERSION/$zip" -OutFile $zip
+          Expand-Archive $zip -DestinationPath "$env:RUNNER_TEMP\just"
+          "$env:RUNNER_TEMP\just" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - run: just test
+      - run: just e2e
+
+      - name: Release build
+        if: github.ref == 'refs/heads/master' || github.event_name == 'workflow_dispatch'
+        run: cargo build --release -p rmstsc -p rmstsc-gui
+      - uses: actions/upload-artifact@v4
+        if: github.ref == 'refs/heads/master' || github.event_name == 'workflow_dispatch'
+        with:
+          name: rmstsc-windows-arm64
+          path: |
+            target/release/rmstsc.exe
+            target/release/rmstsc-gui.exe

@@ -7,7 +7,7 @@ use clap::Parser;
 use rmstsc::args::{Args, target_from};
 use rmstsc::metrics::Metrics;
 use rmstsc_resilience::StopReason;
-use rmstsc_session::{Frame, SessionEvent};
+use rmstsc_session::SessionEvent;
 
 fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
@@ -18,7 +18,7 @@ fn metrics_records_outage_duration() {
     let mut m = Metrics::default();
     m.record(&SessionEvent::Connecting { attempt: 0 }, ms(0));
     m.record(&SessionEvent::Connected, ms(400));
-    m.record(&SessionEvent::Frame(Frame { width: 1, height: 1, pixels: vec![0] }), ms(500));
+    m.record(&SessionEvent::FrameReady, ms(500));
     m.record(&SessionEvent::Reconnecting { attempt: 1, delay: Duration::ZERO }, ms(10_000));
     m.record(&SessionEvent::Connecting { attempt: 1 }, ms(10_000));
     m.record(&SessionEvent::Connected, ms(12_500));

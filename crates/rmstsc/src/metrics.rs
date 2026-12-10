@@ -22,7 +22,7 @@ fn millis(d: Duration) -> u64 {
 impl Metrics {
     pub fn record(&mut self, event: &SessionEvent, elapsed_since_start: Duration) {
         match event {
-            SessionEvent::Connecting { .. } => {}
+            SessionEvent::Connecting { .. } | SessionEvent::InputReset | SessionEvent::Pointer(_) => {}
             SessionEvent::Connected => {
                 self.connects += 1;
                 if self.first_connect_ms.is_none() {
@@ -40,7 +40,7 @@ impl Metrics {
                     self.outage_started.get_or_insert(elapsed_since_start);
                 }
             }
-            SessionEvent::Frame(_) => self.frames += 1,
+            SessionEvent::FrameReady => self.frames += 1,
             SessionEvent::Stopped(reason) => {
                 self.stop_reason = Some(format!("{reason:?}"));
                 // An outage still open at the end counts up to the stop.
