@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use rmstsc_resilience::{Backoff, ConnectFailure, Limits, ReconnectController, SessionEnd};
 use rmstsc_resilience::StopReason;
-use rmstsc_session::{Engine, EngineEvent, InputHandle, PointerEvent, SessionEvent, SessionInput, Supervisor, input_channel};
+use rmstsc_session::{Engine, EngineEvent, InputHandle, PointerEvent, RetryNow, SessionEvent, SessionInput, Supervisor, input_channel};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -96,6 +96,7 @@ impl Engine for ScriptedEngine {
 }
 
 struct Harness {
+    retry_now: RetryNow,
     starts: Arc<AtomicU32>,
     answers: Arc<Mutex<Vec<bool>>>,
     received: Received,
@@ -121,10 +122,11 @@ fn setup_with(backoff: Backoff, scripts: Vec<Vec<Step>>) -> Harness {
     };
     let (input, source) = input_channel(16);
     let sup = Supervisor::new(engine, ReconnectController::new(backoff, Limits::default())).with_input(source);
+    let retry_now = sup.retry_now();
     let (tx, rx) = mpsc::channel(64);
     let close = CancellationToken::new();
     let task = tokio::spawn(sup.run(tx, close.clone()));
-    Harness { starts, answers, received, input, close, rx, task }
+    Harness { retry_now, starts, answers, received, input, close, rx, task }
 }
 
 /// Labels for the control events. `InputReset` is left out here (tests about it use `label_all`),
@@ -443,4 +445,68 @@ async fn pointer_events_reach_the_window() {
         }
     }
     assert_eq!(labels, ["connecting:0", "input_reset", "connected", "pointer:hidden", "pointer:3,4", "stopped:UserClosed"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_now_skips_the_backoff_wait() {
+    // The reconnect card's "Try now": the second retry would wait at least 10 s with this backoff.
+    let backoff = Backoff { base: s(10), cap: s(15) };
+    let mut h = setup_with(
+        backoff,
+        vec![
+            vec![Step::Connected, Step::Wait(s(60)), Step::Ended(SessionEnd::TransportLost)],
+            vec![Step::Ended(SessionEnd::ConnectFailed(ConnectFailure::Network))],
+            vec![Step::Connected, Step::WaitForClose],
+        ],
+    );
+    let mut waiting_since = None;
+    let mut waited = None;
+    while let Some(e) = h.rx.recv().await {
+        match e {
+            SessionEvent::Reconnecting { attempt: 2, delay } => {
+                assert!(delay >= s(5), "the test needs a real wait, got {delay:?}");
+                waiting_since = Some(tokio::time::Instant::now());
+                h.retry_now.trigger();
+            }
+            SessionEvent::Connecting { attempt: 2 } => {
+                waited = waiting_since.map(|t| t.elapsed());
+            }
+            SessionEvent::Connected if waited.is_some() => h.close.cancel(),
+            _ => {}
+        }
+    }
+    let waited = waited.expect("no second retry");
+    assert!(waited < s(1), "Try now must start the attempt at once, waited {waited:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_now_while_connected_does_not_shorten_a_later_wait() {
+    // A stray "Try now" must not be remembered and spent on the next outage's wait.
+    let backoff = Backoff { base: s(10), cap: s(15) };
+    let mut h = setup_with(
+        backoff,
+        vec![
+            vec![Step::Connected, Step::Wait(s(60)), Step::Ended(SessionEnd::TransportLost)],
+            vec![Step::Ended(SessionEnd::ConnectFailed(ConnectFailure::Network))],
+            vec![Step::Connected, Step::WaitForClose],
+        ],
+    );
+    let mut waiting_since = None;
+    let mut waited = None;
+    let mut wanted_delay = None;
+    while let Some(e) = h.rx.recv().await {
+        match e {
+            SessionEvent::Connected if waiting_since.is_none() && waited.is_none() => h.retry_now.trigger(),
+            SessionEvent::Reconnecting { attempt: 2, delay } => {
+                waiting_since = Some(tokio::time::Instant::now());
+                wanted_delay = Some(delay);
+            }
+            SessionEvent::Connecting { attempt: 2 } => waited = waiting_since.map(|t| t.elapsed()),
+            SessionEvent::Connected if waited.is_some() => h.close.cancel(),
+            _ => {}
+        }
+    }
+    // tokio's timer rounds to whole milliseconds, so the wait can end up to 1 ms past the delay.
+    let (waited, wanted) = (waited.expect("no second retry"), wanted_delay.expect("no second wait"));
+    assert!(waited + Duration::from_millis(1) >= wanted, "the full backoff must be waited: {waited:?} < {wanted:?}");
 }

@@ -1,7 +1,8 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use rmstsc_resilience::{Decision, ReconnectController, SessionEnd, StopReason};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -35,17 +36,34 @@ pub enum SessionEvent {
     Stopped(StopReason),
 }
 
+/// Ends the current wait before a reconnect attempt, so the next attempt starts at once (the
+/// reconnect card's "Try now"). A trigger while nothing is waiting is not remembered. Cloneable.
+#[derive(Clone, Debug, Default)]
+pub struct RetryNow(Arc<Notify>);
+
+impl RetryNow {
+    pub fn trigger(&self) {
+        self.0.notify_waiters();
+    }
+}
+
 pub struct Supervisor<E: Engine> {
     engine: E,
     controller: ReconnectController,
     input: InputSource,
+    retry_now: RetryNow,
 }
 
 impl<E: Engine> Supervisor<E> {
     pub fn new(engine: E, controller: ReconnectController) -> Self {
         // Without `with_input` there is no input: the sender is dropped at once.
         let (_, input) = input_channel(1);
-        Self { engine, controller, input }
+        Self { engine, controller, input, retry_now: RetryNow::default() }
+    }
+
+    /// A handle that cuts short the wait before the next reconnect attempt.
+    pub fn retry_now(&self) -> RetryNow {
+        self.retry_now.clone()
     }
 
     /// Takes the window's input. It is forwarded to the current connection only while one is up;
@@ -64,7 +82,7 @@ impl<E: Engine> Supervisor<E> {
     }
 
     async fn run_inner(&mut self, out: &mpsc::Sender<SessionEvent>, close: &CancellationToken) -> StopReason {
-        let Self { engine, controller, input } = self;
+        let Self { engine, controller, input, retry_now } = self;
         let input = &mut input.0;
         let mut attempt = 0u32;
         loop {
@@ -144,6 +162,7 @@ impl<E: Engine> Supervisor<E> {
                                         return StopReason::UserClosed;
                                     }
                                     () = tokio::time::sleep(wait) => {}
+                                    () = retry_now.0.notified() => {}
                                 }
                                 let _ = respond.send(true);
                             }
@@ -165,6 +184,7 @@ impl<E: Engine> Supervisor<E> {
                         biased;
                         () = close.cancelled() => return StopReason::UserClosed,
                         () = tokio::time::sleep(delay) => {}
+                        () = retry_now.0.notified() => {}
                     }
                     attempt = next;
                 }
