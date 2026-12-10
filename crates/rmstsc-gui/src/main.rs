@@ -72,6 +72,9 @@ pub struct Args {
     /// fails, the connection is delayed by about 10 s before it continues on TCP.
     #[arg(long)]
     udp: bool,
+    /// Ask the server for H.264 (as mstsc does). Experimental: the picture has not been checked yet.
+    #[arg(long)]
+    h264: bool,
 }
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
@@ -140,6 +143,7 @@ fn main() -> ExitCode {
         sound: !args.no_sound,
         clipboard: !args.no_clipboard,
         udp: args.udp,
+        h264: args.h264,
         env_password,
     };
     let mut app = app::App::new(settings, event_loop.create_proxy());
@@ -178,6 +182,14 @@ mod tests {
         assert!(Args::try_parse_from(["rmstsc-gui", "--no-udp"]).is_err());
         // The protocol version is a headless-client option only.
         assert!(Args::try_parse_from(["rmstsc-gui", "--udp", "--udp-version", "2"]).is_err());
+    }
+
+    #[test]
+    fn h264_is_off_by_default_in_the_gui_args() {
+        let args = Args::try_parse_from(["rmstsc-gui"]).unwrap();
+        assert!(!args.h264);
+        let args = Args::try_parse_from(["rmstsc-gui", "--h264"]).unwrap();
+        assert!(args.h264);
     }
 
     #[test]

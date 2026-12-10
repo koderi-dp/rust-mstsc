@@ -1,7 +1,10 @@
 use std::fmt;
 use std::time::Duration;
 
-use ironrdp_client::config::{ClipboardType, Config, ConfigBuilder, Destination, UdpVersion};
+use ironrdp_client::config::{
+    CapabilitiesV8Flags, CapabilitiesV10Flags, CapabilitiesV81Flags, CapabilitiesV103Flags, CapabilitiesV104Flags,
+    CapabilitySet, ClipboardType, Config, ConfigBuilder, Destination, UdpVersion,
+};
 use ironrdp_client::output_channel::output_channel;
 use ironrdp_client::rdp::{AutoReconnectDecision, DesktopUpdate, RdpClient, RdpInputEvent, RdpOutputEvent};
 use ironrdp_pdu::geometry::InclusiveRectangle;
@@ -158,6 +161,10 @@ pub struct Target {
     /// protocol version; `None` (the default) keeps the session on TCP alone. Experimental: when
     /// the UDP setup fails, the session continues on TCP only after about 10 s.
     pub udp: Option<UdpOffer>,
+    /// Ask the server for H.264 by advertising the graphics capability sets mstsc advertises.
+    /// Off: IronRDP's default sets, to which a Windows host answers with ClearCodec and RemoteFX
+    /// Progressive.
+    pub h264: bool,
 }
 
 /// The highest RDP-UDP protocol version offered when the UDP side channel is on.
@@ -172,6 +179,28 @@ pub enum UdpOffer {
     V2,
     /// Version 3: MS-RDPEUDP2.
     V3,
+}
+
+/// The graphics capability sets mstsc advertises with H.264 on, most capable first as in IronRDP's
+/// default list. `AVC_THIN_CLIENT` (0x40) in the 10.3 and later sets is what makes a Windows host
+/// send H.264 (AVC444v2); without it the host sends ClearCodec and RemoteFX Progressive. No 10.1
+/// and no 10.7, and no `AVC420_ENABLED` in 8.1, as in mstsc.
+///
+/// Source: static analysis of mstscax.dll 10.0.26100 (2026-12-10), recorded in task 2 of
+/// docs/superpowers/plans/2026-12-10-hardware-decode.md. IronRDP still drops the AVC sets when no
+/// H.264 decoder is available.
+fn mstsc_graphics_capabilities() -> Vec<CapabilitySet> {
+    let thin_client = CapabilitiesV104Flags::SMALL_CACHE | CapabilitiesV104Flags::AVC_THIN_CLIENT;
+    vec![
+        CapabilitySet::V10_6 { flags: thin_client },
+        CapabilitySet::V10_5 { flags: thin_client },
+        CapabilitySet::V10_4 { flags: thin_client },
+        CapabilitySet::V10_3 { flags: CapabilitiesV103Flags::AVC_THIN_CLIENT },
+        CapabilitySet::V10_2 { flags: CapabilitiesV10Flags::SMALL_CACHE },
+        CapabilitySet::V10 { flags: CapabilitiesV10Flags::SMALL_CACHE },
+        CapabilitySet::V8_1 { flags: CapabilitiesV81Flags::SMALL_CACHE },
+        CapabilitySet::V8 { flags: CapabilitiesV8Flags::SMALL_CACHE },
+    ]
 }
 
 pub struct IronRdpEngine {
@@ -244,6 +273,9 @@ impl IronRdpEngine {
         };
         if let Some(version) = udp_version {
             builder = builder.with_udp_offer_version(version);
+        }
+        if target.h264 {
+            builder = builder.with_graphics_capabilities(Some(mstsc_graphics_capabilities()));
         }
         if let Some(domain) = &target.domain {
             builder = builder.with_domain(domain.clone());
@@ -714,7 +746,7 @@ mod tests {
         Target { host: "h".into(), port: 3389, username: "u".into(), domain: None,
                  password: Secret::new("p".into()), width: 800, height: 600,
                  accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None,
-                 silence_timeout: None, scale_factor: None, sound: false, clipboard: None, udp: None }
+                 silence_timeout: None, scale_factor: None, sound: false, clipboard: None, udp: None, h264: false }
     }
     #[tokio::test] async fn the_session_socket_gets_keepalive_and_a_bound_on_unacknowledged_data() {
         let engine = IronRdpEngine::new(&target()).unwrap();
@@ -765,7 +797,7 @@ mod tests {
         let t = Target { host: "h".into(), port: 3389, username: "u".into(), domain: None,
                          password: s, width: 800, height: 600,
                          accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, silence_timeout: None, scale_factor: None,
-                         sound: false, clipboard: None, udp: None };
+                         sound: false, clipboard: None, udp: None, h264: false };
         assert!(!format!("{t:?}").contains("hunter2"));
     }
     #[test] fn input_is_mapped_to_ironrdp_events() {
@@ -814,14 +846,14 @@ mod tests {
         let t = Target { host: "127.0.0.1".into(), port: 3389, username: "u".into(), domain: None,
                          password: Secret::new("p".into()), width: 800, height: 600,
                          accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, silence_timeout: None, scale_factor: None,
-                         sound: false, clipboard: None, udp: None };
+                         sound: false, clipboard: None, udp: None, h264: false };
         assert!(IronRdpEngine::new(&t).is_ok());
     }
     fn secure_target() -> Target {
         Target { host: "h".into(), port: 3389, username: "u".into(), domain: None,
                  password: Secret::new("p".into()), width: 800, height: 600,
                  accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, silence_timeout: None, scale_factor: None,
-                         sound: false, clipboard: None, udp: None }
+                         sound: false, clipboard: None, udp: None, h264: false }
     }
     #[test] fn no_scale_factor_is_sent_by_default() {
         let e = IronRdpEngine::new(&secure_target()).unwrap();
@@ -866,6 +898,28 @@ mod tests {
         assert!(!IronRdpEngine::new(&t).unwrap().config.udp_transport_enabled());
         t.udp = Some(UdpOffer::Default);
         assert!(IronRdpEngine::new(&t).unwrap().config.udp_transport_enabled());
+    }
+    #[test] fn engine_advertises_the_mstsc_graphics_sets_only_when_h264_is_asked_for() {
+        use ironrdp_client::config::{
+            CapabilitiesV8Flags as V8, CapabilitiesV10Flags as V10, CapabilitiesV81Flags as V81,
+            CapabilitiesV103Flags as V103, CapabilitiesV104Flags as V104, CapabilitySet as Set,
+        };
+        let off = IronRdpEngine::new(&secure_target()).unwrap();
+        assert_eq!(off.config.channels().egfx_capabilities, None, "off: IronRDP's default sets");
+        let mut t = secure_target();
+        t.h264 = true;
+        let on = IronRdpEngine::new(&t).unwrap();
+        // Versions and raw flag bits as read from mstscax.dll: 0x02 small cache, 0x40 AVC thin client.
+        assert_eq!(on.config.channels().egfx_capabilities, Some(vec![
+            Set::V10_6 { flags: V104::from_bits_retain(0x42) },
+            Set::V10_5 { flags: V104::from_bits_retain(0x42) },
+            Set::V10_4 { flags: V104::from_bits_retain(0x42) },
+            Set::V10_3 { flags: V103::from_bits_retain(0x40) },
+            Set::V10_2 { flags: V10::from_bits_retain(0x02) },
+            Set::V10 { flags: V10::from_bits_retain(0x02) },
+            Set::V8_1 { flags: V81::from_bits_retain(0x02) },
+            Set::V8 { flags: V8::from_bits_retain(0x02) },
+        ]));
     }
     #[test] fn engine_offers_the_chosen_udp_version() {
         use ironrdp_client::config::UdpVersion;

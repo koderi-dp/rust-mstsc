@@ -173,6 +173,14 @@ fn udp_is_off_by_default_and_udp_turns_it_on() {
 }
 
 #[test]
+fn h264_is_off_by_default_and_h264_turns_it_on() {
+    let args = Args::try_parse_from(["rmstsc", "h", "--user", "u"]).unwrap();
+    assert!(!target_from(&args, "p".into()).h264);
+    let args = Args::try_parse_from(["rmstsc", "h", "--user", "u", "--h264"]).unwrap();
+    assert!(target_from(&args, "p".into()).h264);
+}
+
+#[test]
 fn udp_version_requires_udp() {
     assert!(Args::try_parse_from(["rmstsc", "h", "--user", "u", "--udp-version", "2"]).is_err());
 }

@@ -204,5 +204,7 @@ pub fn target(addr: SocketAddr, password: &str) -> Target {
         clipboard: None,
         // What a user gets by default: no UDP.
         udp: None,
+        // IronRDP's default graphics sets, as a user gets by default.
+        h264: false,
     }
 }

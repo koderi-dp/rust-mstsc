@@ -2437,7 +2437,7 @@ checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 [[package]]
 name = "ironrdp-acceptor"
 version = "0.12.0"
-source = "git+https://github.com/koderi-dp/Iron-rdp?rev=e00a841d320c56240a2c0dbef398966d9879936b#e00a841d320c56240a2c0dbef398966d9879936b"
+source = "git+https://github.com/koderi-dp/Iron-rdp?rev=1305c1f376ea352b7e01b32caf7e7d4c7c177e4f#1305c1f376ea352b7e01b32caf7e7d4c7c177e4f"
 dependencies = [
  "async-trait",
  "ironrdp-async",
@@ -2454,7 +2454,7 @@ dependencies = [
 [[package]]
 name = "ironrdp-ainput"
 version = "0.10.0"
-source = "git+https://github.com/koderi-dp/Iron-rdp?rev=e00a841d320c56240a2c0dbef398966d9879936b#e00a841d320c56240a2c0dbef398966d9879936b"
+source = "git+https://github.com/koderi-dp/Iron-rdp?rev=1305c1f376ea352b7e01b32caf7e7d4c7c177e4f#1305c1f376ea352b7e01b32caf7e7d4c7c177e4f"
 dependencies = [
  "bitflags 2.13.2",
  "ironrdp-core",
@@ -2466,7 +2466,7 @@ dependencies = [
 [[package]]
 name = "ironrdp-async"
 version = "0.12.0"
-source = "git+https://github.com/koderi-dp/Iron-rdp?rev=e00a841d320c56240a2c0dbef398966d9879936b#e00a841d320c56240a2c0dbef398966d9879936b"
+source = "git+https://github.com/koderi-dp/Iron-rdp?rev=1305c1f376ea352b7e01b32caf7e7d4c7c177e4f#1305c1f376ea352b7e01b32caf7e7d4c7c177e4f"
 dependencies = [
  "bytes",
  "ironrdp-connector",
@@ -2479,12 +2479,12 @@ dependencies = [
 [[package]]
 name = "ironrdp-bulk"
 version = "0.2.0"
-source = "git+https://github.com/koderi-dp/Iron-rdp?rev=e00a841d320c56240a2c0dbef398966d9879936b#e00a841d320c56240a2c0dbef398966d9879936b"
+source = "git+https://github.com/koderi-dp/Iron-rdp?rev=1305c1f376ea352b7e01b32caf7e7d4c7c177e4f#1305c1f376ea352b7e01b32caf7e7d4c7c177e4f"
 
 [[package]]
 name = "ironrdp-cfg"
 version = "0.3.0"
-source = "git+https://github.com/koderi-dp/Iron-rdp?rev=e00a841d320c56240a2c0dbef398966d9879936b#e00a841d320c56240a2c0dbef398966d9879936b"
+source = "git+https://github.com/koderi-dp/Iron-rdp?rev=1305c1f376ea352b7e01b32caf7e7d4c7c177e4f#1305c1f376ea352b7e01b32caf7e7d4c7c177e4f"
 dependencies = [
  "ironrdp-propertyset",
 ]
@@ -2492,7 +2492,7 @@ dependencies = [
 [[package]]
 name = "ironrdp-client"
 version = "0.1.0"
-source = "git+https://github.com/koderi-dp/Iron-rdp?rev=e00a841d320c56240a2c0dbef398966d9879936b#e00a841d320c56240a2c0dbef398966d9879936b"
+source = "git+https://github.com/koderi-dp/Iron-rdp?rev=1305c1f376ea352b7e01b32caf7e7d4c7c177e4f#1305c1f376ea352b7e01b32caf7e7d4c7c177e4f"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -2537,7 +2537,7 @@ dependencies = [
 [[package]]
 name = "ironrdp-cliprdr"
 version = "0.9.0"
-source = "git+https://github.com/koderi-dp/Iron-rdp?rev=e00a841d320c56240a2c0dbef398966d9879936b#e00a841d320c56240a2c0dbef398966d9879936b"
+source = "git+https://github.com/koderi-dp/Iron-rdp?rev=1305c1f376ea352b7e01b32caf7e7d4c7c177e4f#1305c1f376ea352b7e01b32caf7e7d4c7c177e4f"
 dependencies = [
  "bitflags 2.13.2",
  "ironrdp-core",
@@ -2549,7 +2549,7 @@ dependencies = [
 [[package]]
 name = "ironrdp-cliprdr-format"
 version = "0.3.0"
-source = "git+https://github.com/koderi-dp/Iron-rdp?rev=e00a841d320c56240a2c0dbef398966d9879936b#e00a841d320c56240a2c0dbef398966d9879936b"
+source = "git+https://github.com/koderi-dp/Iron-rdp?rev=1305c1f376ea352b7e01b32caf7e7d4c7c177e4f#1305c1f376ea352b7e01b32caf7e7d4c7c177e4f"
 dependencies = [
  "ironrdp-core",
  "png",
@@ -2558,7 +2558,7 @@ dependencies = [
 [[package]]
 name = "ironrdp-cliprdr-native"
 version = "0.9.0"
-source = "git+https://github.com/koderi-dp/Iron-rdp?rev=e00a841d320c56240a2c0dbef398966d9879936b#e00a841d320c56240a2c0dbef398966d9879936b"
+source = "git+https://github.com/koderi-dp/Iron-rdp?rev=1305c1f376ea352b7e01b32caf7e7d4c7c177e4f#1305c1f376ea352b7e01b32caf7e7d4c7c177e4f"
 dependencies = [
  "block2 0.5.1",
  "ironrdp-cliprdr",
@@ -2580,7 +2580,7 @@ dependencies = [
 [[package]]
 name = "ironrdp-connector"
 version = "0.12.0"
-source = "git+https://github.com/koderi-dp/Iron-rdp?rev=e00a841d320c56240a2c0dbef398966d9879936b#e00a841d320c56240a2c0dbef398966d9879936b"
+source = "git+https://github.com/koderi-dp/Iron-rdp?rev=1305c1f376ea352b7e01b32caf7e7d4c7c177e4f#1305c1f376ea352b7e01b32caf7e7d4c7c177e4f"
 dependencies = [
  "ironrdp-core",
  "ironrdp-error",
@@ -2601,7 +2601,7 @@ dependencies = [
 [[package]]
 name = "ironrdp-core"
 version = "0.3.1"
-source = "git+https://github.com/koderi-dp/Iron-rdp?rev=e00a841d320c56240a2c0dbef398966d9879936b#e00a841d320c56240a2c0dbef398966d9879936b"
+source = "git+https://github.com/koderi-dp/Iron-rdp?rev=1305c1f376ea352b7e01b32caf7e7d4c7c177e4f#1305c1f376ea352b7e01b32caf7e7d4c7c177e4f"
 dependencies = [
  "ironrdp-error",
 ]
@@ -2609,7 +2609,7 @@ dependencies = [
 [[package]]
 name = "ironrdp-displaycontrol"
 version = "0.10.0"
-source = "git+https://github.com/koderi-dp/Iron-rdp?rev=e00a841d320c56240a2c0dbef398966d9879936b#e00a841d320c56240a2c0dbef398966d9879936b"
+source = "git+https://github.com/koderi-dp/Iron-rdp?rev=1305c1f376ea352b7e01b32caf7e7d4c7c177e4f#1305c1f376ea352b7e01b32caf7e7d4c7c177e4f"
 dependencies = [
  "ironrdp-core",
  "ironrdp-dvc",
@@ -2621,7 +2621,7 @@ dependencies = [
 [[package]]
 name = "ironrdp-dvc"
 version = "0.10.0"
-source = "git+https://github.com/koderi-dp/Iron-rdp?rev=e00a841d320c56240a2c0dbef398966d9879936b#e00a841d320c56240a2c0dbef398966d9879936b"
+source = "git+https://github.com/koderi-dp/Iron-rdp?rev=1305c1f376ea352b7e01b32caf7e7d4c7c177e4f#1305c1f376ea352b7e01b32caf7e7d4c7c177e4f"
 dependencies = [
  "ironrdp-bulk",
  "ironrdp-core",
@@ -2633,7 +2633,7 @@ dependencies = [
 [[package]]
 name = "ironrdp-echo"
 version = "0.6.0"
-source = "git+https://github.com/koderi-dp/Iron-rdp?rev=e00a841d320c56240a2c0dbef398966d9879936b#e00a841d320c56240a2c0dbef398966d9879936b"
+source = "git+https://github.com/koderi-dp/Iron-rdp?rev=1305c1f376ea352b7e01b32caf7e7d4c7c177e4f#1305c1f376ea352b7e01b32caf7e7d4c7c177e4f"
 dependencies = [
  "ironrdp-core",
  "ironrdp-dvc",
@@ -2644,7 +2644,7 @@ dependencies = [
 [[package]]
 name = "ironrdp-egfx"
 version = "0.5.0"
-source = "git+https://github.com/koderi-dp/Iron-rdp?rev=e00a841d320c56240a2c0dbef398966d9879936b#e00a841d320c56240a2c0dbef398966d9879936b"
+source = "git+https://github.com/koderi-dp/Iron-rdp?rev=1305c1f376ea352b7e01b32caf7e7d4c7c177e4f#1305c1f376ea352b7e01b32caf7e7d4c7c177e4f"
 dependencies = [
  "bit_field",
  "bitflags 2.13.2",
@@ -2658,7 +2658,7 @@ dependencies = [
 [[package]]
 name = "ironrdp-egfx-native"
 version = "0.2.0"
-source = "git+https://github.com/koderi-dp/Iron-rdp?rev=e00a841d320c56240a2c0dbef398966d9879936b#e00a841d320c56240a2c0dbef398966d9879936b"
+source = "git+https://github.com/koderi-dp/Iron-rdp?rev=1305c1f376ea352b7e01b32caf7e7d4c7c177e4f#1305c1f376ea352b7e01b32caf7e7d4c7c177e4f"
 dependencies = [
  "ironrdp-egfx",
  "tracing",
@@ -2668,12 +2668,12 @@ dependencies = [
 [[package]]
 name = "ironrdp-error"
 version = "0.2.1"
-source = "git+https://github.com/koderi-dp/Iron-rdp?rev=e00a841d320c56240a2c0dbef398966d9879936b#e00a841d320c56240a2c0dbef398966d9879936b"
+source = "git+https://github.com/koderi-dp/Iron-rdp?rev=1305c1f376ea352b7e01b32caf7e7d4c7c177e4f#1305c1f376ea352b7e01b32caf7e7d4c7c177e4f"
 
 [[package]]
 name = "ironrdp-graphics"
 version = "0.11.0"
-source = "git+https://github.com/koderi-dp/Iron-rdp?rev=e00a841d320c56240a2c0dbef398966d9879936b#e00a841d320c56240a2c0dbef398966d9879936b"
+source = "git+https://github.com/koderi-dp/Iron-rdp?rev=1305c1f376ea352b7e01b32caf7e7d4c7c177e4f#1305c1f376ea352b7e01b32caf7e7d4c7c177e4f"
 dependencies = [
  "bit_field",
  "bitflags 2.13.2",
@@ -2690,7 +2690,7 @@ dependencies = [
 [[package]]
 name = "ironrdp-input"
 version = "0.9.0"
-source = "git+https://github.com/koderi-dp/Iron-rdp?rev=e00a841d320c56240a2c0dbef398966d9879936b#e00a841d320c56240a2c0dbef398966d9879936b"
+source = "git+https://github.com/koderi-dp/Iron-rdp?rev=1305c1f376ea352b7e01b32caf7e7d4c7c177e4f#1305c1f376ea352b7e01b32caf7e7d4c7c177e4f"
 dependencies = [
  "bitvec",
  "ironrdp-pdu",
@@ -2700,7 +2700,7 @@ dependencies = [
 [[package]]
 name = "ironrdp-mstsgu"
 version = "0.1.0"
-source = "git+https://github.com/koderi-dp/Iron-rdp?rev=e00a841d320c56240a2c0dbef398966d9879936b#e00a841d320c56240a2c0dbef398966d9879936b"
+source = "git+https://github.com/koderi-dp/Iron-rdp?rev=1305c1f376ea352b7e01b32caf7e7d4c7c177e4f#1305c1f376ea352b7e01b32caf7e7d4c7c177e4f"
 dependencies = [
  "base64 0.22.1",
  "bitflags 2.13.2",
@@ -2723,7 +2723,7 @@ dependencies = [
 [[package]]
 name = "ironrdp-pdu"
 version = "0.11.0"
-source = "git+https://github.com/koderi-dp/Iron-rdp?rev=e00a841d320c56240a2c0dbef398966d9879936b#e00a841d320c56240a2c0dbef398966d9879936b"
+source = "git+https://github.com/koderi-dp/Iron-rdp?rev=1305c1f376ea352b7e01b32caf7e7d4c7c177e4f#1305c1f376ea352b7e01b32caf7e7d4c7c177e4f"
 dependencies = [
  "bit_field",
  "bitflags 2.13.2",
@@ -2746,12 +2746,12 @@ dependencies = [
 [[package]]
 name = "ironrdp-propertyset"
 version = "0.1.1"
-source = "git+https://github.com/koderi-dp/Iron-rdp?rev=e00a841d320c56240a2c0dbef398966d9879936b#e00a841d320c56240a2c0dbef398966d9879936b"
+source = "git+https://github.com/koderi-dp/Iron-rdp?rev=1305c1f376ea352b7e01b32caf7e7d4c7c177e4f#1305c1f376ea352b7e01b32caf7e7d4c7c177e4f"
 
 [[package]]
 name = "ironrdp-rail"
 version = "0.3.0"
-source = "git+https://github.com/koderi-dp/Iron-rdp?rev=e00a841d320c56240a2c0dbef398966d9879936b#e00a841d320c56240a2c0dbef398966d9879936b"
+source = "git+https://github.com/koderi-dp/Iron-rdp?rev=1305c1f376ea352b7e01b32caf7e7d4c7c177e4f#1305c1f376ea352b7e01b32caf7e7d4c7c177e4f"
 dependencies = [
  "ironrdp-core",
  "ironrdp-svc",
@@ -2760,7 +2760,7 @@ dependencies = [
 [[package]]
 name = "ironrdp-rdcleanpath"
 version = "0.3.1"
-source = "git+https://github.com/koderi-dp/Iron-rdp?rev=e00a841d320c56240a2c0dbef398966d9879936b#e00a841d320c56240a2c0dbef398966d9879936b"
+source = "git+https://github.com/koderi-dp/Iron-rdp?rev=1305c1f376ea352b7e01b32caf7e7d4c7c177e4f#1305c1f376ea352b7e01b32caf7e7d4c7c177e4f"
 dependencies = [
  "der 0.8.3",
 ]
@@ -2768,7 +2768,7 @@ dependencies = [
 [[package]]
 name = "ironrdp-rdpdr"
 version = "0.9.0"
-source = "git+https://github.com/koderi-dp/Iron-rdp?rev=e00a841d320c56240a2c0dbef398966d9879936b#e00a841d320c56240a2c0dbef398966d9879936b"
+source = "git+https://github.com/koderi-dp/Iron-rdp?rev=1305c1f376ea352b7e01b32caf7e7d4c7c177e4f#1305c1f376ea352b7e01b32caf7e7d4c7c177e4f"
 dependencies = [
  "bitflags 2.13.2",
  "getrandom 0.3.4",
@@ -2782,7 +2782,7 @@ dependencies = [
 [[package]]
 name = "ironrdp-rdpeai"
 version = "0.2.0"
-source = "git+https://github.com/koderi-dp/Iron-rdp?rev=e00a841d320c56240a2c0dbef398966d9879936b#e00a841d320c56240a2c0dbef398966d9879936b"
+source = "git+https://github.com/koderi-dp/Iron-rdp?rev=1305c1f376ea352b7e01b32caf7e7d4c7c177e4f#1305c1f376ea352b7e01b32caf7e7d4c7c177e4f"
 dependencies = [
  "ironrdp-core",
  "ironrdp-dvc",
@@ -2795,7 +2795,7 @@ dependencies = [
 [[package]]
 name = "ironrdp-rdpei"
 version = "0.3.0"
-source = "git+https://github.com/koderi-dp/Iron-rdp?rev=e00a841d320c56240a2c0dbef398966d9879936b#e00a841d320c56240a2c0dbef398966d9879936b"
+source = "git+https://github.com/koderi-dp/Iron-rdp?rev=1305c1f376ea352b7e01b32caf7e7d4c7c177e4f#1305c1f376ea352b7e01b32caf7e7d4c7c177e4f"
 dependencies = [
  "bitflags 2.13.2",
  "ironrdp-core",
@@ -2808,7 +2808,7 @@ dependencies = [
 [[package]]
 name = "ironrdp-rdpemsc"
 version = "0.1.0"
-source = "git+https://github.com/koderi-dp/Iron-rdp?rev=e00a841d320c56240a2c0dbef398966d9879936b#e00a841d320c56240a2c0dbef398966d9879936b"
+source = "git+https://github.com/koderi-dp/Iron-rdp?rev=1305c1f376ea352b7e01b32caf7e7d4c7c177e4f#1305c1f376ea352b7e01b32caf7e7d4c7c177e4f"
 dependencies = [
  "ironrdp-core",
  "ironrdp-dvc",
@@ -2819,7 +2819,7 @@ dependencies = [
 [[package]]
 name = "ironrdp-rdpemt"
 version = "0.1.0"
-source = "git+https://github.com/koderi-dp/Iron-rdp?rev=e00a841d320c56240a2c0dbef398966d9879936b#e00a841d320c56240a2c0dbef398966d9879936b"
+source = "git+https://github.com/koderi-dp/Iron-rdp?rev=1305c1f376ea352b7e01b32caf7e7d4c7c177e4f#1305c1f376ea352b7e01b32caf7e7d4c7c177e4f"
 dependencies = [
  "ironrdp-core",
  "ironrdp-error",
@@ -2830,7 +2830,7 @@ dependencies = [
 [[package]]
 name = "ironrdp-rdpeudp"
 version = "0.1.0"
-source = "git+https://github.com/koderi-dp/Iron-rdp?rev=e00a841d320c56240a2c0dbef398966d9879936b#e00a841d320c56240a2c0dbef398966d9879936b"
+source = "git+https://github.com/koderi-dp/Iron-rdp?rev=1305c1f376ea352b7e01b32caf7e7d4c7c177e4f#1305c1f376ea352b7e01b32caf7e7d4c7c177e4f"
 dependencies = [
  "bitflags 2.13.2",
  "ironrdp-core",
@@ -2841,7 +2841,7 @@ dependencies = [
 [[package]]
 name = "ironrdp-rdpeudp-tokio"
 version = "0.2.0"
-source = "git+https://github.com/koderi-dp/Iron-rdp?rev=e00a841d320c56240a2c0dbef398966d9879936b#e00a841d320c56240a2c0dbef398966d9879936b"
+source = "git+https://github.com/koderi-dp/Iron-rdp?rev=1305c1f376ea352b7e01b32caf7e7d4c7c177e4f#1305c1f376ea352b7e01b32caf7e7d4c7c177e4f"
 dependencies = [
  "bytes",
  "ironrdp-async",
@@ -2860,7 +2860,7 @@ dependencies = [
 [[package]]
 name = "ironrdp-rdpsnd"
 version = "0.11.0"
-source = "git+https://github.com/koderi-dp/Iron-rdp?rev=e00a841d320c56240a2c0dbef398966d9879936b#e00a841d320c56240a2c0dbef398966d9879936b"
+source = "git+https://github.com/koderi-dp/Iron-rdp?rev=1305c1f376ea352b7e01b32caf7e7d4c7c177e4f#1305c1f376ea352b7e01b32caf7e7d4c7c177e4f"
 dependencies = [
  "bitflags 2.13.2",
  "ironrdp-core",
@@ -2874,7 +2874,7 @@ dependencies = [
 [[package]]
 name = "ironrdp-rdpsnd-native"
 version = "0.8.0"
-source = "git+https://github.com/koderi-dp/Iron-rdp?rev=e00a841d320c56240a2c0dbef398966d9879936b#e00a841d320c56240a2c0dbef398966d9879936b"
+source = "git+https://github.com/koderi-dp/Iron-rdp?rev=1305c1f376ea352b7e01b32caf7e7d4c7c177e4f#1305c1f376ea352b7e01b32caf7e7d4c7c177e4f"
 dependencies = [
  "cpal",
  "ironrdp-core",
@@ -2890,7 +2890,7 @@ dependencies = [
 [[package]]
 name = "ironrdp-server"
 version = "0.14.0"
-source = "git+https://github.com/koderi-dp/Iron-rdp?rev=e00a841d320c56240a2c0dbef398966d9879936b#e00a841d320c56240a2c0dbef398966d9879936b"
+source = "git+https://github.com/koderi-dp/Iron-rdp?rev=1305c1f376ea352b7e01b32caf7e7d4c7c177e4f#1305c1f376ea352b7e01b32caf7e7d4c7c177e4f"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2927,7 +2927,7 @@ dependencies = [
 [[package]]
 name = "ironrdp-server-session"
 version = "0.0.0"
-source = "git+https://github.com/koderi-dp/Iron-rdp?rev=e00a841d320c56240a2c0dbef398966d9879936b#e00a841d320c56240a2c0dbef398966d9879936b"
+source = "git+https://github.com/koderi-dp/Iron-rdp?rev=1305c1f376ea352b7e01b32caf7e7d4c7c177e4f#1305c1f376ea352b7e01b32caf7e7d4c7c177e4f"
 dependencies = [
  "ironrdp-ainput",
  "ironrdp-core",
@@ -2943,7 +2943,7 @@ dependencies = [
 [[package]]
 name = "ironrdp-session"
 version = "0.13.0"
-source = "git+https://github.com/koderi-dp/Iron-rdp?rev=e00a841d320c56240a2c0dbef398966d9879936b#e00a841d320c56240a2c0dbef398966d9879936b"
+source = "git+https://github.com/koderi-dp/Iron-rdp?rev=1305c1f376ea352b7e01b32caf7e7d4c7c177e4f#1305c1f376ea352b7e01b32caf7e7d4c7c177e4f"
 dependencies = [
  "ironrdp-bulk",
  "ironrdp-core",
@@ -2961,7 +2961,7 @@ dependencies = [
 [[package]]
 name = "ironrdp-svc"
 version = "0.10.0"
-source = "git+https://github.com/koderi-dp/Iron-rdp?rev=e00a841d320c56240a2c0dbef398966d9879936b#e00a841d320c56240a2c0dbef398966d9879936b"
+source = "git+https://github.com/koderi-dp/Iron-rdp?rev=1305c1f376ea352b7e01b32caf7e7d4c7c177e4f#1305c1f376ea352b7e01b32caf7e7d4c7c177e4f"
 dependencies = [
  "bitflags 2.13.2",
  "ironrdp-core",
@@ -2971,7 +2971,7 @@ dependencies = [
 [[package]]
 name = "ironrdp-tls"
 version = "0.3.0"
-source = "git+https://github.com/koderi-dp/Iron-rdp?rev=e00a841d320c56240a2c0dbef398966d9879936b#e00a841d320c56240a2c0dbef398966d9879936b"
+source = "git+https://github.com/koderi-dp/Iron-rdp?rev=1305c1f376ea352b7e01b32caf7e7d4c7c177e4f#1305c1f376ea352b7e01b32caf7e7d4c7c177e4f"
 dependencies = [
  "rustls-native-certs",
  "tokio",
@@ -2982,7 +2982,7 @@ dependencies = [
 [[package]]
 name = "ironrdp-tokio"
 version = "0.12.0"
-source = "git+https://github.com/koderi-dp/Iron-rdp?rev=e00a841d320c56240a2c0dbef398966d9879936b#e00a841d320c56240a2c0dbef398966d9879936b"
+source = "git+https://github.com/koderi-dp/Iron-rdp?rev=1305c1f376ea352b7e01b32caf7e7d4c7c177e4f#1305c1f376ea352b7e01b32caf7e7d4c7c177e4f"
 dependencies = [
  "ironrdp-async",
  "ironrdp-connector",
