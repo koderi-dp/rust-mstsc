@@ -5038,17 +5038,22 @@ name = "rmstsc-gui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "clap",
  "egui",
  "egui-wgpu",
  "egui-winit",
  "keyring",
+ "pollster",
+ "rmstsc",
  "rmstsc-input",
  "rmstsc-platform",
  "rmstsc-render",
  "rmstsc-resilience",
  "rmstsc-session",
  "tokio",
+ "tokio-util",
  "tracing",
+ "tracing-subscriber",
  "wgpu",
  "winit",
 ]

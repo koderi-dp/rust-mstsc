@@ -6,6 +6,7 @@ license.workspace = true
 description = "Windowed RDP client."
 
 [dependencies]
+rmstsc = { path = "../rmstsc" }
 rmstsc-session = { path = "../rmstsc-session" }
 rmstsc-resilience = { path = "../rmstsc-resilience" }
 rmstsc-input = { path = "../rmstsc-input" }
@@ -17,7 +18,11 @@ egui.workspace = true
 egui-wgpu.workspace = true
 egui-winit.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 tracing.workspace = true
+tracing-subscriber = "0.3"
+clap = { version = "4", features = ["derive"] }
+pollster = "0.4"
 anyhow = "1"
 
 [target.'cfg(windows)'.dependencies]
