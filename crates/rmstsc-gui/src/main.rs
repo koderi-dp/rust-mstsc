@@ -5,6 +5,7 @@
 mod app;
 mod dialog;
 mod gpu;
+mod icon;
 mod icons;
 mod remember;
 mod resize;

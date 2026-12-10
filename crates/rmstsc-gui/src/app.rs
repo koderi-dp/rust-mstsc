@@ -716,6 +716,7 @@ impl ApplicationHandler<UserEvent> for App {
         // Connect. The first frame sizes it to the dialog exactly.
         let attributes = Window::default_attributes()
             .with_title("rmstsc")
+            .with_window_icon(crate::icon::window_icon())
             .with_inner_size(winit::dpi::LogicalSize::new(480.0, 420.0))
             .with_resizable(false);
         let started = event_loop.create_window(attributes).map_err(anyhow::Error::from).and_then(|w| {
