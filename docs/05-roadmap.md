@@ -119,7 +119,7 @@ Direction for plan 7, to be decided when the plan is written:
 
 Constraints: Parsec's protocol is closed, so only its ideas can be used. Sunshine, Moonlight
 (moonlight-qt, moonlight-android) and moonlight-common-c are GPL-3.0 (checked on GitHub
-2026-12-10); this project is MIT/Apache, so their code may be studied but not copied or linked.
+2026-12-10); this project is MIT, so their code may be studied but not copied or linked.
 GameStream itself is documented only by that code; speaking it to a Sunshine host would be a
 separate client mode without RDP's sessions, clipboard and drives, and is not planned.
 
@@ -127,8 +127,11 @@ separate client mode without RDP's sessions, clipboard and drives, and is not pl
 
 - IronRDP is pinned by git commit; most of the crates we use are version
   0.x and their APIs change. Each upgrade is a deliberate task.
-- Plan 3 depends on a trait change in IronRDP. If upstream declines it we
-  carry a fork.
+- Since 2026-12-10 the workspace builds IronRDP from our fork
+  (`koderi-dp/Iron-rdp`, pinned by commit), which carries the changes plan 4
+  needs. Every change we do not get accepted upstream has to be carried
+  across each upgrade, so each one stays small.
+- Plan 3 depends on a trait change in IronRDP, which also goes into the fork.
 - Live resize depends on an IronRDP change too. When the server has no Display
   Control channel, IronRDP answers a resize request with a full reconnect at the
   new size, and it does not report whether the channel is up. Against the test

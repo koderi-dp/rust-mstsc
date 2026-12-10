@@ -1,0 +1,97 @@
+name: Release
+
+# Runs only when a version tag is pushed (for example `git tag v0.1.0 && git push origin v0.1.0`):
+# builds both clients for every platform and attaches them to a GitHub release for that tag.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  # Keep in step with rust-toolchain.toml.
+  RUST_TOOLCHAIN: "1.100.1"
+  GH_TOKEN: ${{ github.token }}
+  TAG: ${{ github.ref_name }}
+
+jobs:
+  create:
+    name: Create the release
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create the release unless it exists
+        run: gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "$TAG" --generate-notes
+
+  build:
+    name: ${{ matrix.name }}
+    needs: create
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x64
+            runner: ubuntu-24.04
+            asset: rmstsc-linux-x64
+          - name: Windows x64
+            runner: windows-latest
+            asset: rmstsc-windows-x64
+          - name: Windows ARM64
+            runner: windows-11-arm
+            asset: rmstsc-windows-arm64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: System packages (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q build-essential pkg-config clang cmake \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev libxcursor-dev \
+            libxrandr-dev libxi-dev libasound2-dev libvulkan-dev mesa-vulkan-drivers libva-dev
+
+      - name: Rust toolchain
+        shell: bash
+        run: |
+          if ! command -v rustup >/dev/null; then
+            curl -sSfL -o rustup-init.exe https://static.rust-lang.org/rustup/dist/aarch64-pc-windows-msvc/rustup-init.exe
+            ./rustup-init.exe -y --profile minimal --default-toolchain none
+            echo "$USERPROFILE\\.cargo\\bin" >> "$GITHUB_PATH"
+            export PATH="$USERPROFILE/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustc --version --verbose
+
+      - name: clang-cl (Windows, for aws-lc-sys)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          if [ ! -x "/c/Program Files/LLVM/bin/clang-cl.exe" ]; then
+            choco install llvm -y --no-progress
+          fi
+          echo "C:\\Program Files\\LLVM\\bin" >> "$GITHUB_PATH"
+
+      - run: cargo build --release --locked -p rmstsc -p rmstsc-gui
+
+      - name: Package and upload (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir "${{ matrix.asset }}"
+          cp target/release/rmstsc target/release/rmstsc-gui README.md LICENSE "${{ matrix.asset }}/"
+          tar -czf "${{ matrix.asset }}-$TAG.tar.gz" "${{ matrix.asset }}"
+          gh release upload "$TAG" "${{ matrix.asset }}-$TAG.tar.gz" --clobber
+
+      - name: Package and upload (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $dir = "${{ matrix.asset }}"
+          New-Item -ItemType Directory $dir | Out-Null
+          Copy-Item target/release/rmstsc.exe, target/release/rmstsc-gui.exe, README.md, LICENSE $dir
+          $zip = "$dir-$env:TAG.zip"
+          Compress-Archive -Path $dir -DestinationPath $zip
+          gh release upload $env:TAG $zip --clobber

@@ -1,10 +1,12 @@
 name: CI
 
-# Kept lean on purpose: this is a private repository with a limited Actions minutes budget, and
-# Windows runners cost more than Linux ones. Each job builds the workspace as few times as possible.
+# Kept lean on purpose: each job builds the workspace as few times as possible. Runs for pull
+# requests and for pushes to master only, so a branch without a pull request costs nothing and a
+# branch with one runs once per push. To test a branch, open a (draft) pull request or start the
+# workflow by hand.
 on:
   push:
-    branches: ["**"]
+    branches: [master]
     paths-ignore:
       - "**.md"
       - "docs/**"
@@ -12,7 +14,7 @@ on:
     paths-ignore:
       - "**.md"
       - "docs/**"
-  # Run by hand from the Actions tab; also builds the release binaries.
+  # Run by hand from the Actions tab. Release binaries are built by release.yml on a version tag.
   workflow_dispatch:
 
 concurrency:
@@ -64,16 +66,6 @@ jobs:
       - run: just test
       - run: just e2e
 
-      - name: Release build
-        if: github.ref == 'refs/heads/master' || github.event_name == 'workflow_dispatch'
-        run: cargo build --release -p rmstsc -p rmstsc-gui
-      - uses: actions/upload-artifact@v4
-        if: github.ref == 'refs/heads/master' || github.event_name == 'workflow_dispatch'
-        with:
-          name: rmstsc-linux-x64
-          path: |
-            target/release/rmstsc
-            target/release/rmstsc-gui
 
   windows-x64:
     # Tests only: building the tests compiles every crate, so no separate check. Clippy for the
@@ -115,16 +107,6 @@ jobs:
       - run: just e2e
       - run: cargo clippy -p rmstsc-platform --all-targets -- -D warnings
 
-      - name: Release build
-        if: github.ref == 'refs/heads/master' || github.event_name == 'workflow_dispatch'
-        run: cargo build --release -p rmstsc -p rmstsc-gui
-      - uses: actions/upload-artifact@v4
-        if: github.ref == 'refs/heads/master' || github.event_name == 'workflow_dispatch'
-        with:
-          name: rmstsc-windows-x64
-          path: |
-            target/release/rmstsc.exe
-            target/release/rmstsc-gui.exe
 
   windows-arm64:
     # GitHub's hosted Windows ARM64 runner (available to this repository, checked 2026-12-09).
@@ -170,14 +152,3 @@ jobs:
 
       - run: just test
       - run: just e2e
-
-      - name: Release build
-        if: github.ref == 'refs/heads/master' || github.event_name == 'workflow_dispatch'
-        run: cargo build --release -p rmstsc -p rmstsc-gui
-      - uses: actions/upload-artifact@v4
-        if: github.ref == 'refs/heads/master' || github.event_name == 'workflow_dispatch'
-        with:
-          name: rmstsc-windows-arm64
-          path: |
-            target/release/rmstsc.exe
-            target/release/rmstsc-gui.exe

@@ -6,6 +6,9 @@ license.workspace = true
 
 [dependencies]
 rmstsc-resilience = { path = "../rmstsc-resilience" }
+# Socket options for noticing a dead link (the OS-specific part lives there).
+rmstsc-platform = { path = "../rmstsc-platform" }
+socket2 = "=0.6.5"
 ironrdp-client.workspace = true
 ironrdp-connector.workspace = true
 ironrdp-session.workspace = true
@@ -17,7 +20,6 @@ tokio-util.workspace = true
 tracing.workspace = true
 fastrand = "2"
 anyhow = "1"
-num-traits = "0.2"
 zeroize = "1"
 sha2 = "0.10"
 # The computer name where COMPUTERNAME is not set (Linux, macOS); already in the lock file.
@@ -35,6 +37,8 @@ rmstsc-chaos = { path = "../rmstsc-chaos" }
 ironrdp-server = { workspace = true, default-features = false, features = ["helper", "rayon", "rustls-aws-lc-rs"] }
 rcgen = { version = "0.14", features = ["pem"] }
 async-trait = "0.1"
+# Tests only: enumerates every Set Error Info code.
+num-traits = "0.2"
 ironrdp-graphics.workspace = true
 ironrdp-input.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

@@ -22,7 +22,9 @@ use crate::gpu::{Gpu, UiFrame};
 use crate::remember;
 use crate::resize::{clamp_size, scale_percent};
 use crate::session::{self, SessionHandle, UserEvent};
-use crate::stats::{SessionStats, format_duration, format_rate, format_reconnects};
+use crate::stats::{
+    SessionStats, format_bit_rate, format_bytes, format_duration, format_rate, format_reconnects, format_round_trip,
+};
 use crate::status::{CARD_TICK, INFO_TICK, Status, next_wake, pin_bar_visible, stop_message};
 use crate::ui::{self, InfoPanel, Link, Overlay, PinBar, Scrollbars, UiAction};
 
@@ -45,6 +47,8 @@ pub struct Settings {
     pub sound: bool,
     /// Share the clipboard with the session.
     pub clipboard: bool,
+    /// Also use RDP's UDP side channel when the server offers it (off by default; experimental).
+    pub udp: bool,
     pub env_password: Option<Secret>,
 }
 
@@ -276,6 +280,7 @@ impl App {
             scale_factor,
             sound: s.sound,
             clipboard: self.clipboard.backend_factory().map(rmstsc_session::ClipboardFactory::new),
+            udp: s.udp.then_some(rmstsc_session::UdpOffer::Default),
         };
         self.current = Some(Current {
             key: Self::credential_key(&request.host, request.port, &request.user),
@@ -526,11 +531,21 @@ impl App {
         self.request_redraw();
     }
 
-    /// The connection-info panel's rows. Round-trip time and data rates need our own socket
-    /// (plan 4), so they say so instead of showing a guess.
+    /// The connection-info panel's rows. Round-trip time and traffic come from the OS's statistics of
+    /// the session socket; while reconnecting, or where the OS has none, they read "—".
     fn info_panel(&mut self, link: Link, certificate: &str) -> InfoPanel {
         let now = Instant::now();
-        let not_measured = || "Not measured yet".to_owned();
+        let (round_trip, receiving, sending) = match self.session.as_ref().and_then(|s| s.link.stats()) {
+            Some(stats) => {
+                let traffic = |rate, total| format!("{} ({} in total)", format_bit_rate(rate), format_bytes(total));
+                (
+                    format_round_trip(stats.round_trip),
+                    traffic(self.stats.received.sample(now, stats.bytes_in), stats.bytes_in),
+                    traffic(self.stats.sent.sample(now, stats.bytes_out), stats.bytes_out),
+                )
+            }
+            None => ("—".to_owned(), "—".to_owned(), "—".to_owned()),
+        };
         let state = match (link, &self.status) {
             (Link::Reconnecting, Status::Reconnecting { attempt, .. }) => format!("Reconnecting (attempt {attempt})"),
             (Link::Reconnecting, _) => "Reconnecting".to_owned(),
@@ -552,7 +567,7 @@ impl App {
             sections: vec![
                 (
                     "NETWORK",
-                    vec![("State", state), ("Round-trip time", not_measured()), ("Speed", not_measured())],
+                    vec![("State", state), ("Round-trip time", round_trip), ("Receiving", receiving), ("Sending", sending)],
                 ),
                 (
                     "DISPLAY",

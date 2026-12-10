@@ -1,0 +1,84 @@
+# Reference
+
+Build prerequisites, every option of both clients, certificate handling, exit codes and the manual
+check against a real host. The short version is in the [README](../README.md).
+
+## Prerequisites
+
+- Rust 1.100.1, installed automatically through `rust-toolchain.toml` (rustup).
+- Both Windows targets for that toolchain, because `just check` checks both: `rustup target add aarch64-pc-windows-msvc x86_64-pc-windows-msvc` (run inside the project; the host's own target is already there).
+- LLVM with `clang-cl` on PATH, needed because the rustls crypto provider (`aws-lc-sys`) is built from C for ARM64: `winget install LLVM.LLVM` (installs the native build on ARM64; add `C:\Program Files\LLVM\bin` to PATH), `scoop install llvm` (then add `%USERPROFILE%\scoop\apps\llvm\current\bin` to PATH), or the Visual Studio "C++ Clang Compiler for Windows" component. `just check` stops early with a message if `clang-cl` is missing.
+- [`just`](https://github.com/casey/just) and a shell for it (Git Bash). On Windows the justfile runs `C:/Program Files/Git/bin/bash.exe` by full path, not `bash` from PATH, because on a machine with WSL that name resolves to the Linux shell. If Git is installed elsewhere, pass its bash: `just --shell <path-to-bash.exe> --shell-arg -cu check`.
+
+On Linux (tested on Ubuntu 24.04, including WSL):
+
+- `sudo apt install build-essential pkg-config clang cmake git rustup libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libasound2-dev libvulkan-dev mesa-vulkan-drivers vulkan-tools libva-dev vainfo mesa-utils` (the windowing, audio, Vulkan and VA-API packages are for the windowed client and hardware decode, plans 2 and 3).
+- `rustup default 1.100.1` (`rust-toolchain.toml` selects it inside the project).
+- `just` 1.59 or newer: `cargo install just --locked`. Ubuntu's packaged `just` is too old for this justfile.
+
+## Build
+
+```powershell
+just check   # Windows: cargo check on x64 and ARM64, plus clippy; Linux/macOS: check and clippy for the host
+just test    # unit and supervisor tests (all crates)
+just e2e     # end-to-end reconnect tests against the chaos proxy (run on the host architecture)
+```
+
+## Run
+
+The password is read only from the `RMSTSC_PASSWORD` environment variable. It is never a command-line option. The client keeps its own copy zeroed on drop, but the variable stays in the process environment (removing it needs `unsafe` in edition 2024, which the workspace forbids) and IronRDP keeps a copy in its configuration for the life of the session.
+
+```powershell
+$env:RMSTSC_PASSWORD = '<password>'
+cargo run -p rmstsc -- <host> --user <name> --duration 60 --metrics metrics.json
+```
+
+Options: `--port` (3389), `--domain`, `--width` (1280), `--height` (720), `--duration` seconds (0 = until Ctrl+C), `--silence-timeout` seconds (0 = off), `--cert-sha256` fingerprint, `--udp` (experimental, see below) with `--udp-version 1|2|3`, `--metrics` path for a JSON summary written on exit (connects, reconnect attempts, outages, round-trip time, bytes in and out), `--log-graphics` to log the graphics pipeline at debug level (including the codecs the client advertises and the server confirms, such as `avc420=true avc444=true`; all other logging stays at info).
+
+UDP: `--udp` also uses RDP's UDP side channel (reliable mode only) when the server offers it. It is off by default: when the server does not answer the offer, every connect waits about 10 s before it continues on TCP. Version 2 is offered unless `--udp-version` says otherwise; it is the only version the test host answered (`docs/superpowers/plans/2026-12-10-transport-resilience.md`, task 5).
+
+Liveness: the session socket has TCP keepalive (first probe after 5 s without traffic, dropped after 5 unanswered probes) and drops when sent data stays unacknowledged for 15 s, so the operating system ends a dead connection within about 15 s. After a drop, the next attempt starts as soon as the route to the server is back. Input keepalive is sent every 10 s so that a dead TCP link fails on write, and a connection attempt that produces no event for 15 s is abandoned. `--silence-timeout <seconds>` (0 = off, the default) additionally treats an established session as lost when the server sends nothing at all for that long. It is off by default because an idle remote desktop sends nothing, and at the pinned IronRDP commit there is no client request that makes a healthy server answer (no Refresh Rect or Suppress Output input, no client-initiated echo), so a quiet-but-healthy session cannot be told from a silently dead link. Turn it on (for example `--silence-timeout 60`) only if keepalive does not catch a dead link on your network, and accept that a session with a static desktop is then reconnected after that time.
+
+Security options (both off by default; each logs a warning when used):
+
+- By default the server certificate is validated (chain and server name) and only NLA (CredSSP) security is offered, so a man-in-the-middle cannot capture the password. Connect by the name in the server's certificate. The TLS backend is rustls; trust roots come from the Windows certificate store through `rustls-native-certs`, which reads only the current user's `Root` store (`Cert:\CurrentUser\Root`) and skips expired roots and roots not valid for server authentication. It does not use the bundled webpki roots, and it does not read the `CA` (intermediate) store, so a server must send its intermediates. A certificate imported into `Cert:\CurrentUser\Root` is therefore trusted; one placed only in `LocalMachine\Root` is trusted only if Windows shows it in the current user's merged `Root` view.
+- Self-signed servers: pin the certificate with `--cert-sha256 <64 hex digits>` (case-insensitive; colons or spaces allowed), the SHA-256 over the certificate's DER bytes. A certificate with that fingerprint is accepted even though it is untrusted; any other untrusted certificate is rejected and not retried (exit code 3). Prefer this over `--insecure-accept-any-certificate`: it trusts one exact certificate and keeps the password safe from a man-in-the-middle. To find the fingerprint, connect once without the flag: the rejected certificate's fingerprint is logged at warn level (`sha256=...`); verify it out of band (for example `Get-FileHash -Algorithm SHA256` of the exported `.cer`, or `certutil -hashfile server.cer SHA256`) before copying it into `--cert-sha256`. The pin is an exception to normal validation, not a restriction: a certificate that the Windows store already trusts is accepted whether or not it matches the pin (IronRDP consults the pin only after strict validation fails). The flag cannot be combined with `--insecure-accept-any-certificate`. Importing the certificate into `Cert:\CurrentUser\Root` and connecting by a name in the certificate also works.
+- `--insecure-accept-any-certificate` skips certificate validation (needed for servers with self-signed certificates). The password can then be stolen by anyone on the network path.
+- `--allow-tls-only` also offers plain TLS security without NLA, for servers that do not support NLA. The password is then sent in the graphical login after the TLS handshake.
+
+Shutdown: Ctrl+C (or `--duration` expiring) asks the session to close and waits at most 5 s for the server to acknowledge. A second Ctrl+C does not force-quit; the process exits on its own after that bound.
+
+## Windowed client
+
+```powershell
+cargo run --release -p rmstsc-gui
+```
+
+Without arguments it opens the connection dialog (computer, user name, password, display size, scaling). The password is typed there, held only in memory, and saved only if "Remember password" is ticked, then only in Windows Credential Manager and only after a successful login. `cargo run --release -p rmstsc-gui -- <host> --user <name>` skips the dialog when a saved password exists or `RMSTSC_PASSWORD` is set.
+
+Options: `--port`, `--domain`, `--width` and `--height` (1280 x 800), `--fullscreen` (the session gets the monitor's resolution), `--scale native|fit|stretch` (native 1:1 with scrollbars is the default, as in mstsc), `--cert-sha256`, `--insecure-accept-any-certificate`, `--allow-tls-only`, `--no-sound`, `--no-clipboard`, `--udp`, `--log-graphics`. Exit codes are the same as below.
+
+- The session's resolution is fixed at connect, as in mstsc. Ctrl+Alt+S switches smart sizing, Ctrl+Alt+Enter full screen.
+- In full screen a toolbar appears at the top edge (pin, connection info, smart sizing, minimise, leave full screen, disconnect), and the Windows key, Alt+Tab, Alt+Esc, Alt+Space, Alt+F4 and Ctrl+Esc go to the remote computer. In a normal window they act locally. Ctrl+Alt+Del cannot be captured by any program.
+- The clipboard (text, images, files) is shared and the session's audio plays locally. As in mstsc, something copied locally while the session window is active is not offered to the remote side; copy it in the other program first, then switch.
+- When the connection drops, a card shows the reconnect countdown with "Try now" and "Disconnect"; the picture stays, dimmed.
+- Windows is the verified platform ([docs/verification.md](verification.md)). On Linux the client builds and its tests run in CI, but saved passwords, clipboard, system keys and the Windows look are not implemented there yet.
+
+## Exit codes
+
+| Code | Meaning |
+|------|---------|
+| 0 | Closed by the user (Ctrl+C) or `--duration` reached |
+| 1 | Engine construction or runtime error (invalid configuration, cannot start the runtime); the message is printed to stderr |
+| 2 | Authentication failed (not retried) |
+| 3 | Protocol negotiation failed, certificate rejected, or the server rejected the login without a clear authentication error (not retried before a first successful connection) |
+| 4 | Server ended the session deliberately (logoff, administrative disconnect, replaced by another connection, idle or session timeout, access or licensing denial, or a reason the client does not recognise). Recoverable server-side errors (out of memory, a crashed session component, server shutdown or reboot, RDP protocol errors) are retried like a lost link |
+| 5 | Reconnect attempts exhausted or outage too long |
+| 64 | `RMSTSC_PASSWORD` is not set |
+
+## Manual check against a real Windows host
+
+1. Start a session with `--metrics metrics.json` and no `--duration`.
+2. Disable the host's network adapter (or yours) for about 75 seconds, then re-enable it. A shorter drop usually does not break the TCP connection when the address stays the same, so the session rides through it without a reconnect (see [docs/verification.md](verification.md)).
+3. Confirm the log shows `reconnecting` followed by `connected`.
+4. Press Ctrl+C and confirm `metrics.json` has exactly one entry in `outages_ms`.

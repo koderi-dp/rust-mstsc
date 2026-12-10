@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use rmstsc_chaos::ChaosProxy;
 use rmstsc_resilience::{Backoff, Limits, ReconnectController, StopReason};
-use rmstsc_session::{IronRdpEngine, SessionEvent, Supervisor, Target};
+use rmstsc_session::{IronRdpEngine, SessionEvent, Supervisor, Target, UdpOffer};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -15,6 +15,7 @@ struct Rig {
     _server: support::TestServer,
     proxy: ChaosProxy,
     framebuffer: rmstsc_session::SharedFramebuffer,
+    link: rmstsc_session::SharedLink,
     rx: mpsc::Receiver<SessionEvent>,
     close: CancellationToken,
     task: tokio::task::JoinHandle<StopReason>,
@@ -35,11 +36,12 @@ async fn rig_on(server: support::TestServer, password: &str, tweak: impl FnOnce(
     tweak(&mut target);
     let engine = IronRdpEngine::new(&target).unwrap();
     let framebuffer = engine.framebuffer();
+    let link = engine.link();
     let (tx, rx) = mpsc::channel(256);
     let close = CancellationToken::new();
     let supervisor = Supervisor::new(engine, ReconnectController::new(Backoff::default(), Limits::default()));
     let task = tokio::spawn(supervisor.run(tx, close.clone()));
-    Rig { _server: server, proxy, framebuffer, rx, close, task }
+    Rig { _server: server, proxy, framebuffer, link, rx, close, task }
 }
 
 /// Consumes events until `pred` matches one; returns it.
@@ -82,6 +84,19 @@ async fn connects_and_receives_a_frame() {
         assert!(close_enough, "framebuffer does not hold the server's picture");
         assert_eq!(dirty, rmstsc_session::Rect { x: 0, y: 0, width: 800, height: 600 });
         r.close.cancel();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn asking_for_udp_does_no_harm_when_the_server_offers_none() {
+    limit(async {
+        // The test server offers no UDP side channel, so the session must stay on TCP and work.
+        let mut r = rig_with("pass", |t| t.udp = Some(UdpOffer::Default)).await;
+        wait_for(&mut r.rx, |e| matches!(e, SessionEvent::Connected)).await;
+        wait_for(&mut r.rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+        r.close.cancel();
+        assert_eq!(r.task.await.unwrap(), StopReason::UserClosed);
     })
     .await;
 }
@@ -151,6 +166,23 @@ async fn user_close_stops_cleanly() {
         .await
         .expect("no stop within 5 s");
         assert!(matches!(ev, SessionEvent::Stopped(StopReason::UserClosed)), "got {ev:?}");
+    })
+    .await;
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[tokio::test]
+async fn the_link_reports_traffic_and_lets_go_of_the_socket_when_the_session_ends() {
+    limit(async {
+        let mut r = rig("pass").await;
+        wait_for(&mut r.rx, |e| matches!(e, SessionEvent::Connected)).await;
+        wait_for(&mut r.rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+        let stats = r.link.stats().expect("a connected session has link statistics");
+        assert!(stats.bytes_in > 0 && stats.bytes_out > 0, "{stats:?}");
+        r.close.cancel();
+        wait_for(&mut r.rx, |e| matches!(e, SessionEvent::Stopped(_))).await;
+        // A duplicate still held would keep the connection open after IronRDP closed it.
+        assert_eq!(r.link.stats(), None);
     })
     .await;
 }

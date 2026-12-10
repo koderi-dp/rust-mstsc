@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use rmstsc_session::SessionEvent;
+use rmstsc_session::{LinkStats, SessionEvent};
 
 #[derive(Default, serde::Serialize, Debug, PartialEq)]
 pub struct Metrics {
@@ -11,8 +11,17 @@ pub struct Metrics {
     /// Time from `Reconnecting` to the next `Connected` (or to `Stopped` if none came). Only outages of an established session count.
     pub outages_ms: Vec<u64>,
     pub stop_reason: Option<String>,
+    /// The smallest and the latest round-trip time TCP measured, sampled once a second.
+    pub round_trip_ms_min: Option<f64>,
+    pub round_trip_ms_last: Option<f64>,
+    /// Bytes received and sent, summed over all connections of the run.
+    pub bytes_in: u64,
+    pub bytes_out: u64,
     #[serde(skip)]
     outage_started: Option<Duration>,
+    /// The current connection's byte counters at the last sample.
+    #[serde(skip)]
+    link_seen: (u64, u64),
 }
 
 fn millis(d: Duration) -> u64 {
@@ -20,6 +29,27 @@ fn millis(d: Duration) -> u64 {
 }
 
 impl Metrics {
+    /// Takes one sample of the current connection's statistics. Its byte counters start at zero
+    /// with every connection, so only their increase is added; a counter that went down belongs to
+    /// a new connection, whose bytes all count.
+    pub fn record_link(&mut self, stats: LinkStats) {
+        let (last_in, last_out) = self.link_seen;
+        let (new_in, new_out) = if stats.bytes_in < last_in || stats.bytes_out < last_out {
+            (stats.bytes_in, stats.bytes_out)
+        } else {
+            (stats.bytes_in - last_in, stats.bytes_out - last_out)
+        };
+        self.bytes_in += new_in;
+        self.bytes_out += new_out;
+        self.link_seen = (stats.bytes_in, stats.bytes_out);
+        let round_trip = stats.round_trip.as_secs_f64() * 1000.0;
+        self.round_trip_ms_last = Some(round_trip);
+        // Zero means TCP has not measured a round trip yet.
+        if !stats.round_trip.is_zero() && self.round_trip_ms_min.is_none_or(|min| round_trip < min) {
+            self.round_trip_ms_min = Some(round_trip);
+        }
+    }
+
     pub fn record(&mut self, event: &SessionEvent, elapsed_since_start: Duration) {
         match event {
             SessionEvent::Connecting { .. } | SessionEvent::InputReset | SessionEvent::Pointer(_) => {}

@@ -8,6 +8,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::engine::{Engine, EngineEvent, offer_frame};
 use crate::input::{InputSource, SessionInput, input_channel};
+use crate::network::NetworkChanges;
 use crate::pointer::PointerEvent;
 
 /// IronRDP adds its own fixed one-second delay after we answer a reconnect prompt.
@@ -52,13 +53,14 @@ pub struct Supervisor<E: Engine> {
     controller: ReconnectController,
     input: InputSource,
     retry_now: RetryNow,
+    network: NetworkChanges,
 }
 
 impl<E: Engine> Supervisor<E> {
     pub fn new(engine: E, controller: ReconnectController) -> Self {
         // Without `with_input` there is no input: the sender is dropped at once.
         let (_, input) = input_channel(1);
-        Self { engine, controller, input, retry_now: RetryNow::default() }
+        Self { engine, controller, input, retry_now: RetryNow::default(), network: NetworkChanges::default() }
     }
 
     /// A handle that cuts short the wait before the next reconnect attempt.
@@ -74,6 +76,15 @@ impl<E: Engine> Supervisor<E> {
         self
     }
 
+    /// Takes the network-change signal. A change that arrives during a connection attempt or
+    /// during the wait before the next one starts that next attempt at once. The attempt and
+    /// outage limits stay as they are.
+    #[must_use]
+    pub fn with_network_changes(mut self, network: NetworkChanges) -> Self {
+        self.network = network;
+        self
+    }
+
     /// Runs until a stop decision. Always sends `Stopped` last.
     pub async fn run(mut self, out: mpsc::Sender<SessionEvent>, close: CancellationToken) -> StopReason {
         let reason = self.run_inner(&out, &close).await;
@@ -82,13 +93,17 @@ impl<E: Engine> Supervisor<E> {
     }
 
     async fn run_inner(&mut self, out: &mpsc::Sender<SessionEvent>, close: &CancellationToken) -> StopReason {
-        let Self { engine, controller, input, retry_now } = self;
+        let Self { engine, controller, input, retry_now, network } = self;
         let input = &mut input.0;
         let mut attempt = 0u32;
         loop {
             if close.is_cancelled() {
                 return StopReason::UserClosed;
             }
+            // The change count when the running connection attempt started; `None` while a
+            // connection is up. A change after this point means the attempt was made on a network
+            // that has since returned or moved, so the wait after it is skipped.
+            let mut attempt_baseline = Some(network.count());
             drop(out.send(SessionEvent::Connecting { attempt }).await);
             let (tx, mut rx) = mpsc::channel(64);
             let (run_input, run_input_rx) = mpsc::channel::<SessionInput>(RUN_INPUT_CAPACITY);
@@ -124,6 +139,7 @@ impl<E: Engine> Supervisor<E> {
                         // Drop whatever was queued while no connection was up.
                         while input.try_recv().is_ok() {}
                         controller.on_connected(now());
+                        attempt_baseline = None;
                         drop(out.send(SessionEvent::InputReset).await);
                         drop(out.send(SessionEvent::Connected).await);
                         connected = true;
@@ -163,7 +179,10 @@ impl<E: Engine> Supervisor<E> {
                                     }
                                     () = tokio::time::sleep(wait) => {}
                                     () = retry_now.0.notified() => {}
+                                    () = network.changed_since(attempt_baseline.unwrap_or_else(|| network.count())) => {}
                                 }
+                                // The cookie reconnect is a connection attempt of its own.
+                                attempt_baseline = Some(network.count());
                                 let _ = respond.send(true);
                             }
                             Decision::Stop(r) => {
@@ -185,6 +204,7 @@ impl<E: Engine> Supervisor<E> {
                         () = close.cancelled() => return StopReason::UserClosed,
                         () = tokio::time::sleep(delay) => {}
                         () = retry_now.0.notified() => {}
+                        () = network.changed_since(attempt_baseline.unwrap_or_else(|| network.count())) => {}
                     }
                     attempt = next;
                 }

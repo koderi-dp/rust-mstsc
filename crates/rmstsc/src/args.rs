@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use rmstsc_session::{Secret, Target};
+use rmstsc_session::{Secret, Target, UdpOffer};
 
 /// The password is deliberately not an option: it is read from `RMSTSC_PASSWORD`.
 #[derive(clap::Parser, Debug)]
@@ -41,6 +41,13 @@ pub struct Args {
     /// client advertises and the server confirms. Other crates stay at info.
     #[arg(long)]
     pub log_graphics: bool,
+    /// Use RDP's UDP side channel when the server offers it. Experimental: when the UDP setup
+    /// fails, the connection is delayed by about 10 s before it continues on TCP.
+    #[arg(long)]
+    pub udp: bool,
+    /// The highest RDP-UDP protocol version to offer with --udp (1, 2 or 3; default 2).
+    #[arg(long, value_name = "1|2|3", requires = "udp", value_parser = clap::value_parser!(u8).range(1..=3))]
+    pub udp_version: Option<u8>,
 }
 
 pub fn target_from(args: &Args, password: String) -> Target {
@@ -61,5 +68,11 @@ pub fn target_from(args: &Args, password: String) -> Target {
         scale_factor: None,
         sound: false,
         clipboard: None,
+        udp: args.udp.then_some(match args.udp_version {
+            None => UdpOffer::Default,
+            Some(1) => UdpOffer::V1,
+            Some(2) => UdpOffer::V2,
+            Some(_) => UdpOffer::V3,
+        }),
     }
 }

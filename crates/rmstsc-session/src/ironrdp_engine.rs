@@ -1,9 +1,7 @@
-use std::collections::HashMap;
 use std::fmt;
-use std::sync::OnceLock;
 use std::time::Duration;
 
-use ironrdp_client::config::{ClipboardType, Config, ConfigBuilder, Destination};
+use ironrdp_client::config::{ClipboardType, Config, ConfigBuilder, Destination, UdpVersion};
 use ironrdp_client::output_channel::output_channel;
 use ironrdp_client::rdp::{AutoReconnectDecision, DesktopUpdate, RdpClient, RdpInputEvent, RdpOutputEvent};
 use ironrdp_pdu::geometry::InclusiveRectangle;
@@ -13,6 +11,7 @@ use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
 use ironrdp_pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode};
 use ironrdp_pdu::rdp::session_info::LogonErrorNotificationType;
 use ironrdp_session::GracefulDisconnectReason;
+use rmstsc_platform::{Liveness, apply_liveness};
 use rmstsc_resilience::{ConnectFailure, SessionEnd};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -24,6 +23,7 @@ use crate::clipboard::ClipboardFactory;
 use crate::engine::{Engine, EngineEvent, offer_frame};
 use crate::framebuffer::SharedFramebuffer;
 use crate::input::SessionInput;
+use crate::link::SharedLink;
 use crate::pointer::{PointerEvent, PointerShape};
 
 /// IronRDP's own cookie-reconnect budget; our supervisor applies the real policy
@@ -31,6 +31,16 @@ use crate::pointer::{PointerEvent, PointerShape};
 const IRONRDP_RECONNECT_ATTEMPTS: u32 = 20;
 
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+/// When the OS gives up on a silent link. An idle connection is probed after 5 s and dropped after
+/// 5 unanswered probes one second apart (10 s). Data in flight, which the input keepalive above
+/// guarantees every 10 s, drops the connection when it stays unacknowledged for 15 s. Without
+/// these settings a dead link was noticed after 28 s at best and after minutes at worst.
+const LIVENESS: Liveness = Liveness {
+    idle: Duration::from_secs(5),
+    probe_interval: Duration::from_secs(1),
+    probes: 5,
+    unacked_limit: Duration::from_secs(15),
+};
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// A connection attempt (TCP, TLS, NLA, capability exchange) that produces no event for this long is abandoned.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -143,6 +153,24 @@ pub struct Target {
     /// Share the clipboard with the server through this backend; `None` turns clipboard
     /// redirection off.
     pub clipboard: Option<ClipboardFactory>,
+    /// Also use RDP's UDP side channel (MS-RDPEUDP) when the server offers it, offering this
+    /// protocol version; `None` (the default) keeps the session on TCP alone. Experimental: when
+    /// the UDP setup fails, the session continues on TCP only after about 10 s.
+    pub udp: Option<UdpOffer>,
+}
+
+/// The highest RDP-UDP protocol version offered when the UDP side channel is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UdpOffer {
+    /// Version 2, not IronRDP's default of 3: version 2 is what the Windows host we measured
+    /// answers; versions 1 and 3 timed out there (2026-12-10).
+    Default,
+    /// Version 1: MS-RDPEUDP.
+    V1,
+    /// Version 2: MS-RDPEUDP with shorter retransmit and acknowledgement delays.
+    V2,
+    /// Version 3: MS-RDPEUDP2.
+    V3,
 }
 
 pub struct IronRdpEngine {
@@ -151,6 +179,8 @@ pub struct IronRdpEngine {
     silence_timeout: Option<Duration>,
     /// Shared with the window and kept across engine runs, so the picture survives reconnects.
     framebuffer: SharedFramebuffer,
+    /// The current connection's socket, for its statistics.
+    link: SharedLink,
 }
 
 impl IronRdpEngine {
@@ -169,6 +199,7 @@ impl IronRdpEngine {
         } else {
             CertificateValidation::Strict
         };
+        let link = SharedLink::default();
         let mut builder = ConfigBuilder::new()
             .with_certificate_validation(validation)
             // NLA (CredSSP) is always offered; plain TLS only on explicit opt-in.
@@ -190,8 +221,29 @@ impl IronRdpEngine {
             // Periodic synthetic input makes a dead TCP link fail on write instead of idling forever.
             .with_input_keepalive_interval(KEEPALIVE_INTERVAL)
             .with_tcp_connect_attempt_timeout(TCP_CONNECT_TIMEOUT)
+            .with_tcp_stream_hook({
+                let link = link.clone();
+                std::sync::Arc::new(move |stream: &tokio::net::TcpStream| {
+                    prepare_socket(stream)?;
+                    // Statistics are a nicety: without them the session goes on.
+                    if let Err(error) = link.attach(stream) {
+                        tracing::warn!(kind = ?error.kind(), "cannot keep a handle on the session socket; no link statistics");
+                    }
+                    Ok(())
+                })
+            })
             .with_sound(target.sound)
+            .with_udp_transport(target.udp.is_some())
             .with_clipboard(if target.clipboard.is_some() { ClipboardType::Enable } else { ClipboardType::Disable });
+        let udp_version = match target.udp {
+            None => None,
+            Some(UdpOffer::V1) => Some(UdpVersion::V1),
+            Some(UdpOffer::Default | UdpOffer::V2) => Some(UdpVersion::V2),
+            Some(UdpOffer::V3) => Some(UdpVersion::V3),
+        };
+        if let Some(version) = udp_version {
+            builder = builder.with_udp_offer_version(version);
+        }
         if let Some(domain) = &target.domain {
             builder = builder.with_domain(domain.clone());
         }
@@ -210,6 +262,7 @@ impl IronRdpEngine {
             clipboard: target.clipboard.clone(),
             silence_timeout: target.silence_timeout,
             framebuffer: SharedFramebuffer::new(),
+            link,
         })
     }
 
@@ -218,6 +271,21 @@ impl IronRdpEngine {
     pub fn framebuffer(&self) -> SharedFramebuffer {
         self.framebuffer.clone()
     }
+
+    /// The connection every engine run uses, for round-trip time and traffic. Clone it before
+    /// handing the engine to the supervisor.
+    pub fn link(&self) -> SharedLink {
+        self.link.clone()
+    }
+}
+
+/// Called by IronRDP for every freshly connected session socket. A failure is logged and the
+/// connection goes on: slower detection of a dead link is better than no session.
+fn prepare_socket(stream: &tokio::net::TcpStream) -> std::io::Result<()> {
+    if let Err(error) = apply_liveness(&socket2::SockRef::from(stream), &LIVENESS) {
+        tracing::warn!(kind = ?error.kind(), "cannot set keepalive on the session socket; a dead link will be noticed late");
+    }
+    Ok(())
 }
 
 /// `ironrdp_error::Error` has no context accessor; its `Display` starts with `[context]`.
@@ -321,32 +389,15 @@ pub(crate) fn classify_error_info(info: ErrorInfo) -> SessionEnd {
     }
 }
 
-/// IronRDP at the pinned commit reports a Set Error Info disconnect only as
-/// `GracefulDisconnectReason::Other(ErrorInfo::description())`; the numeric code is dropped on the
-/// way. The description is fixed text per code, so the code is recovered by looking the text up in a
-/// table built from IronRDP's own descriptions. Anything not found (including MCS disconnect
-/// reasons) is treated as a deliberate server decision and is final.
-pub(crate) fn classify_disconnect_description(description: &str) -> SessionEnd {
-    use num_traits::FromPrimitive as _;
-    static TABLE: OnceLock<HashMap<String, SessionEnd>> = OnceLock::new();
-    let table = TABLE.get_or_init(|| {
-        let mut table = HashMap::new();
-        // Set Error Info codes span 0x0 to about 0x1200.
-        for code in 0..0x2000u32 {
-            if let Some(info) = ErrorInfo::from_u32(code) {
-                table.entry(info.description()).or_insert_with(|| classify_error_info(info));
-            }
-        }
-        table
-    });
-    table.get(description).copied().unwrap_or(SessionEnd::ServerClosed)
-}
-
+/// How a session the server ended gracefully is classified. A Set Error Info code
+/// ([MS-RDPBCGR] 2.2.5.1.1) decides by [`classify_error_info`]; an MCS disconnect without one
+/// is a deliberate server decision and is final.
 pub(crate) fn classify_termination(result: &Result<GracefulDisconnectReason, impl Sized>) -> SessionEnd {
     match result {
         Ok(GracefulDisconnectReason::UserInitiated) => SessionEnd::UserClosed,
         Ok(GracefulDisconnectReason::ServerInitiated) => SessionEnd::ServerClosed,
-        Ok(GracefulDisconnectReason::Other(description)) => classify_disconnect_description(description),
+        Ok(GracefulDisconnectReason::ErrorInfo(info)) => classify_error_info(*info),
+        Ok(GracefulDisconnectReason::Other(_)) => SessionEnd::ServerClosed,
         Err(_) => SessionEnd::TransportLost,
     }
 }
@@ -362,6 +413,7 @@ impl Engine for IronRdpEngine {
         let silence_timeout = self.silence_timeout;
         let framebuffer = self.framebuffer.clone();
         let clipboard = self.clipboard.clone();
+        let link = self.link.clone();
         let (done_tx, done_rx) = oneshot::channel::<()>();
         // `RdpClient::run` is not `Send`, so each run lives on its own thread with a
         // current-thread runtime and a `LocalSet`.
@@ -370,7 +422,14 @@ impl Engine for IronRdpEngine {
             match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                 Ok(rt) => {
                     let local = tokio::task::LocalSet::new();
-                    local.block_on(&rt, drive(config, clipboard, silence_timeout, framebuffer, thread_events, input, close));
+                    let run = drive(config, clipboard, silence_timeout, framebuffer, thread_events.clone(), input, close);
+                    let end = local.block_on(&rt, run);
+                    // However the run ended, the duplicate must not keep its connection open. Before
+                    // `Ended`: the supervisor may then start the next run, which attaches its own socket.
+                    link.detach();
+                    if let Some(end) = end {
+                        drop(thread_events.blocking_send(EngineEvent::Ended(end)));
+                    }
                 }
                 Err(e) => {
                     tracing::error!("cannot build runtime for IronRDP engine: {e}");
@@ -470,7 +529,7 @@ pub(crate) fn map_input(input: SessionInput) -> RdpInputEvent {
 }
 
 /// Runs one IronRDP client to completion, translating its output events and forwarding input.
-/// Must be called inside a `LocalSet`.
+/// Returns how the run ended, or `None` when nobody listens any more. Must be called inside a `LocalSet`.
 async fn drive(
     config: Config,
     clipboard: Option<ClipboardFactory>,
@@ -479,7 +538,7 @@ async fn drive(
     events: mpsc::Sender<EngineEvent>,
     mut input_rx: mpsc::Receiver<SessionInput>,
     close: CancellationToken,
-) {
+) -> Option<SessionEnd> {
     let (out_tx, mut out_rx) = output_channel(64);
     // Desktop updates carry only the changed region, which the framebuffer accumulates; full-image
     // events would copy the whole desktop for every change.
@@ -562,7 +621,7 @@ async fn drive(
                 offer_frame(&events, EngineEvent::FrameReady);
                 if events.is_closed() {
                     run.abort();
-                    return;
+                    return None;
                 }
                 None
             }
@@ -597,10 +656,10 @@ async fn drive(
             && events.send(ev).await.is_err()
         {
             run.abort();
-            return;
+            return None;
         }
     };
-    drop(events.send(EngineEvent::Ended(end)).await);
+    Some(end)
 }
 
 #[cfg(test)]
@@ -609,6 +668,54 @@ mod tests {
     use super::*;
     use ironrdp_cliprdr::backend::ClipboardMessage;
 
+    fn target() -> Target {
+        Target { host: "h".into(), port: 3389, username: "u".into(), domain: None,
+                 password: Secret::new("p".into()), width: 800, height: 600,
+                 accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None,
+                 silence_timeout: None, scale_factor: None, sound: false, clipboard: None, udp: None }
+    }
+    #[tokio::test] async fn the_session_socket_gets_keepalive_and_a_bound_on_unacknowledged_data() {
+        let engine = IronRdpEngine::new(&target()).unwrap();
+        let hook = engine.config.tcp_stream_hook().expect("the engine must configure the socket");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let socket = socket2::SockRef::from(&stream);
+        assert!(!socket.keepalive().unwrap());
+        hook(&stream).unwrap();
+        assert!(socket.keepalive().unwrap());
+        assert_eq!(rmstsc_platform::keepalive_idle(&socket).unwrap(), Duration::from_secs(5));
+        #[cfg(any(windows, target_os = "linux"))]
+        assert_eq!(rmstsc_platform::unacked_limit(&socket).unwrap(), Some(Duration::from_secs(15)));
+    }
+    #[cfg(any(windows, target_os = "linux"))]
+    #[tokio::test] async fn the_engine_reads_statistics_from_the_latest_session_socket() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let engine = IronRdpEngine::new(&target()).unwrap();
+        let hook = engine.config.tcp_stream_hook().unwrap();
+        let link = engine.link();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let first = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (_first_server, _) = listener.accept().await.unwrap();
+        assert_eq!(link.stats(), None, "nothing is attached before IronRDP connects");
+        hook(&first).unwrap();
+        assert_eq!(link.stats().map(|s| s.bytes_out), Some(0));
+        // A reconnect: IronRDP hands over a new stream, which replaces the first.
+        let mut second = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut second_server, _) = listener.accept().await.unwrap();
+        hook(&second).unwrap();
+        second.write_all(&[1u8; 1234]).await.unwrap();
+        let mut buffer = [0u8; 1234];
+        second_server.read_exact(&mut buffer).await.unwrap();
+        assert_eq!(link.stats().map(|s| s.bytes_out), Some(1234));
+        engine.link.detach();
+        assert_eq!(link.stats(), None);
+    }
+    #[test] fn a_dead_link_is_noticed_within_fifteen_seconds() {
+        assert!(LIVENESS.dead_idle_link_noticed_after() <= Duration::from_secs(15));
+        assert!(LIVENESS.unacked_limit <= Duration::from_secs(15));
+        // The probe must come before the input keepalive would hide an idle link.
+        assert!(LIVENESS.idle < KEEPALIVE_INTERVAL);
+    }
     #[test] fn secret_is_redacted() {
         let s = Secret::new("hunter2".into());
         assert_eq!(format!("{s:?}"), "***");
@@ -616,7 +723,7 @@ mod tests {
         let t = Target { host: "h".into(), port: 3389, username: "u".into(), domain: None,
                          password: s, width: 800, height: 600,
                          accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, silence_timeout: None, scale_factor: None,
-                         sound: false, clipboard: None };
+                         sound: false, clipboard: None, udp: None };
         assert!(!format!("{t:?}").contains("hunter2"));
     }
     #[test] fn input_is_mapped_to_ironrdp_events() {
@@ -665,14 +772,14 @@ mod tests {
         let t = Target { host: "127.0.0.1".into(), port: 3389, username: "u".into(), domain: None,
                          password: Secret::new("p".into()), width: 800, height: 600,
                          accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, silence_timeout: None, scale_factor: None,
-                         sound: false, clipboard: None };
+                         sound: false, clipboard: None, udp: None };
         assert!(IronRdpEngine::new(&t).is_ok());
     }
     fn secure_target() -> Target {
         Target { host: "h".into(), port: 3389, username: "u".into(), domain: None,
                  password: Secret::new("p".into()), width: 800, height: 600,
                  accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, silence_timeout: None, scale_factor: None,
-                         sound: false, clipboard: None }
+                         sound: false, clipboard: None, udp: None }
     }
     #[test] fn no_scale_factor_is_sent_by_default() {
         let e = IronRdpEngine::new(&secure_target()).unwrap();
@@ -710,6 +817,26 @@ mod tests {
         let on = IronRdpEngine::new(&t).unwrap();
         assert!(on.config.channels().sound);
         assert_eq!(on.config.connector().audio_playback_mode, Some(ironrdp_connector::AudioPlaybackMode::Client));
+    }
+    #[test] fn engine_uses_udp_only_when_asked() {
+        let mut t = secure_target();
+        t.udp = None;
+        assert!(!IronRdpEngine::new(&t).unwrap().config.udp_transport_enabled());
+        t.udp = Some(UdpOffer::Default);
+        assert!(IronRdpEngine::new(&t).unwrap().config.udp_transport_enabled());
+    }
+    #[test] fn engine_offers_the_chosen_udp_version() {
+        use ironrdp_client::config::UdpVersion;
+        let offered = |offer: UdpOffer| {
+            let mut t = secure_target();
+            t.udp = Some(offer);
+            IronRdpEngine::new(&t).unwrap().config.udp_offer_version()
+        };
+        // `Default` offers V2, the version the measured Windows host answers (not IronRDP's V3).
+        assert_eq!(offered(UdpOffer::Default), UdpVersion::V2);
+        assert_eq!(offered(UdpOffer::V1), UdpVersion::V1);
+        assert_eq!(offered(UdpOffer::V2), UdpVersion::V2);
+        assert_eq!(offered(UdpOffer::V3), UdpVersion::V3);
     }
     #[test] fn engine_redirects_the_clipboard_only_with_a_factory() {
         // Without a factory IronRDP would build its own Windows clipboard on the session thread,
@@ -848,12 +975,12 @@ mod tests {
         let prompt = RdpOutputEvent::AutoReconnecting { disconnect_reason: 0, attempt: 2, maximum_attempts: 20, response: tx };
         assert!(matches!(map_output_event(prompt), Action::Prompt { attempt: 2, .. }));
     }
-    #[test] fn error_info_descriptions_are_classified() {
+    #[test] fn error_info_codes_are_classified() {
         use ironrdp_pdu::rdp::server_error_info::{
             ErrorInfo as E, ProtocolIndependentCode as P, ProtocolIndependentLicensingCode as L, RdpSpecificCode as S,
         };
         use ironrdp_session::GracefulDisconnectReason as R;
-        let ended = |info: E| classify_termination(&Ok::<_, ()>(R::Other(info.description())));
+        let ended = |info: E| classify_termination(&Ok::<_, ()>(R::ErrorInfo(info)));
         // Deliberate, final: logoff, admin action, replaced, timeouts, denials, licensing.
         for info in [
             E::ProtocolIndependentCode(P::LogoffByUser),
@@ -884,20 +1011,32 @@ mod tests {
         ] {
             assert_eq!(ended(info), SessionEnd::TransportLost, "{info:?}");
         }
-        // Unknown text and a bare MCS provider disconnect stay final.
+        // Other MCS disconnect reasons and a bare MCS provider disconnect stay final.
         assert_eq!(classify_termination(&Ok::<_, ()>(R::Other("who knows".into()))), SessionEnd::ServerClosed);
         assert_eq!(classify_termination(&Ok::<_, ()>(R::ServerInitiated)), SessionEnd::ServerClosed);
     }
     #[test] fn every_decodable_error_info_code_is_classified_consistently() {
         use ironrdp_pdu::rdp::server_error_info::ErrorInfo as E;
+        use ironrdp_session::GracefulDisconnectReason as R;
         use num_traits::FromPrimitive as _;
         let mut seen = 0;
         for code in 0..0x2000u32 {
             let Some(info) = E::from_u32(code) else { continue };
             seen += 1;
-            assert_eq!(classify_error_info(info), classify_disconnect_description(&info.description()), "code {code:#x}: {info:?}");
+            assert_eq!(classify_error_info(info), classify_termination(&Ok::<_, ()>(R::ErrorInfo(info))), "code {code:#x}: {info:?}");
         }
         assert!(seen > 100, "expected the full set of Set Error Info codes, found {seen}");
+    }
+    #[test] fn a_set_error_info_ending_is_mapped_and_its_code_shows_in_the_log() {
+        use ironrdp_pdu::rdp::server_error_info::{ErrorInfo as E, ProtocolIndependentCode as P};
+        use ironrdp_session::GracefulDisconnectReason as R;
+        let reboot = RdpOutputEvent::Terminated(Ok(R::ErrorInfo(E::ProtocolIndependentCode(P::ServerReboot))));
+        assert!(matches!(map_output_event(reboot), Action::End(SessionEnd::TransportLost)));
+        let logoff = RdpOutputEvent::Terminated(Ok(R::ErrorInfo(E::ProtocolIndependentCode(P::LogoffByUser))));
+        assert!(matches!(map_output_event(logoff), Action::End(SessionEnd::ServerClosed)));
+        // `map_output_event` logs the reason with `Debug`, which must name the code.
+        let reason = format!("{:?}", R::ErrorInfo(E::ProtocolIndependentCode(P::LogoffByUser)));
+        assert!(reason.contains("LogoffByUser"), "{reason}");
     }
     #[test] fn secret_is_zeroized_on_drop() {
         fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>(_: &T) {}

@@ -4,7 +4,7 @@ use std::thread::JoinHandle;
 
 use rmstsc_resilience::{Backoff, Limits, ReconnectController};
 use rmstsc_session::{
-    InputHandle, IronRdpEngine, RetryNow, SessionEvent, SharedFramebuffer, Supervisor, Target, input_channel,
+    InputHandle, IronRdpEngine, NetworkChanges, RetryNow, SessionEvent, SharedFramebuffer, SharedLink, Supervisor, Target, input_channel, watch_route,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -48,6 +48,8 @@ impl ironrdp_cliprdr::backend::ClipboardMessageProxy for ClipboardToSession {
 pub struct SessionHandle {
     pub input: InputHandle,
     pub framebuffer: SharedFramebuffer,
+    /// The current connection's round-trip time and traffic, for the connection-info panel.
+    pub link: SharedLink,
     /// Ends the wait before the next reconnect attempt (the reconnect card's "Try now").
     pub retry_now: RetryNow,
     close: CancellationToken,
@@ -75,17 +77,23 @@ impl Drop for SessionHandle {
 /// its configuration.
 pub fn start(target: Target, proxy: EventLoopProxy<UserEvent>) -> anyhow::Result<SessionHandle> {
     let engine = IronRdpEngine::new(&target)?;
+    let (host, port) = (target.host.clone(), target.port);
     drop(target);
     let framebuffer = engine.framebuffer();
+    let link = engine.link();
     let (input, source) = input_channel(256);
     let close = CancellationToken::new();
-    let supervisor =
-        Supervisor::new(engine, ReconnectController::new(Backoff::default(), Limits::default())).with_input(source);
+    let network = NetworkChanges::default();
+    let supervisor = Supervisor::new(engine, ReconnectController::new(Backoff::default(), Limits::default()))
+        .with_input(source)
+        .with_network_changes(network.clone());
     let retry_now = supervisor.retry_now();
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     let run_close = close.clone();
     let thread = std::thread::Builder::new().name("rmstsc-session".into()).spawn(move || {
         runtime.block_on(async move {
+            // Ends with the runtime, when this thread is done.
+            let _route_watch = watch_route(host, port, network);
             let (tx, mut rx) = mpsc::channel(256);
             let supervisor = tokio::spawn(supervisor.run(tx, run_close));
             while let Some(event) = rx.recv().await {
@@ -97,5 +105,5 @@ pub fn start(target: Target, proxy: EventLoopProxy<UserEvent>) -> anyhow::Result
             drop(supervisor.await);
         });
     })?;
-    Ok(SessionHandle { input, framebuffer, retry_now, close, thread: Some(thread) })
+    Ok(SessionHandle { input, framebuffer, link, retry_now, close, thread: Some(thread) })
 }

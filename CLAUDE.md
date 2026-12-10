@@ -13,7 +13,8 @@ decode: see "Platforms" in `docs/05-roadmap.md`.
 
 - `docs/05-roadmap.md`: the eight plans and why we build on IronRDP. Read first.
 - `docs/superpowers/plans/2026-12-09-resilient-client-core.md`: plan 1, task level.
-- `README.md`: prerequisites, build, run, flags, exit codes, manual host check.
+- `README.md`: the short introduction; keep it short. `docs/reference.md`:
+  prerequisites, build, run, flags, exit codes, manual host check.
 - `docs/verification.md`: what has been run where, with results, and the
   hardware inventory of the machines tested.
 - Background, only when needed: `docs/01-mstsc-reverse-engineering.md`,
@@ -63,9 +64,13 @@ just e2e     # end-to-end reconnect tests (host architecture only)
 - No general log-level option: the debug output of the authentication and
   connection crates is not audited for secrets. `--log-graphics` raises only
   `ironrdp_egfx` to debug.
-- IronRDP is pinned to commit `5f0c63d7db4e93ec759afaef003a968358e7eec2`.
-  Never depend on a branch; an upgrade is a deliberate task. Its source is in
-  cargo's git checkout cache.
+- IronRDP comes from our fork `koderi-dp/Iron-rdp`, pinned to commit
+  `8802edecf64c12e10f16d8190e6117f2d107ff3d` (branch `rmstsc/tcp-stream-hook`:
+  upstream `5f0c63d7db4e93ec759afaef003a968358e7eec2` plus our changes, since
+  2026-12-10: the TCP stream hook and the disconnect code). Never depend on a branch; moving the pin or the upstream base
+  is a deliberate task. A change to IronRDP is made in a clone of the fork,
+  tested there, pushed, and then pinned here. Keep each change small enough
+  to propose upstream.
 - Do not weaken or delete tests to make them pass. Fix bugs with a failing
   test first.
 
@@ -103,18 +108,24 @@ just e2e     # end-to-end reconnect tests (host architecture only)
 - IronRDP's `RdpClient::run()` is not `Send`. The adapter runs it on its own
   thread with a single-threaded runtime.
 
-## Known limits (for plan 4)
+## Known limits (plan 4 is working on these)
 
-- IronRDP at the pinned commit has no client-initiated probe a server must
-  answer, so the silence watchdog (`--silence-timeout`) is off by default. A
-  silently dead link is noticed only when TCP gives up, which can take
-  minutes. Plan 4 must fix this (own the socket for TCP keepalive, or add a
-  probe upstream).
-- A short drop with an unchanged address does not break TCP, so it causes no
-  reconnect; see `docs/verification.md`.
-- After a long drop, reconnecting waits on backoff (up to about 15 s) even
-  once the network is back; on the real host this added 16.8 s. Plan 4's
-  network-change detection should retry immediately.
+- A silently dead link: the session socket now has TCP keepalive (probe after
+  5 s idle, dropped after 5 unanswered probes) and a 15 s bound on
+  unacknowledged data (`LIVENESS` in `ironrdp_engine.rs`), so the OS should
+  end the connection within about 15 s. The settings are verified to be on
+  the socket; the time to notice a really dead link is not yet measured by
+  hand. It cannot be tested through `rmstsc-chaos`: the proxy's own kernel
+  answers keepalive probes and acknowledges data. `--silence-timeout` stays
+  off by default (IronRDP has no probe a server must answer).
+- A drop shorter than those limits with an unchanged address does not break
+  TCP, so it causes no reconnect; see `docs/verification.md`.
+- After a long drop, the next attempt now starts when the route to the server
+  returns (`network.rs`) instead of waiting out the backoff, which cost
+  16.8 s on the real host. Not yet measured by hand.
+- UDP (`--udp`) is off by default: the test VM answers only protocol version
+  2, and an unanswered offer delays every connect by 10 s. With UDP up, the
+  info panel's traffic and round-trip rows describe only the TCP connection.
 
 ## State and next
 
@@ -124,12 +135,16 @@ Windows host, including a 75 s Wi-Fi drop with one reconnect
 (`docs/verification.md`). Start each new plan on its own branch from `master`.
 
 Plan 2 (windowed client, `docs/superpowers/plans/2026-12-09-windowed-client.md`)
-is implemented on branch `feat/windowed-client` and verified on Windows ARM64
-(2026-12-10, `docs/verification.md`); not merged. Still to check by hand:
+is merged into `master` (2026-12-10) and verified on Windows ARM64
+(`docs/verification.md`). Still to check by hand:
 audio playback, file copy, image from remote to local, AltGr typing, no stuck
 Alt after switching away.
 
-Next: plan 4 (transport resilience: own the socket for keepalive, round-trip
-time and traffic numbers in the connection-info panel, UDP) or plan 3
-(hardware decode). IronRDP extensions go into the fork
-`koderi-dp/Iron-rdp`; switching the workspace to it is a deliberate step.
+Plan 4 (transport resilience,
+`docs/superpowers/plans/2026-12-10-transport-resilience.md`) is implemented on
+branch `feat/transport-resilience` (2026-12-10); not merged. Still to check by
+hand: reconnect time after a 75 s Wi-Fi drop, time to notice a network cut on
+the server side (idle and while typing), the NETWORK rows of the info panel.
+Left open on purpose: UDP is opt-in (`--udp`, see the plan's task 5), no
+"TCP + UDP" indicator, connect timeouts unchanged. Next: plan 3 (hardware
+decode).
