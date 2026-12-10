@@ -109,9 +109,15 @@ Hardware decode cannot help while no H.264 arrives, so this comes first.
   Also without effect: `--udp`, 1920 x 1080, a 70 s session.
   With the flag: 63 frames per second, 2.7 kB of H.264 per frame at the median, decode 1.5 ms
   median and 2.7 ms at p90 (Microsoft's decoder on the CPU), conversion 0.1 ms, 1.7 ms in total.
-- [ ] Not known: whether mstsc sets this flag (it would explain its "Codecs used: AVC"; the
-  capability exchange is inside TLS and was not captured). Microsoft's documentation says only
-  that image content uses AVC/H.264 "depending on the capabilities of the local device".
+- [x] mstsc sets the same flag (the user's static analysis of `mstscax.dll` 10.0.26100,
+  SHA-256 `18b3aa9c…ccce`, 2026-12-10). Its capability builder sets `AVC_THINCLIENT` (0x40)
+  when H.264 is enabled for the session and `AVC_DISABLE` (0x20) when it is not, per version
+  where the version's descriptor allows the flag. Reported as allowed for 10.6, 10.7 and two
+  versions beyond the public specification, 11.1 (`0x000B0101`) and 11.2 (`0x000B0200`); mstsc
+  knows twelve versions in all. Its flag names also include `HEVC_ENABLE` (0x400),
+  `WATERMARK_DISABLE` (0x200) and `SCP_DISABLE` (0x100).
+  Not pinned down there: which versions mstsc advertises in a default session, and whether it
+  sets the small-cache flag. Our test set the flag on 10.3 to 10.7 and the host accepted it.
 - [ ] Not checked: the picture itself. IronRDP's AVC444 path carries a note that pairing the two
   views is untested, so colours and sharpness need a look in the window before this is a default.
 - [ ] Next: a fork change that lets the embedder choose the advertised capability sets, then
