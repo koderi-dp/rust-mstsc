@@ -38,8 +38,17 @@ impl Gpu {
         .context("no graphics adapter can draw into the window")?;
         let info = adapter.get_info();
         tracing::info!(adapter = %info.name, backend = ?info.backend, "graphics adapter");
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-            .context("cannot open the graphics device")?;
+        // The adapter's texture size, not WebGPU's default of 8192: a composed desktop (and the
+        // desktop texture) may be larger than that.
+        let descriptor = wgpu::DeviceDescriptor {
+            required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+            ..Default::default()
+        };
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&descriptor)).context("cannot open the graphics device")?;
+        device.set_device_lost_callback(|reason, message| {
+            tracing::error!(?reason, %message, "the graphics device was lost; the window can no longer draw");
+        });
         let mut config = surface
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))
             .context("the window surface is not supported by the adapter")?;
@@ -94,6 +103,17 @@ impl Gpu {
             };
             renderer.upload(device, queue, s.width, s.height, s.pixels, dirty)
         })
+    }
+
+    /// The device and queue, for composing on the GPU from another thread.
+    pub fn device_and_queue(&self) -> (wgpu::Device, wgpu::Queue) {
+        (self.device.clone(), self.queue.clone())
+    }
+
+    /// Shows `texture` (the composed desktop) instead of the framebuffer's pixels, until the next
+    /// upload.
+    pub fn show_texture(&mut self, texture: &wgpu::Texture) {
+        self.renderer.show_texture(&self.device, texture);
     }
 
     /// The device's largest texture side, for egui's font atlas.

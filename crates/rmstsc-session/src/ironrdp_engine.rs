@@ -26,6 +26,8 @@ use crate::clipboard::ClipboardFactory;
 use crate::engine::{Engine, EngineEvent, offer_frame};
 use crate::frame_stats::{EverySecond, FRAMES_TARGET, SessionFrames};
 use crate::framebuffer::SharedFramebuffer;
+use crate::graphics::GraphicsSinkFactory;
+use crate::graphics_adapter::{GraphicsFrame, SinkAdapter};
 use crate::input::SessionInput;
 use crate::link::SharedLink;
 use crate::pointer::{PointerEvent, PointerShape};
@@ -169,6 +171,10 @@ pub struct Target {
     /// read-back took 12.0 ms per frame, CPU decode 6.3 ms; measured 2026-12-10). Has an effect on
     /// Windows only; elsewhere IronRDP's default decoder stays.
     pub decode: H264Decode,
+    /// Compose the graphics pipeline with a sink from this factory, one per connection, instead of
+    /// into the framebuffer (`None`, the default). The pipeline's pixels then reach only the sink;
+    /// updates outside it still reach the framebuffer. See [`crate::graphics`].
+    pub graphics: Option<GraphicsSinkFactory>,
 }
 
 /// Where the session's H.264 pictures are decoded. The CPU is the default: GPU decode with
@@ -238,6 +244,30 @@ pub struct IronRdpEngine {
     framebuffer: SharedFramebuffer,
     /// The current connection's socket, for its statistics.
     link: SharedLink,
+    /// With a graphics sink: where the current run hears of the sink's completed frames.
+    graphics_frames: Option<GraphicsFrameSlot>,
+}
+
+/// Where an engine run's picture goes: the framebuffer, and with a graphics sink, the notice of
+/// the sink's completed frames.
+struct Picture {
+    framebuffer: SharedFramebuffer,
+    graphics_frames: Option<GraphicsFrameSlot>,
+}
+
+/// The sender of the current engine run's graphics frames, read by each new connection's sink
+/// adapter (IronRDP creates one per connection, reconnects included, inside the run).
+#[derive(Clone, Default)]
+struct GraphicsFrameSlot(std::sync::Arc<std::sync::Mutex<Option<mpsc::UnboundedSender<GraphicsFrame>>>>);
+
+impl GraphicsFrameSlot {
+    fn set(&self, sender: mpsc::UnboundedSender<GraphicsFrame>) {
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sender);
+    }
+
+    fn sender(&self) -> Option<mpsc::UnboundedSender<GraphicsFrame>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
 }
 
 impl IronRdpEngine {
@@ -313,6 +343,16 @@ impl IronRdpEngine {
         if let Some(domain) = &target.domain {
             builder = builder.with_domain(domain.clone());
         }
+        let mut graphics_frames = None;
+        if let Some(sinks) = target.graphics.clone() {
+            let slot = GraphicsFrameSlot::default();
+            let frames = slot.clone();
+            let handlers = ironrdp_client::config::GraphicsHandlerFactory::new(move || {
+                Box::new(SinkAdapter::new(sinks.create(), frames.sender()))
+            });
+            builder = builder.with_graphics_handler(Some(handlers));
+            graphics_frames = Some(slot);
+        }
         if let Some(scale) = target.scale_factor {
             let scale = scale.clamp(100, 500);
             builder = builder.with_desktop_scale_factor(scale).with_device_scale_factor(device_scale_factor(scale));
@@ -329,6 +369,7 @@ impl IronRdpEngine {
             silence_timeout: target.silence_timeout,
             framebuffer: SharedFramebuffer::new(),
             link,
+            graphics_frames,
         })
     }
 
@@ -480,6 +521,7 @@ impl Engine for IronRdpEngine {
         let framebuffer = self.framebuffer.clone();
         let clipboard = self.clipboard.clone();
         let link = self.link.clone();
+        let graphics_frames = self.graphics_frames.clone();
         let (done_tx, done_rx) = oneshot::channel::<()>();
         // `RdpClient::run` is not `Send`, so each run lives on its own thread with a
         // current-thread runtime and a `LocalSet`.
@@ -488,7 +530,8 @@ impl Engine for IronRdpEngine {
             match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                 Ok(rt) => {
                     let local = tokio::task::LocalSet::new();
-                    let run = drive(config, clipboard, silence_timeout, framebuffer, thread_events.clone(), input, close);
+                    let picture = Picture { framebuffer, graphics_frames };
+                    let run = drive(config, clipboard, silence_timeout, picture, thread_events.clone(), input, close);
                     let end = local.block_on(&rt, run);
                     // However the run ended, the duplicate must not keep its connection open. Before
                     // `Ended`: the supervisor may then start the next run, which attaches its own socket.
@@ -602,15 +645,9 @@ fn region_pixels(update: &DesktopUpdate) -> u64 {
     width * height
 }
 
-/// Adds one applied desktop update to the second's summary, and logs the previous second's
-/// summary under `rmstsc_frames` when it is due.
-fn record_update(
-    frames: &mut EverySecond<SessionFrames>,
-    now: std::time::Instant,
-    pixels: u64,
-    apply: Duration,
-    delivered: bool,
-) {
+/// Adds a sample to the second's summary, and logs the previous second's summary under
+/// `rmstsc_frames` when it is due.
+fn record_frames(frames: &mut EverySecond<SessionFrames>, now: std::time::Instant, add: impl FnOnce(&mut SessionFrames)) {
     if let Some((summary, window)) = frames.take_due(now) {
         tracing::debug!(
             target: FRAMES_TARGET,
@@ -619,14 +656,31 @@ fn record_update(
             pixels = summary.pixels,
             apply_us_total = summary.apply.total_us(),
             apply_us_max = summary.apply.max_us(),
+            graphics_frames = summary.graphics_frames,
+            compose_us_total = summary.compose.total_us(),
+            compose_us_max = summary.compose.max_us(),
             frame_ready_dropped = summary.frame_ready_dropped,
             "Session frames"
         );
     }
-    frames.record(now, |s| {
+    frames.record(now, add);
+}
+
+/// Adds one applied desktop update to the second's summary.
+fn record_update(frames: &mut EverySecond<SessionFrames>, now: std::time::Instant, pixels: u64, apply: Duration, delivered: bool) {
+    record_frames(frames, now, |s| {
         s.updates += 1;
         s.pixels += pixels;
         s.apply.add(apply);
+        s.frame_ready_dropped += u64::from(!delivered);
+    });
+}
+
+/// Adds one graphics frame a sink completed to the second's summary.
+fn record_graphics_frame(frames: &mut EverySecond<SessionFrames>, now: std::time::Instant, frame: GraphicsFrame, delivered: bool) {
+    record_frames(frames, now, |s| {
+        s.graphics_frames += 1;
+        s.compose.add(frame.compose);
         s.frame_ready_dropped += u64::from(!delivered);
     });
 }
@@ -637,11 +691,19 @@ async fn drive(
     config: Config,
     clipboard: Option<ClipboardFactory>,
     silence_timeout: Option<Duration>,
-    framebuffer: SharedFramebuffer,
+    Picture { framebuffer, graphics_frames }: Picture,
     events: mpsc::Sender<EngineEvent>,
     mut input_rx: mpsc::Receiver<SessionInput>,
     close: CancellationToken,
 ) -> Option<SessionEnd> {
+    // Frames a graphics sink completed. Without a sink the sender is dropped at once, so the
+    // receiving branch below is never taken.
+    let (graphics_tx, mut graphics_rx) = mpsc::unbounded_channel::<GraphicsFrame>();
+    if let Some(slot) = &graphics_frames {
+        slot.set(graphics_tx);
+    } else {
+        drop(graphics_tx);
+    }
     let (out_tx, mut out_rx) = output_channel(64);
     // Desktop updates carry only the changed region, which the framebuffer accumulates; full-image
     // events would copy the whole desktop for every change.
@@ -676,6 +738,20 @@ async fn drive(
                 // Input is not a sign of life from the server, so the deadline is left alone.
                 if input.try_send(map_input(item)).is_err() {
                     tracing::debug!("IronRDP input queue full or closed; input dropped");
+                }
+                continue;
+            }
+            Some(frame) = graphics_rx.recv() => {
+                // Composed elsewhere: only the notification and the accounting happen here. Like
+                // any output of the server's, it is a sign of life.
+                let delivered = offer_frame(&events, EngineEvent::FrameReady);
+                record_graphics_frame(&mut frames, std::time::Instant::now(), frame, delivered);
+                if events.is_closed() {
+                    run.abort();
+                    return None;
+                }
+                if !prompt_pending {
+                    deadline = if connected { silence_timeout.map(|d| Instant::now() + d) } else { Some(Instant::now() + CONNECT_TIMEOUT) };
                 }
                 continue;
             }
@@ -779,7 +855,7 @@ mod tests {
         Target { host: "h".into(), port: 3389, username: "u".into(), domain: None,
                  password: Secret::new("p".into()), width: 800, height: 600,
                  accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None,
-                 silence_timeout: None, scale_factor: None, sound: false, clipboard: None, udp: None, h264: false, decode: H264Decode::Cpu }
+                 silence_timeout: None, scale_factor: None, sound: false, clipboard: None, udp: None, h264: false, decode: H264Decode::Cpu, graphics: None }
     }
     #[tokio::test] async fn the_session_socket_gets_keepalive_and_a_bound_on_unacknowledged_data() {
         let engine = IronRdpEngine::new(&target()).unwrap();
@@ -830,7 +906,7 @@ mod tests {
         let t = Target { host: "h".into(), port: 3389, username: "u".into(), domain: None,
                          password: s, width: 800, height: 600,
                          accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, silence_timeout: None, scale_factor: None,
-                         sound: false, clipboard: None, udp: None, h264: false, decode: H264Decode::Cpu };
+                         sound: false, clipboard: None, udp: None, h264: false, decode: H264Decode::Cpu, graphics: None };
         assert!(!format!("{t:?}").contains("hunter2"));
     }
     #[test] fn input_is_mapped_to_ironrdp_events() {
@@ -879,14 +955,14 @@ mod tests {
         let t = Target { host: "127.0.0.1".into(), port: 3389, username: "u".into(), domain: None,
                          password: Secret::new("p".into()), width: 800, height: 600,
                          accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, silence_timeout: None, scale_factor: None,
-                         sound: false, clipboard: None, udp: None, h264: false, decode: H264Decode::Cpu };
+                         sound: false, clipboard: None, udp: None, h264: false, decode: H264Decode::Cpu, graphics: None };
         assert!(IronRdpEngine::new(&t).is_ok());
     }
     fn secure_target() -> Target {
         Target { host: "h".into(), port: 3389, username: "u".into(), domain: None,
                  password: Secret::new("p".into()), width: 800, height: 600,
                  accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, silence_timeout: None, scale_factor: None,
-                         sound: false, clipboard: None, udp: None, h264: false, decode: H264Decode::Cpu }
+                         sound: false, clipboard: None, udp: None, h264: false, decode: H264Decode::Cpu, graphics: None }
     }
     #[test] fn no_scale_factor_is_sent_by_default() {
         let e = IronRdpEngine::new(&secure_target()).unwrap();
@@ -953,6 +1029,48 @@ mod tests {
             Set::V8_1 { flags: V81::from_bits_retain(0x02) },
             Set::V8 { flags: V8::from_bits_retain(0x02) },
         ]));
+    }
+    #[test] fn a_graphics_sink_makes_ironrdp_compose_externally_and_none_keeps_the_framebuffer() {
+        let off = IronRdpEngine::new(&secure_target()).unwrap();
+        assert!(off.config.channels().graphics_handler.is_none(), "None: IronRDP's compositor, as before");
+        assert!(off.graphics_frames.is_none());
+        let created = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = created.clone();
+        let mut t = secure_target();
+        t.graphics = Some(crate::GraphicsSinkFactory::new(move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::new(NoSink)
+        }));
+        let on = IronRdpEngine::new(&t).unwrap();
+        let handlers = on.config.channels().graphics_handler.clone().expect("a handler factory for IronRDP");
+        assert_eq!(created.load(std::sync::atomic::Ordering::SeqCst), 0, "sinks are made per connection, not up front");
+        // Each connection (IronRDP calls the factory) gets a fresh sink.
+        drop(handlers.create());
+        drop(handlers.create());
+        assert_eq!(created.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+    /// A sink that ignores everything.
+    struct NoSink;
+    impl crate::GraphicsSink for NoSink {
+        fn reset(&mut self, _: u16, _: u16) {}
+        fn restart(&mut self) {}
+        fn create_surface(&mut self, _: u16, _: u16, _: u16) {}
+        fn delete_surface(&mut self, _: u16) {}
+        fn map_surface(&mut self, _: u16, _: u32, _: u32) {}
+        fn map_surface_scaled(&mut self, _: u16, _: u32, _: u32, _: u32, _: u32) {}
+        fn upload_rgba(&mut self, _: u16, _: crate::graphics::Rect, _: &[u8]) {}
+        fn invalidate(&mut self, _: u16, _: crate::graphics::Rect) {}
+        fn write_alpha(&mut self, _: u16, _: crate::graphics::Rect, _: &[u8]) {}
+        fn solid_fill(&mut self, _: u16, _: crate::graphics::Color, _: &[crate::graphics::Rect]) {}
+        fn surface_to_surface(&mut self, _: u16, _: crate::graphics::Rect, _: u16, _: &[crate::graphics::Point]) {}
+        fn surface_to_cache(&mut self, _: u16, _: crate::graphics::Rect, _: u16) {}
+        fn cache_to_surface(&mut self, _: u16, _: u16, _: &[crate::graphics::Point]) {}
+        fn evict(&mut self, _: u16) {}
+        fn avc420(&mut self, _: u16, _: crate::graphics::YuvPicture<'_>, _: &[crate::graphics::Rect]) {}
+        fn avc420_at(&mut self, _: u16, _: crate::graphics::YuvPicture<'_>, _: crate::graphics::Rect) {}
+        fn avc444(&mut self, _: u16, _: crate::graphics::Avc444Variant, _: Option<crate::graphics::Avc444View<'_>>, _: Option<crate::graphics::Avc444View<'_>>) {}
+        fn start_frame(&mut self) {}
+        fn end_frame(&mut self) {}
     }
     #[test] fn h264_decodes_on_the_cpu_by_default() {
         assert_eq!(H264Decode::default(), H264Decode::Cpu);

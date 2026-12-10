@@ -560,6 +560,22 @@ impl Model {
         }
     }
 
+    /// `paint_avc420` without region rectangles: `dest` painted from the picture's top left
+    /// corner (the pipeline has checked that the picture is at least as large as `dest`).
+    fn avc420_at(&mut self, id: u16, pic: &Yuv420Frame, dest: Rect) {
+        let (w, h) = (dest.right.saturating_sub(dest.left), dest.bottom.saturating_sub(dest.top));
+        let data = pic.region_to_rgba(&excl(&rect(0, 0, w, h)));
+        self.upload(id, dest, &data);
+    }
+
+    /// A restarted channel: no surfaces, no cache; the output keeps its pixels.
+    fn restart(&mut self) {
+        self.surfaces.clear();
+        self.frames.clear();
+        self.cache.clear();
+        self.dirty.clear();
+    }
+
     /// `decode_avc444` after decoding.
     fn avc444(
         &mut self,
@@ -814,6 +830,125 @@ fn nv12_textures_convert_like_planes() {
         check_avc444(&gpu, 42, variant, Values::Adversarial, &updates, false, true);
         check_avc444(&gpu, 43, variant, Values::Random, &BOTH, true, true);
     }
+}
+
+/// AVC420 updates without region rectangles: the destination, anywhere on the surface, is
+/// painted from the picture's top left corner, as IronRDP's `paint_avc420` does.
+fn check_avc420_at(gpu: &Gpu, seed: u64, values: Values, nv12: bool) {
+    let mut rng = Rng::new(seed);
+    for &(w, h) in &SIZES {
+        let mut compositor = Compositor::new(&gpu.device, &gpu.queue);
+        let mut model = Model::new();
+        compositor.reset(w, h);
+        model.reset(w, h);
+        compositor.create_surface(7, w, h).unwrap();
+        model.create_surface(7, w, h);
+        for frame in 0..4 {
+            let dest = random_rect(&mut rng, w, h);
+            let (dw, dh) = (dest.right.saturating_sub(dest.left), dest.bottom.saturating_sub(dest.top));
+            // At least the destination's size, as the pipeline checks; often whole macroblocks.
+            let (pw, ph) = match rng.below(3) {
+                0 => (dw.max(1), dh.max(1)),
+                1 => (dw.max(1).next_multiple_of(16), dh.max(1).next_multiple_of(16)),
+                _ => (dw.max(1) + rng.below(9) as u16, dh.max(1) + rng.below(9) as u16),
+            };
+            let pic = Pic::new(&mut rng, pw, ph, values);
+            let gpu_pic = nv12.then(|| Nv12Pic::new(gpu, &pic));
+            let picture = gpu_pic.as_ref().map_or_else(|| pic.planes(), Nv12Pic::picture);
+            compositor.avc420_at(7, &picture, dest).unwrap();
+            model.avc420_at(7, &pic.frame(), dest);
+            compositor.end_frame();
+            let context = format!("{}: AVC420 at seed {seed} {values:?} nv12 {nv12} size {w}x{h} frame {frame} picture {pw}x{ph} dest {dest:?}", gpu.name);
+            assert_same(&surface_pixels(gpu, &compositor, 7), &model.surfaces[&7].data, usize::from(w), &context);
+        }
+    }
+}
+
+#[test]
+fn avc420_without_regions_paints_the_destination_from_the_picture_origin() {
+    let Some(gpu) = gpu("avc420_without_regions_paints_the_destination_from_the_picture_origin") else { return };
+    for seed in 90..=93 {
+        check_avc420_at(&gpu, seed, Values::Random, false);
+        check_avc420_at(&gpu, seed, Values::Adversarial, false);
+    }
+    check_avc420_at(&gpu, 94, Values::Adversarial, true);
+    // A picture smaller than the destination (the pipeline never sends one) paints only what it
+    // covers, and an unknown surface is refused.
+    let mut compositor = Compositor::new(&gpu.device, &gpu.queue);
+    compositor.create_surface(1, 8, 8).unwrap();
+    let pic = Pic::new(&mut Rng::new(95), 2, 2, Values::Random);
+    compositor.avc420_at(1, &pic.planes(), rect(4, 4, 8, 8)).unwrap();
+    assert_eq!(compositor.avc420_at(2, &pic.planes(), rect(0, 0, 2, 2)), Err(CompositorError::UnknownSurface(2)));
+    compositor.end_frame();
+}
+
+#[test]
+fn an_invalidated_rectangle_is_drawn_again_over_what_covered_it() {
+    let Some(gpu) = gpu("an_invalidated_rectangle_is_drawn_again_over_what_covered_it") else { return };
+    let mut rng = Rng::new(97);
+    let mut compositor = Compositor::new(&gpu.device, &gpu.queue);
+    let mut model = Model::new();
+    compositor.reset(30, 20);
+    model.reset(30, 20);
+    // Two surfaces overlapping in the output: whichever region is drawn last is on top.
+    for (id, x, y) in [(1u16, 0u32, 0u32), (2, 10, 5)] {
+        compositor.create_surface(id, 20, 15).unwrap();
+        model.create_surface(id, 20, 15);
+        let data = random_rgba(&mut rng, 20 * 15 * BPP);
+        compositor.upload_rgba(id, rect(0, 0, 20, 15), &data).unwrap();
+        model.upload(id, rect(0, 0, 20, 15), &data);
+        compositor.map_surface(id, x, y).unwrap();
+        model.map(id, x, y, None);
+    }
+    compositor.end_frame();
+    model.end_frame();
+    assert_all_equal(&gpu, &compositor, &model, "surface 2 on top");
+    // Surface 1's overlapping part comes back on top, unchanged; clipped to the surface.
+    compositor.invalidate(1, rect(12, 6, 40, 40)).unwrap();
+    model.record_dirty(1, 12, 6, 28, 34);
+    compositor.end_frame();
+    model.end_frame();
+    assert_all_equal(&gpu, &compositor, &model, "surface 1 on top");
+    assert_eq!(compositor.invalidate(3, rect(0, 0, 1, 1)), Err(CompositorError::UnknownSurface(3)));
+    compositor.end_frame();
+}
+
+#[test]
+fn a_restart_forgets_surfaces_and_cache_and_keeps_the_output() {
+    let Some(gpu) = gpu("a_restart_forgets_surfaces_and_cache_and_keeps_the_output") else { return };
+    let mut rng = Rng::new(96);
+    let mut compositor = Compositor::new(&gpu.device, &gpu.queue);
+    let mut model = Model::new();
+    compositor.reset(20, 10);
+    model.reset(20, 10);
+    compositor.create_surface(1, 20, 10).unwrap();
+    model.create_surface(1, 20, 10);
+    compositor.map_surface(1, 0, 0).unwrap();
+    model.map(1, 0, 0, None);
+    let data = random_rgba(&mut rng, 20 * 10 * BPP);
+    compositor.upload_rgba(1, rect(0, 0, 20, 10), &data).unwrap();
+    model.upload(1, rect(0, 0, 20, 10), &data);
+    compositor.surface_to_cache(1, rect(0, 0, 4, 4), 3).unwrap();
+    model.surface_to_cache(1, rect(0, 0, 4, 4), 3);
+    compositor.end_frame();
+    model.end_frame();
+    let output = compositor.output_texture().unwrap().clone();
+    // A change recorded but not yet drawn is forgotten with its surface.
+    compositor.solid_fill(1, Color { r: 1, g: 2, b: 3 }, &[rect(0, 0, 20, 10)]).unwrap();
+    compositor.restart();
+    model.restart();
+    assert!(compositor.surface_texture(1).is_none());
+    assert_eq!(compositor.cache_bytes(), 0);
+    assert_eq!(compositor.output_size(), (20, 10));
+    assert_eq!(compositor.output_texture(), Some(&output), "the output texture stays");
+    // The old slot is empty: a paste from it draws nothing.
+    compositor.create_surface(2, 20, 10).unwrap();
+    model.create_surface(2, 20, 10);
+    compositor.cache_to_surface(3, 2, &[Point { x: 0, y: 0 }]).unwrap();
+    model.cache_to_surface(3, 2, &[Point { x: 0, y: 0 }]);
+    assert!(compositor.end_frame().is_empty());
+    model.end_frame();
+    assert_all_equal(&gpu, &compositor, &model, "restarted");
 }
 
 #[test]

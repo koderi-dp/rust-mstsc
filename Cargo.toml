@@ -17,6 +17,11 @@ ironrdp-graphics = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "79d58
 ironrdp-tls = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "79d588b451ffd32cefb23fe8a945478ca7e74a35" }
 ironrdp-cliprdr = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "79d588b451ffd32cefb23fe8a945478ca7e74a35" }
 ironrdp-cliprdr-native = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "79d588b451ffd32cefb23fe8a945478ca7e74a35" }
+# The graphics pipeline itself: its types for the tests that drive it directly (the client crate
+# re-exports what the adapter uses).
+ironrdp-egfx = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "79d588b451ffd32cefb23fe8a945478ca7e74a35" }
+# Tests only: the dynamic channel trait that feeds the graphics pipeline.
+ironrdp-dvc = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "79d588b451ffd32cefb23fe8a945478ca7e74a35" }
 ironrdp-server = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "79d588b451ffd32cefb23fe8a945478ca7e74a35", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
 tokio-util = "0.7"

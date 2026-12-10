@@ -27,6 +27,11 @@ gethostname = "=1.1.0"
 # Same major version as IronRDP's input events use.
 smallvec = "1.15"
 
+[features]
+# Tests in other crates only: the graphics sink adapter as an IronRDP graphics pipeline handler, so
+# they can drive IronRDP's pipeline into a sink directly.
+test-support = []
+
 # The test RDP server uses ironrdp-server's default rustls provider (aws-lc-rs) and rcgen's default
 # (aws-lc-rs) crypto, the same provider as the client; both need clang-cl on PATH on ARM64 Windows.
 [dev-dependencies]
@@ -41,6 +46,9 @@ async-trait = "0.1"
 num-traits = "0.2"
 ironrdp-graphics.workspace = true
 ironrdp-input.workspace = true
+# The graphics pipeline, driven directly in the graphics sink adapter's tests.
+ironrdp-egfx.workspace = true
+ironrdp-dvc.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]

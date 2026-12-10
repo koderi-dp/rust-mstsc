@@ -48,6 +48,8 @@ impl ironrdp_cliprdr::backend::ClipboardMessageProxy for ClipboardToSession {
 pub struct SessionHandle {
     pub input: InputHandle,
     pub framebuffer: SharedFramebuffer,
+    /// The desktop composed on the GPU (`--gpu-compose`), `None` when the framebuffer composes.
+    pub composed: Option<crate::compose::ComposedOutput>,
     /// The current connection's round-trip time and traffic, for the connection-info panel.
     pub link: SharedLink,
     /// Ends the wait before the next reconnect attempt (the reconnect card's "Try now").
@@ -74,8 +76,13 @@ impl Drop for SessionHandle {
 }
 
 /// Starts the session. `target` (and with it the password) is dropped as soon as the engine holds
-/// its configuration.
-pub fn start(target: Target, proxy: EventLoopProxy<UserEvent>) -> anyhow::Result<SessionHandle> {
+/// its configuration. `composed` is where the GPU composition of `target.graphics` shows up, if
+/// any.
+pub fn start(
+    target: Target,
+    composed: Option<crate::compose::ComposedOutput>,
+    proxy: EventLoopProxy<UserEvent>,
+) -> anyhow::Result<SessionHandle> {
     let engine = IronRdpEngine::new(&target)?;
     let (host, port) = (target.host.clone(), target.port);
     drop(target);
@@ -105,5 +112,5 @@ pub fn start(target: Target, proxy: EventLoopProxy<UserEvent>) -> anyhow::Result
             drop(supervisor.await);
         });
     })?;
-    Ok(SessionHandle { input, framebuffer, link, retry_now, close, thread: Some(thread) })
+    Ok(SessionHandle { input, framebuffer, composed, link, retry_now, close, thread: Some(thread) })
 }

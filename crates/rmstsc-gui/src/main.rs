@@ -5,6 +5,7 @@
 mod app;
 mod dialog;
 mod frame_log;
+mod compose;
 mod gpu;
 mod icon;
 mod icons;
@@ -79,6 +80,10 @@ pub struct Args {
     /// than CPU decode for desktop content (measured 2026-12-10).
     #[arg(long)]
     gpu_decode: bool,
+    /// Compose the remote desktop on the GPU: colour conversion and the H.264 merge run in shaders.
+    /// Experimental.
+    #[arg(long)]
+    gpu_compose: bool,
 }
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
@@ -149,6 +154,7 @@ fn main() -> ExitCode {
         udp: args.udp,
         h264: args.h264,
         decode: if args.gpu_decode { rmstsc_session::H264Decode::Gpu } else { rmstsc_session::H264Decode::Cpu },
+        gpu_compose: args.gpu_compose,
         env_password,
     };
     let mut app = app::App::new(settings, event_loop.create_proxy());
@@ -202,6 +208,17 @@ mod tests {
         assert!(!Args::try_parse_from(["rmstsc-gui"]).unwrap().gpu_decode);
         assert!(Args::try_parse_from(["rmstsc-gui", "--gpu-decode"]).unwrap().gpu_decode);
         assert!(Args::try_parse_from(["rmstsc-gui", "--cpu-decode"]).is_err());
+    }
+
+    #[test]
+    fn gpu_compose_is_off_by_default_in_the_gui_args() {
+        assert!(!Args::try_parse_from(["rmstsc-gui"]).unwrap().gpu_compose);
+        let args = Args::try_parse_from(["rmstsc-gui", "--gpu-compose"]).unwrap();
+        assert!(args.gpu_compose);
+        // Independent of the codec and of where it is decoded.
+        assert!(!args.h264 && !args.gpu_decode);
+        let all = Args::try_parse_from(["rmstsc-gui", "--gpu-compose", "--h264", "--gpu-decode"]).unwrap();
+        assert!(all.gpu_compose && all.h264 && all.gpu_decode);
     }
 
     #[test]

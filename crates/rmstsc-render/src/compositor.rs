@@ -100,7 +100,8 @@ pub struct Nv12Views<'a> {
     pub chroma: &'a wgpu::TextureView,
 }
 
-/// A decoded H.264 picture. Pixel (x, y) of a picture belongs to pixel (x, y) of its surface.
+/// A decoded H.264 picture. Pixel (x, y) of a picture belongs to pixel (x, y) of its surface,
+/// except in [`Compositor::avc420_at`], which places the picture's corner at its destination.
 #[derive(Clone, Copy, Debug)]
 pub enum Picture<'a> {
     /// Planes in memory, uploaded by the compositor.
@@ -856,6 +857,50 @@ impl Compositor {
             self.record_dirty(surface, r.left, r.top, w, h);
         }
         Ok(())
+    }
+
+    /// An AVC420 update without region rectangles: `dest`, clipped to the surface and to the
+    /// picture's size, is painted from the picture's top left corner (surface pixel (x, y) from
+    /// picture pixel (x - dest.left, y - dest.top)), as IronRDP's `paint_avc420` does when the
+    /// metablock lists no regions.
+    pub fn avc420_at(&mut self, surface: u16, picture: &Picture<'_>, dest: Rect) -> Result<(), CompositorError> {
+        let (sw, sh) = self.surface_size(surface)?;
+        let (bind_group, v_channel) = self.bind_picture(picture)?;
+        let (pw, ph) = picture.size();
+        let right = dest.right.min(sw).min(dest.left.saturating_add(pw));
+        let bottom = dest.bottom.min(sh).min(dest.top.saturating_add(ph));
+        if dest.left < right && dest.top < bottom {
+            let painted = Rect { left: dest.left, top: dest.top, right, bottom };
+            let s = &self.surfaces[&surface];
+            let target = (u32::from(sw), u32::from(sh));
+            let origin = [u32::from(dest.left), u32::from(dest.top), 0, 0];
+            let quad = instance(rect_u32(&painted), target, [v_channel, 0], origin);
+            self.recorder.draw(&s.view, None, &self.pipelines.avc420, Some(&bind_group), &[quad]);
+            let (w, h) = size_of_rect(&painted);
+            self.record_dirty(surface, painted.left, painted.top, w, h);
+        }
+        Ok(())
+    }
+
+    /// Marks `rect` (clipped to the surface) as changed without changing its pixels, so it is
+    /// drawn into the output again at the next [`Self::end_frame`], in its place among the frame's
+    /// changes. For commands that paint less than they cover, such as IronRDP's pixel updates
+    /// with data shorter than their rectangle, which still count the whole rectangle.
+    pub fn invalidate(&mut self, surface: u16, rect: Rect) -> Result<(), CompositorError> {
+        self.surface_size(surface)?;
+        let (w, h) = size_of_rect(&rect);
+        self.record_dirty(surface, rect.left, rect.top, w, h);
+        Ok(())
+    }
+
+    /// A restarted graphics channel (a new capability exchange): no surfaces and an empty
+    /// cache, as IronRDP's `restart_channel_state` leaves them. The output keeps its texture
+    /// and pixels until the next [`Self::reset`]; changes not yet drawn into it are dropped.
+    pub fn restart(&mut self) {
+        self.surfaces.clear();
+        self.cache.clear();
+        self.cache_bytes = 0;
+        self.dirty.clear();
     }
 
     /// An AVC444 (`V1`) or AVC444v2 (`V2`) update, after decoding: the views merge into the

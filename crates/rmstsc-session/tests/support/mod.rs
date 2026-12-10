@@ -208,5 +208,7 @@ pub fn target(addr: SocketAddr, password: &str) -> Target {
         h264: false,
         // No H.264 reaches the test server's clients, so the choice does not matter.
         decode: rmstsc_session::H264Decode::Cpu,
+        // The framebuffer composes, as by default.
+        graphics: None,
     }
 }

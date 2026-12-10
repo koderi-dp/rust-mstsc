@@ -13,9 +13,8 @@ bytemuck = "1"
 
 [dev-dependencies]
 pollster = "0.4"
-# Tests only: the CPU reference for the compositor's AVC420 and AVC444 arithmetic. Same fork and
-# commit as the workspace's IronRDP crates.
-ironrdp-egfx = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "79d588b451ffd32cefb23fe8a945478ca7e74a35" }
+# Tests only: the CPU reference for the compositor's AVC420 and AVC444 arithmetic.
+ironrdp-egfx.workspace = true
 ironrdp-pdu.workspace = true
 
 [lints]

@@ -124,10 +124,12 @@ fn fs_alpha(in: VertexOut) -> @location(0) vec4<f32> {
     return vec4<f32>(0.0, 0.0, 0.0, textureLoad(source_texture, at, 0).r);
 }
 
-// AVC420: `Yuv420Frame::region_to_rgba`; picture pixel (x, y) goes to surface pixel (x, y).
+// AVC420: `Yuv420Frame::region_to_rgba`; picture pixel (x, y) goes to surface pixel
+// (x, y) + params.xy. params.xy is zero for updates with region rectangles and the destination's
+// top left corner for one without.
 @fragment
 fn fs_avc420(in: VertexOut) -> @location(0) vec4<f32> {
-    let at = pixel(in.position);
+    let at = pixel(in.position) - in.params.xy;
     let chroma = at / 2u;
     return yuv_to_rgba(luma_at(at), u_at(chroma), v_at(chroma, in.info.z));
 }

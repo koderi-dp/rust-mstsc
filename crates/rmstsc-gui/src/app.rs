@@ -55,6 +55,8 @@ pub struct Settings {
     pub h264: bool,
     /// Where H.264 pictures are decoded (the CPU unless `--gpu-decode`).
     pub decode: rmstsc_session::H264Decode,
+    /// Compose the desktop on the GPU (off by default; experimental).
+    pub gpu_compose: bool,
     pub env_password: Option<Secret>,
 }
 
@@ -114,6 +116,8 @@ pub struct App {
     stats: SessionStats,
     /// The once-a-second `rmstsc_frames` summary of redraws, uploads and presentation.
     frame_log: FrameLog,
+    /// What the window took from the session's GPU-composed desktop, if it has one.
+    composed_shown: crate::compose::Shown,
     /// The system icon font was installed (toolbar icons rather than text labels).
     has_icons: bool,
     translator: InputTranslator,
@@ -174,6 +178,7 @@ impl App {
             info_open: false,
             stats: SessionStats::new(Instant::now()),
             frame_log: FrameLog::default(),
+            composed_shown: crate::compose::Shown::default(),
             has_icons: false,
             translator: InputTranslator::new(),
             modifiers: ModifiersState::empty(),
@@ -274,6 +279,14 @@ impl App {
         let scale_factor = Some(scale_percent(window.scale_factor()));
         tracing::info!(width, height, scale_factor, "session size");
         let s = &self.settings;
+        // GPU composition needs the window's device; without one the framebuffer composes.
+        let composed = s.gpu_compose.then(crate::compose::ComposedOutput::default);
+        let graphics = composed.as_ref().zip(self.gpu.as_ref()).map(|(output, gpu)| {
+            let (device, queue) = gpu.device_and_queue();
+            crate::compose::sink_factory(device, queue, output.clone())
+        });
+        let composed = composed.filter(|_| graphics.is_some());
+        self.composed_shown = crate::compose::Shown::default();
         let target = Target {
             host: request.host.clone(),
             port: request.port,
@@ -292,6 +305,7 @@ impl App {
             udp: s.udp.then_some(rmstsc_session::UdpOffer::Default),
             h264: s.h264,
             decode: s.decode,
+            graphics,
         };
         self.current = Some(Current {
             key: Self::credential_key(&request.host, request.port, &request.user),
@@ -308,7 +322,7 @@ impl App {
                 remember::after_connect(self.store.as_ref(), &current.key, "", false);
             }
         }
-        match session::start(target, self.proxy.clone()) {
+        match session::start(target, composed, self.proxy.clone()) {
             Ok(handle) => {
                 self.clipboard_target.set(Some(handle.input.clone()));
                 self.session = Some(handle);
@@ -632,12 +646,30 @@ impl App {
         self.update_capture();
         let Some(window) = self.window.clone() else { return };
         let uploading = Instant::now();
+        let mut composed_frames = 0;
         let uploaded_pixels = match (&mut self.gpu, &self.session) {
-            (Some(gpu), Some(session)) => gpu.upload(&session.framebuffer),
+            (Some(gpu), Some(session)) => {
+                // GPU composition: a new output texture is shown once; its frames need no upload.
+                if let Some(composed) = &session.composed {
+                    let news = composed.take_news(&mut self.composed_shown);
+                    if let Some(texture) = &news.show {
+                        gpu.show_texture(texture);
+                    }
+                    composed_frames = news.frames;
+                }
+                if self.composed_shown.composing {
+                    // Bitmaps outside the graphics pipeline are not shown while it composes; they
+                    // are dropped so a later switch back does not upload them late.
+                    session.framebuffer.take_dirty(|_| ());
+                    None
+                } else {
+                    gpu.upload(&session.framebuffer)
+                }
+            }
             _ => None,
         };
         let upload = uploading.elapsed();
-        if uploaded_pixels.is_some() {
+        if uploaded_pixels.is_some() || (composed_frames > 0 && self.composed_shown.composing) {
             self.stats.frames.add(Instant::now());
         }
         let empty = Viewport { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
@@ -709,7 +741,7 @@ impl App {
         let frame = UiFrame { paint_jobs, textures: output.textures_delta, pixels_per_point: output.pixels_per_point };
         let present = self.gpu.as_mut().and_then(|gpu| gpu.draw(layout, dim, frame));
         if self.session.is_some() {
-            self.frame_log.redraw(Instant::now(), Redraw { uploaded_pixels, upload, present });
+            self.frame_log.redraw(Instant::now(), Redraw { uploaded_pixels, composed_frames, upload, present });
         }
         // While the dialog is shown the window is exactly the dialog, like mstsc's connection dialog.
         if let Some(size) = dialog_size.filter(|_| self.form.is_some()) {
