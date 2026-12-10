@@ -25,8 +25,5 @@ clap = { version = "4", features = ["derive"] }
 pollster = "0.4"
 anyhow = "1"
 
-[target.'cfg(windows)'.dependencies]
-keyring.workspace = true
-
 [lints]
 workspace = true

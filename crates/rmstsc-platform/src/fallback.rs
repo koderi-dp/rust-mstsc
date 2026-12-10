@@ -8,3 +8,21 @@ use crate::LockKeyState;
 pub fn lock_keys() -> LockKeyState {
     LockKeyState::default()
 }
+
+/// Stores nothing: without an OS store, "Remember password" is hidden and passwords stay in memory.
+pub struct NoCredentialStore;
+
+impl crate::credentials::CredentialStore for NoCredentialStore {
+    fn is_available(&self) -> bool {
+        false
+    }
+    fn load(&self, _key: &crate::CredentialKey) -> anyhow::Result<Option<zeroize::Zeroizing<String>>> {
+        Ok(None)
+    }
+    fn store(&self, _key: &crate::CredentialKey, _password: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn forget(&self, _key: &crate::CredentialKey) -> anyhow::Result<()> {
+        Ok(())
+    }
+}

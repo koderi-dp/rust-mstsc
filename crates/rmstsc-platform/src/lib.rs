@@ -3,9 +3,30 @@
 //! module per OS and a fallback for every other OS (see "Platform adapters" in plan 2), so the
 //! window never calls an OS API itself.
 
+mod credentials;
 mod fallback;
 #[cfg(windows)]
 mod windows;
+
+pub use credentials::{CredentialKey, CredentialStore};
+
+/// The OS store for saved passwords: Windows Credential Manager on Windows, the fallback (stores
+/// nothing) elsewhere for now.
+pub fn credential_store() -> Box<dyn CredentialStore> {
+    #[cfg(windows)]
+    {
+        Box::new(windows::credentials::CredentialManager)
+    }
+    #[cfg(not(windows))]
+    {
+        fallback_credential_store()
+    }
+}
+
+/// The store that stores nothing; also used by tests.
+pub fn fallback_credential_store() -> Box<dyn CredentialStore> {
+    Box::new(fallback::NoCredentialStore)
+}
 
 /// Whether the lock keys are on locally. A new remote connection is told this state, so Caps Lock
 /// and Num Lock behave the same on both sides.
