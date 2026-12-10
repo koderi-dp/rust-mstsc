@@ -193,11 +193,13 @@ impl App {
         let Some(window) = self.window.clone() else { return };
         let (width, height) = match request.display {
             DisplayChoice::FullScreen => {
+                window.set_resizable(true);
                 window.set_fullscreen(Some(Fullscreen::Borderless(None)));
                 let size = window.current_monitor().map_or(PhysicalSize::new(1920, 1080), |m| m.size());
                 clamp_size(size.width, size.height)
             }
             DisplayChoice::Fixed(w, h) => {
+                window.set_resizable(true);
                 window.set_fullscreen(None);
                 let size = clamp_size(u32::from(w), u32::from(h));
                 // The size it returns (if applied at once) is not needed: Resized follows either way.
@@ -504,9 +506,10 @@ impl App {
         let Some(egui) = self.egui.as_mut() else { return };
         let raw_input = egui.state.take_egui_input(&window);
         let mut actions = Vec::new();
+        let mut dialog_size = None;
         // The root Ui paints nothing itself, so the desktop shows through everywhere egui draws nothing.
         let output = egui.ctx.run_ui(raw_input, |root| {
-            actions = ui::draw(
+            let drawn = ui::draw(
                 root.ctx(),
                 Overlay {
                     form: self.form.as_mut(),
@@ -518,12 +521,25 @@ impl App {
                     scrollbars: scrollbars.clone(),
                 },
             );
+            actions = drawn.actions;
+            dialog_size = drawn.dialog_size;
         });
         egui.state.handle_platform_output(&window, output.platform_output);
         let paint_jobs = egui.ctx.tessellate(output.shapes, output.pixels_per_point);
         let frame = UiFrame { paint_jobs, textures: output.textures_delta, pixels_per_point: output.pixels_per_point };
         if let Some(gpu) = &mut self.gpu {
             gpu.draw(layout, dim, frame);
+        }
+        // While the dialog is shown the window is exactly the dialog, like mstsc's connection dialog.
+        if let Some(size) = dialog_size.filter(|_| self.form.is_some()) {
+            let ppp = f64::from(output.pixels_per_point);
+            let wanted = PhysicalSize::new((f64::from(size.x) * ppp).ceil() as u32, (f64::from(size.y) * ppp).ceil() as u32);
+            let current = window.inner_size();
+            if current.width.abs_diff(wanted.width) > 1 || current.height.abs_diff(wanted.height) > 1 {
+                window.set_max_inner_size(None::<PhysicalSize<u32>>);
+                let _ = window.request_inner_size(wanted);
+            }
+            window.set_resizable(false);
         }
         let repaint_soon = output.viewport_output.values().any(|v| v.repaint_delay.is_zero());
         for action in actions {
@@ -540,9 +556,12 @@ impl ApplicationHandler<UserEvent> for App {
         if self.window.is_some() || self.failed.is_some() {
             return;
         }
+        // Starts small and fixed like mstsc's connection dialog; it becomes the session window on
+        // Connect. The first frame sizes it to the dialog exactly.
         let attributes = Window::default_attributes()
             .with_title("rmstsc")
-            .with_inner_size(PhysicalSize::new(u32::from(self.settings.size.0), u32::from(self.settings.size.1)));
+            .with_inner_size(winit::dpi::LogicalSize::new(480.0, 420.0))
+            .with_resizable(false);
         let started = event_loop.create_window(attributes).map_err(anyhow::Error::from).and_then(|w| {
             let window = Arc::new(w);
             let gpu = Gpu::new(window.clone())?;

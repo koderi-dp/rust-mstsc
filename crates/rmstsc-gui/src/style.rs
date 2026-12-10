@@ -97,6 +97,8 @@ pub fn install(ctx: &egui::Context, font: Option<rmstsc_platform::UiFont>, dark:
     ctx.set_theme(theme);
     ctx.set_visuals_of(theme, visuals);
     ctx.all_styles_mut(|style| {
+        // Dialog and card text is not selectable, as in a native dialog.
+        style.interaction.selectable_labels = false;
         style.spacing.item_spacing = egui::vec2(8.0, 10.0);
         style.spacing.button_padding = egui::vec2(14.0, 6.0);
         style.spacing.interact_size.y = 30.0;

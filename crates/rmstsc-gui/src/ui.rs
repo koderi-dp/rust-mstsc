@@ -81,13 +81,19 @@ fn scale_label(scale: ScaleMode) -> &'static str {
     }
 }
 
-pub fn draw(ctx: &Context, overlay: Overlay<'_>) -> Vec<UiAction> {
+/// What the user did this frame, and the dialog's size in points (the window is sized to it).
+pub struct UiOutput {
+    pub actions: Vec<UiAction>,
+    pub dialog_size: Option<Vec2>,
+}
+
+pub fn draw(ctx: &Context, overlay: Overlay<'_>) -> UiOutput {
     let mut actions = Vec::new();
     let pixels_per_point = ctx.pixels_per_point();
 
-    if let Some(form) = overlay.form {
-        dialog(ctx, form, overlay.can_remember, overlay.monitor, overlay.certificate, &mut actions);
-    }
+    let dialog_size = overlay
+        .form
+        .map(|form| dialog(ctx, form, overlay.can_remember, overlay.monitor, overlay.certificate, &mut actions));
 
     if let Some((title, detail)) = overlay.card {
         // The frozen picture behind the card is dimmed by the desktop renderer (app.rs).
@@ -139,7 +145,7 @@ pub fn draw(ctx: &Context, overlay: Overlay<'_>) -> Vec<UiAction> {
     if let Some(bars) = overlay.scrollbars {
         scrollbars(ctx, &bars, pixels_per_point, &mut actions);
     }
-    actions
+    UiOutput { actions, dialog_size }
 }
 
 fn dialog(
@@ -149,9 +155,12 @@ fn dialog(
     monitor: (u16, u16),
     certificate: &str,
     actions: &mut Vec<UiAction>,
-) {
-    egui::Area::new(Id::new("connect-dialog")).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
-        egui::Frame::window(ui.style()).inner_margin(egui::Margin::symmetric(22, 20)).show(ui, |ui| {
+) -> Vec2 {
+    // Like mstsc's connection dialog, the dialog is the whole window: drawn from the top-left
+    // corner without a card border, and the window is sized to it (app.rs).
+    let surface = ctx.global_style().visuals.window_fill;
+    let shown = egui::Area::new(Id::new("connect-dialog")).fixed_pos(egui::Pos2::ZERO).show(ctx, |ui| {
+        egui::Frame::new().fill(surface).inner_margin(egui::Margin::symmetric(22, 20)).show(ui, |ui| {
             ui.label(RichText::new("Connect to a remote computer").heading());
             ui.add_space(12.0);
             egui::Grid::new("connect-fields").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
@@ -236,6 +245,7 @@ fn dialog(
             });
         });
     });
+    shown.response.rect.size()
 }
 
 /// Thin scrollbars along the right and bottom edges, drawn only where the desktop does not fit.
