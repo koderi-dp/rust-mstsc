@@ -268,9 +268,29 @@ Steps:
   Limits: the streams are synthetic and baseline profile, not what a Windows host sends; the
   desktop-like stream is a single view; untried ways to keep the GPU's clock up (power mode,
   the renderer's own load); nothing was presented to a screen.
-- [ ] 4b. Decide from 4a whether the rest is worth building now, and for which content.
-- [ ] 4c. Fork: command sink and opaque decoder picture. 4d. Client: surfaces as textures,
-  NV12 shader with IronRDP's integer coefficients as reference. 4e. Renderer on DirectX 12.
+- [x] 4b. Decided by the user (2026-12-10): build all of task 4, for the CPU relief and for
+  video; research what is known about the Snapdragon X2's decoder and alternatives; and keep in
+  mind that the client will run on other computers, not only this laptop.
+
+  What that means for the design: **the composition on the GPU must not depend on the GPU
+  decoder.** The client's surfaces, the colour conversion and the AVC444 merge are plain wgpu
+  and WGSL and run on every backend (DirectX 12, Vulkan, Metal). A picture enters either as
+  three planes decoded on the CPU and uploaded, or, on Windows with DirectX 12, as a shared
+  texture from the GPU decoder. So every machine gets the conversion and the copies off the
+  CPU, and the GPU decoder is an extra that can be switched per machine (it stays off by
+  default while the Adreno defect is unexplained).
+- [ ] 4c. Fork: external composition. The embedder supplies the graphics handler; IronRDP then
+  does not compose and hands over every command with full data: StartFrame, RGBA for the
+  non-H.264 codecs, raw alpha, cache imports, and for H.264 the regions, QP values, the AVC444
+  view kind and the decoder's picture (planes, or an opaque GPU picture).
+- [ ] 4d. Client: a compositor in `rmstsc-render` (surfaces and cache as textures; upload,
+  fill, copy; per-surface Y, U, V state; AVC420 conversion and AVC444 v1/v2 merge in shaders,
+  tested bit-exact against IronRDP's CPU arithmetic).
+- [ ] 4e. Connect: session-side handler feeding the compositor, the window on DirectX 12 where
+  the GPU decoder is used, shared-texture import in `rmstsc-platform`, decoder returning GPU
+  pictures. Fallback to today's path when the device does not support what is needed.
+- [ ] 4f. Measure against the VM (CPU time per frame, time to picture, full-screen video) and
+  have the picture checked.
 
 ## Task 5: AVC444 merge in a shader, and mstsc's deblock filter
 
