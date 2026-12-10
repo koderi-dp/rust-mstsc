@@ -116,8 +116,17 @@ Hardware decode cannot help while no H.264 arrives, so this comes first.
   versions beyond the public specification, 11.1 (`0x000B0101`) and 11.2 (`0x000B0200`); mstsc
   knows twelve versions in all. Its flag names also include `HEVC_ENABLE` (0x400),
   `WATERMARK_DISABLE` (0x200) and `SCP_DISABLE` (0x100).
-  Not pinned down there: which versions mstsc advertises in a default session, and whether it
-  sets the small-cache flag. Our test set the flag on 10.3 to 10.7 and the host accepted it.
+  In a default session with H.264 on, mstsc advertises eight sets in one message (same
+  analysis, read from the builder's loop and the per-version masks):
+
+  | Version | Flags |
+  |---|---|
+  | 8.0, 8.1, 10.0, 10.2 | `0x02` (small cache) |
+  | 10.3 | `0x40` (AVC thin client) |
+  | 10.4, 10.5, 10.6 | `0x42` (small cache, AVC thin client) |
+
+  It skips 10.1, 10.7, 11.1 and 11.2, so 10.6 is the highest it offers. It never sets the 8.1
+  `AVC420_ENABLED` bit. With H.264 off, `0x40` becomes `0x20` (AVC disabled).
 - [ ] Not checked: the picture itself. IronRDP's AVC444 path carries a note that pairing the two
   views is untested, so colours and sharpness need a look in the window before this is a default.
 - [ ] Next: a fork change that lets the embedder choose the advertised capability sets, then
