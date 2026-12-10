@@ -7,7 +7,7 @@ use clap::Parser;
 use rmstsc::args::{Args, target_from};
 use rmstsc::metrics::Metrics;
 use rmstsc_resilience::StopReason;
-use rmstsc_session::{LinkStats, SessionEvent};
+use rmstsc_session::{LinkStats, SessionEvent, UdpOffer};
 
 fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
@@ -161,6 +161,31 @@ fn malformed_cert_sha256_is_a_cli_error() {
     let err = Args::try_parse_from(["rmstsc", "h", "--user", "u", "--cert-sha256", "abcd"]).unwrap_err();
     assert!(err.to_string().contains("64 hex digits"), "{err}");
     assert!(Args::try_parse_from(["rmstsc", "h", "--user", "u", "--cert-sha256", &"zz".repeat(32)]).is_err());
+}
+
+#[test]
+fn udp_is_off_by_default_and_udp_turns_it_on() {
+    let args = Args::try_parse_from(["rmstsc", "h", "--user", "u"]).unwrap();
+    assert_eq!(target_from(&args, "p".into()).udp, None);
+    let args = Args::try_parse_from(["rmstsc", "h", "--user", "u", "--udp"]).unwrap();
+    assert_eq!(target_from(&args, "p".into()).udp, Some(UdpOffer::Default));
+    assert!(Args::try_parse_from(["rmstsc", "h", "--user", "u", "--no-udp"]).is_err());
+}
+
+#[test]
+fn udp_version_requires_udp() {
+    assert!(Args::try_parse_from(["rmstsc", "h", "--user", "u", "--udp-version", "2"]).is_err());
+}
+
+#[test]
+fn udp_version_selects_the_offered_version() {
+    for (arg, offer) in [("1", UdpOffer::V1), ("2", UdpOffer::V2), ("3", UdpOffer::V3)] {
+        let args = Args::try_parse_from(["rmstsc", "h", "--user", "u", "--udp", "--udp-version", arg]).unwrap();
+        assert_eq!(target_from(&args, "p".into()).udp, Some(offer), "--udp-version {arg}");
+    }
+    for bad in ["0", "4", "v2"] {
+        assert!(Args::try_parse_from(["rmstsc", "h", "--user", "u", "--udp", "--udp-version", bad]).is_err(), "{bad}");
+    }
 }
 
 #[test]

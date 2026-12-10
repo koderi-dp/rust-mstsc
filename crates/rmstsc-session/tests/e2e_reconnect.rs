@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use rmstsc_chaos::ChaosProxy;
 use rmstsc_resilience::{Backoff, Limits, ReconnectController, StopReason};
-use rmstsc_session::{IronRdpEngine, SessionEvent, Supervisor, Target};
+use rmstsc_session::{IronRdpEngine, SessionEvent, Supervisor, Target, UdpOffer};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -84,6 +84,19 @@ async fn connects_and_receives_a_frame() {
         assert!(close_enough, "framebuffer does not hold the server's picture");
         assert_eq!(dirty, rmstsc_session::Rect { x: 0, y: 0, width: 800, height: 600 });
         r.close.cancel();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn asking_for_udp_does_no_harm_when_the_server_offers_none() {
+    limit(async {
+        // The test server offers no UDP side channel, so the session must stay on TCP and work.
+        let mut r = rig_with("pass", |t| t.udp = Some(UdpOffer::Default)).await;
+        wait_for(&mut r.rx, |e| matches!(e, SessionEvent::Connected)).await;
+        wait_for(&mut r.rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+        r.close.cancel();
+        assert_eq!(r.task.await.unwrap(), StopReason::UserClosed);
     })
     .await;
 }

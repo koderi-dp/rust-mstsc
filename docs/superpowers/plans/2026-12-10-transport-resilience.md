@@ -1,6 +1,6 @@
 # Transport Resilience Implementation Plan (plan 4)
 
-> **Status: in progress (2026-12-10).** Tasks 1 and 2 are done. Decision 1 (the fork) was answered
+> **Status: implemented (2026-12-10), hand checks open.** Tasks 1 to 7 are done as far as marked. Decision 1 (the fork) was answered
 > "Yes, switch" by the user on 2026-12-10; see "Decisions" at the end.
 
 **Goal:** The client notices a dead link in seconds instead of minutes, reconnects the moment the
@@ -137,32 +137,55 @@ compiled and linted here but has run only in CI. Known small errors: the headles
 a second of traffic at the end of each connection, and the panel can show the dead socket's last
 values for a moment during a cookie reconnect.
 
-## Task 5: UDP transport, enabled and measured
+## Task 5: UDP transport, measured; opt-in
 
-- [ ] Enable the `udp` feature; `--no-udp` in both binaries; default on.
-- [ ] Find out how IronRDP reports that the UDP transport is up, and show "Transport: TCP" or
-  "TCP + UDP" in the info panel. If nothing reports it, that is a second small fork change.
-- [ ] Measure against the test VM (does it accept UDP at all, which version) and record it. If the
-  UDP path makes sessions less stable or reconnects slower, the default becomes off.
-- [ ] e2e: the reconnect tests pass with UDP on (the test server has no UDP; this checks fallback).
+- [x] The `udp` feature of `ironrdp-client` is enabled. `Target.udp: Option<UdpOffer>`; `--udp` in
+  both binaries, `--udp-version <1|2|3>` in the headless client.
+- [x] Measured against the test VM (headless, 20 to 25 s each, 2026-12-10):
 
-Commit: `feat: RDP UDP transport where the server offers it`
+  | Offer | UDP transport | Time to connect |
+  |---|---|---|
+  | UDP off | not tried | 0.2 s |
+  | version 3 (IronRDP's default) | handshake timeout, falls back to TCP | 10.1 s |
+  | version 1 | handshake timeout, falls back to TCP | 10.2 s |
+  | version 2 | established | 0.2 s |
+
+  mstsc reaches the same host over UDP (round trip 3 ms, 38 FPS, user's check 2026-12-10).
+- [x] Decision from the measurement: UDP stays **off by default**, because an offer the server does
+  not answer costs 10 s on every connect and reconnect. `--udp` offers version 2.
+- [x] e2e: a session that asks for UDP against the test server (which offers none) connects and
+  closes normally.
+- [ ] Not done: a "Transport: TCP + UDP" row. IronRDP only logs that the UDP transport is up
+  (`ironrdp_rdpeudp_tokio::transport`); telling the embedder needs one more fork change.
+- [ ] Not done: with UDP up, graphics travel over UDP, so the info panel's "Receiving" and the
+  round-trip time describe only the TCP connection (5.7 kB received in 20 s in the version 2 run,
+  against 300 to 470 kB without UDP). The rows need a UDP source before UDP can become a default.
+- [ ] Not measured: reconnect behaviour, stability over hours and frame rate with UDP up; why
+  versions 1 and 3 time out. IronRDP implements only the reliable mode.
+
+Commit: `feat: RDP UDP transport, opt-in`
 
 ## Task 6: Server error codes (fork) and connect phases
 
-- [ ] Fork: carry the Set Error Info code through `GracefulDisconnectReason` (or a new output
-  event). Here: classify by code; delete the description lookup table and keep its tests, changed
-  to codes.
-- [ ] Connect timeouts per phase where IronRDP's events let us tell phases apart (TCP: 5 s today;
-  TLS and NLA share one 15 s budget). Shorten only with a measurement that shows it is safe.
+- [x] Fork commit `8802edec`: `GracefulDisconnectReason::ErrorInfo(ErrorInfo)` carries the Set Error
+  Info code; its text is unchanged. The fork's daemon, agent, ActiveX control and test suite are
+  adjusted and their affected tests pass.
+- [x] Here: `classify_termination` classifies by code. The description lookup table is deleted; its
+  two tests make the same assertions through the code. The log line for a session end names the code.
+- [ ] Not done: shorter connect timeouts per phase. Nothing measured so far shows the current
+  limits (5 s per TCP address, 15 s without any event) to be the slow part, so they stay.
 
 Commit: `feat: classify disconnects by the server's error code`
 
 ## Task 7: Verification and docs
 
-- [ ] `just check`, `just test`, `just e2e`; CI green on all three runners.
-- [ ] Hand checks from tasks 1, 3, 4 and 5 in `docs/verification.md`.
-- [ ] `CLAUDE.md`: remove the fixed "Known limits", update "State and next". `README.md`: new flags.
+- [x] `just check`, `just test`, `just e2e` on the final tree (2026-12-10): check clean, 217 tests
+  and 15 end-to-end tests pass. Plain `--udp` against the test VM: UDP transport established,
+  connected in 0.2 s.
+- [x] `CLAUDE.md` (pin, known limits, state), `docs/reference.md` (new flags and metrics).
+- [ ] CI on all three runners: runs when the pull request is opened.
+- [ ] Hand checks, all needing a person: Wi-Fi off for 75 s (task 1), network cut on the VM side
+  while idle and while typing (task 3), the three NETWORK rows in the info panel (task 4).
 
 ## Decisions
 

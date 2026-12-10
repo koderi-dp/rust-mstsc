@@ -1,9 +1,7 @@
-use std::collections::HashMap;
 use std::fmt;
-use std::sync::OnceLock;
 use std::time::Duration;
 
-use ironrdp_client::config::{ClipboardType, Config, ConfigBuilder, Destination};
+use ironrdp_client::config::{ClipboardType, Config, ConfigBuilder, Destination, UdpVersion};
 use ironrdp_client::output_channel::output_channel;
 use ironrdp_client::rdp::{AutoReconnectDecision, DesktopUpdate, RdpClient, RdpInputEvent, RdpOutputEvent};
 use ironrdp_pdu::geometry::InclusiveRectangle;
@@ -155,6 +153,24 @@ pub struct Target {
     /// Share the clipboard with the server through this backend; `None` turns clipboard
     /// redirection off.
     pub clipboard: Option<ClipboardFactory>,
+    /// Also use RDP's UDP side channel (MS-RDPEUDP) when the server offers it, offering this
+    /// protocol version; `None` (the default) keeps the session on TCP alone. Experimental: when
+    /// the UDP setup fails, the session continues on TCP only after about 10 s.
+    pub udp: Option<UdpOffer>,
+}
+
+/// The highest RDP-UDP protocol version offered when the UDP side channel is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UdpOffer {
+    /// Version 2, not IronRDP's default of 3: version 2 is what the Windows host we measured
+    /// answers; versions 1 and 3 timed out there (2026-12-10).
+    Default,
+    /// Version 1: MS-RDPEUDP.
+    V1,
+    /// Version 2: MS-RDPEUDP with shorter retransmit and acknowledgement delays.
+    V2,
+    /// Version 3: MS-RDPEUDP2.
+    V3,
 }
 
 pub struct IronRdpEngine {
@@ -217,7 +233,17 @@ impl IronRdpEngine {
                 })
             })
             .with_sound(target.sound)
+            .with_udp_transport(target.udp.is_some())
             .with_clipboard(if target.clipboard.is_some() { ClipboardType::Enable } else { ClipboardType::Disable });
+        let udp_version = match target.udp {
+            None => None,
+            Some(UdpOffer::V1) => Some(UdpVersion::V1),
+            Some(UdpOffer::Default | UdpOffer::V2) => Some(UdpVersion::V2),
+            Some(UdpOffer::V3) => Some(UdpVersion::V3),
+        };
+        if let Some(version) = udp_version {
+            builder = builder.with_udp_offer_version(version);
+        }
         if let Some(domain) = &target.domain {
             builder = builder.with_domain(domain.clone());
         }
@@ -363,32 +389,15 @@ pub(crate) fn classify_error_info(info: ErrorInfo) -> SessionEnd {
     }
 }
 
-/// IronRDP at the pinned commit reports a Set Error Info disconnect only as
-/// `GracefulDisconnectReason::Other(ErrorInfo::description())`; the numeric code is dropped on the
-/// way. The description is fixed text per code, so the code is recovered by looking the text up in a
-/// table built from IronRDP's own descriptions. Anything not found (including MCS disconnect
-/// reasons) is treated as a deliberate server decision and is final.
-pub(crate) fn classify_disconnect_description(description: &str) -> SessionEnd {
-    use num_traits::FromPrimitive as _;
-    static TABLE: OnceLock<HashMap<String, SessionEnd>> = OnceLock::new();
-    let table = TABLE.get_or_init(|| {
-        let mut table = HashMap::new();
-        // Set Error Info codes span 0x0 to about 0x1200.
-        for code in 0..0x2000u32 {
-            if let Some(info) = ErrorInfo::from_u32(code) {
-                table.entry(info.description()).or_insert_with(|| classify_error_info(info));
-            }
-        }
-        table
-    });
-    table.get(description).copied().unwrap_or(SessionEnd::ServerClosed)
-}
-
+/// How a session the server ended gracefully is classified. A Set Error Info code
+/// ([MS-RDPBCGR] 2.2.5.1.1) decides by [`classify_error_info`]; an MCS disconnect without one
+/// is a deliberate server decision and is final.
 pub(crate) fn classify_termination(result: &Result<GracefulDisconnectReason, impl Sized>) -> SessionEnd {
     match result {
         Ok(GracefulDisconnectReason::UserInitiated) => SessionEnd::UserClosed,
         Ok(GracefulDisconnectReason::ServerInitiated) => SessionEnd::ServerClosed,
-        Ok(GracefulDisconnectReason::Other(description)) => classify_disconnect_description(description),
+        Ok(GracefulDisconnectReason::ErrorInfo(info)) => classify_error_info(*info),
+        Ok(GracefulDisconnectReason::Other(_)) => SessionEnd::ServerClosed,
         Err(_) => SessionEnd::TransportLost,
     }
 }
@@ -663,7 +672,7 @@ mod tests {
         Target { host: "h".into(), port: 3389, username: "u".into(), domain: None,
                  password: Secret::new("p".into()), width: 800, height: 600,
                  accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None,
-                 silence_timeout: None, scale_factor: None, sound: false, clipboard: None }
+                 silence_timeout: None, scale_factor: None, sound: false, clipboard: None, udp: None }
     }
     #[tokio::test] async fn the_session_socket_gets_keepalive_and_a_bound_on_unacknowledged_data() {
         let engine = IronRdpEngine::new(&target()).unwrap();
@@ -714,7 +723,7 @@ mod tests {
         let t = Target { host: "h".into(), port: 3389, username: "u".into(), domain: None,
                          password: s, width: 800, height: 600,
                          accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, silence_timeout: None, scale_factor: None,
-                         sound: false, clipboard: None };
+                         sound: false, clipboard: None, udp: None };
         assert!(!format!("{t:?}").contains("hunter2"));
     }
     #[test] fn input_is_mapped_to_ironrdp_events() {
@@ -763,14 +772,14 @@ mod tests {
         let t = Target { host: "127.0.0.1".into(), port: 3389, username: "u".into(), domain: None,
                          password: Secret::new("p".into()), width: 800, height: 600,
                          accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, silence_timeout: None, scale_factor: None,
-                         sound: false, clipboard: None };
+                         sound: false, clipboard: None, udp: None };
         assert!(IronRdpEngine::new(&t).is_ok());
     }
     fn secure_target() -> Target {
         Target { host: "h".into(), port: 3389, username: "u".into(), domain: None,
                  password: Secret::new("p".into()), width: 800, height: 600,
                  accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, silence_timeout: None, scale_factor: None,
-                         sound: false, clipboard: None }
+                         sound: false, clipboard: None, udp: None }
     }
     #[test] fn no_scale_factor_is_sent_by_default() {
         let e = IronRdpEngine::new(&secure_target()).unwrap();
@@ -808,6 +817,26 @@ mod tests {
         let on = IronRdpEngine::new(&t).unwrap();
         assert!(on.config.channels().sound);
         assert_eq!(on.config.connector().audio_playback_mode, Some(ironrdp_connector::AudioPlaybackMode::Client));
+    }
+    #[test] fn engine_uses_udp_only_when_asked() {
+        let mut t = secure_target();
+        t.udp = None;
+        assert!(!IronRdpEngine::new(&t).unwrap().config.udp_transport_enabled());
+        t.udp = Some(UdpOffer::Default);
+        assert!(IronRdpEngine::new(&t).unwrap().config.udp_transport_enabled());
+    }
+    #[test] fn engine_offers_the_chosen_udp_version() {
+        use ironrdp_client::config::UdpVersion;
+        let offered = |offer: UdpOffer| {
+            let mut t = secure_target();
+            t.udp = Some(offer);
+            IronRdpEngine::new(&t).unwrap().config.udp_offer_version()
+        };
+        // `Default` offers V2, the version the measured Windows host answers (not IronRDP's V3).
+        assert_eq!(offered(UdpOffer::Default), UdpVersion::V2);
+        assert_eq!(offered(UdpOffer::V1), UdpVersion::V1);
+        assert_eq!(offered(UdpOffer::V2), UdpVersion::V2);
+        assert_eq!(offered(UdpOffer::V3), UdpVersion::V3);
     }
     #[test] fn engine_redirects_the_clipboard_only_with_a_factory() {
         // Without a factory IronRDP would build its own Windows clipboard on the session thread,
@@ -946,12 +975,12 @@ mod tests {
         let prompt = RdpOutputEvent::AutoReconnecting { disconnect_reason: 0, attempt: 2, maximum_attempts: 20, response: tx };
         assert!(matches!(map_output_event(prompt), Action::Prompt { attempt: 2, .. }));
     }
-    #[test] fn error_info_descriptions_are_classified() {
+    #[test] fn error_info_codes_are_classified() {
         use ironrdp_pdu::rdp::server_error_info::{
             ErrorInfo as E, ProtocolIndependentCode as P, ProtocolIndependentLicensingCode as L, RdpSpecificCode as S,
         };
         use ironrdp_session::GracefulDisconnectReason as R;
-        let ended = |info: E| classify_termination(&Ok::<_, ()>(R::Other(info.description())));
+        let ended = |info: E| classify_termination(&Ok::<_, ()>(R::ErrorInfo(info)));
         // Deliberate, final: logoff, admin action, replaced, timeouts, denials, licensing.
         for info in [
             E::ProtocolIndependentCode(P::LogoffByUser),
@@ -982,20 +1011,32 @@ mod tests {
         ] {
             assert_eq!(ended(info), SessionEnd::TransportLost, "{info:?}");
         }
-        // Unknown text and a bare MCS provider disconnect stay final.
+        // Other MCS disconnect reasons and a bare MCS provider disconnect stay final.
         assert_eq!(classify_termination(&Ok::<_, ()>(R::Other("who knows".into()))), SessionEnd::ServerClosed);
         assert_eq!(classify_termination(&Ok::<_, ()>(R::ServerInitiated)), SessionEnd::ServerClosed);
     }
     #[test] fn every_decodable_error_info_code_is_classified_consistently() {
         use ironrdp_pdu::rdp::server_error_info::ErrorInfo as E;
+        use ironrdp_session::GracefulDisconnectReason as R;
         use num_traits::FromPrimitive as _;
         let mut seen = 0;
         for code in 0..0x2000u32 {
             let Some(info) = E::from_u32(code) else { continue };
             seen += 1;
-            assert_eq!(classify_error_info(info), classify_disconnect_description(&info.description()), "code {code:#x}: {info:?}");
+            assert_eq!(classify_error_info(info), classify_termination(&Ok::<_, ()>(R::ErrorInfo(info))), "code {code:#x}: {info:?}");
         }
         assert!(seen > 100, "expected the full set of Set Error Info codes, found {seen}");
+    }
+    #[test] fn a_set_error_info_ending_is_mapped_and_its_code_shows_in_the_log() {
+        use ironrdp_pdu::rdp::server_error_info::{ErrorInfo as E, ProtocolIndependentCode as P};
+        use ironrdp_session::GracefulDisconnectReason as R;
+        let reboot = RdpOutputEvent::Terminated(Ok(R::ErrorInfo(E::ProtocolIndependentCode(P::ServerReboot))));
+        assert!(matches!(map_output_event(reboot), Action::End(SessionEnd::TransportLost)));
+        let logoff = RdpOutputEvent::Terminated(Ok(R::ErrorInfo(E::ProtocolIndependentCode(P::LogoffByUser))));
+        assert!(matches!(map_output_event(logoff), Action::End(SessionEnd::ServerClosed)));
+        // `map_output_event` logs the reason with `Debug`, which must name the code.
+        let reason = format!("{:?}", R::ErrorInfo(E::ProtocolIndependentCode(P::LogoffByUser)));
+        assert!(reason.contains("LogoffByUser"), "{reason}");
     }
     #[test] fn secret_is_zeroized_on_drop() {
         fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>(_: &T) {}

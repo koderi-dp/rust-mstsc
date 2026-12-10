@@ -202,5 +202,7 @@ pub fn target(addr: SocketAddr, password: &str) -> Target {
         scale_factor: None,
         sound: false,
         clipboard: None,
+        // What a user gets by default: no UDP.
+        udp: None,
     }
 }

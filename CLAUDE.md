@@ -65,9 +65,9 @@ just e2e     # end-to-end reconnect tests (host architecture only)
   connection crates is not audited for secrets. `--log-graphics` raises only
   `ironrdp_egfx` to debug.
 - IronRDP comes from our fork `koderi-dp/Iron-rdp`, pinned to commit
-  `a552b067fb1174aafaac532402e3eefe25801019` (branch `rmstsc/tcp-stream-hook`:
+  `8802edecf64c12e10f16d8190e6117f2d107ff3d` (branch `rmstsc/tcp-stream-hook`:
   upstream `5f0c63d7db4e93ec759afaef003a968358e7eec2` plus our changes, since
-  2026-12-10). Never depend on a branch; moving the pin or the upstream base
+  2026-12-10: the TCP stream hook and the disconnect code). Never depend on a branch; moving the pin or the upstream base
   is a deliberate task. A change to IronRDP is made in a clone of the fork,
   tested there, pushed, and then pinned here. Keep each change small enough
   to propose upstream.
@@ -123,6 +123,9 @@ just e2e     # end-to-end reconnect tests (host architecture only)
 - After a long drop, the next attempt now starts when the route to the server
   returns (`network.rs`) instead of waiting out the backoff, which cost
   16.8 s on the real host. Not yet measured by hand.
+- UDP (`--udp`) is off by default: the test VM answers only protocol version
+  2, and an unanswered offer delays every connect by 10 s. With UDP up, the
+  info panel's traffic and round-trip rows describe only the TCP connection.
 
 ## State and next
 
@@ -138,8 +141,10 @@ audio playback, file copy, image from remote to local, AltGr typing, no stuck
 Alt after switching away.
 
 Plan 4 (transport resilience,
-`docs/superpowers/plans/2026-12-10-transport-resilience.md`) is in progress on
-branch `feat/transport-resilience`: tasks 1 (reconnect when the network
-returns), 2 (socket hook in the fork, workspace pinned to it) and 3 (TCP
-keepalive) are done, apart from their hand checks. Next: task 4 (round-trip
-time and traffic in the info panel). Plan 3 (hardware decode) follows.
+`docs/superpowers/plans/2026-12-10-transport-resilience.md`) is implemented on
+branch `feat/transport-resilience` (2026-12-10); not merged. Still to check by
+hand: reconnect time after a 75 s Wi-Fi drop, time to notice a network cut on
+the server side (idle and while typing), the NETWORK rows of the info panel.
+Left open on purpose: UDP is opt-in (`--udp`, see the plan's task 5), no
+"TCP + UDP" indicator, connect timeouts unchanged. Next: plan 3 (hardware
+decode).

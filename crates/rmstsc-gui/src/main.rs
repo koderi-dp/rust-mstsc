@@ -67,6 +67,10 @@ pub struct Args {
     /// Do not share the clipboard with the session (shared by default, as in mstsc).
     #[arg(long)]
     no_clipboard: bool,
+    /// Use RDP's UDP side channel when the server offers it. Experimental: when the UDP setup
+    /// fails, the connection is delayed by about 10 s before it continues on TCP.
+    #[arg(long)]
+    udp: bool,
 }
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
@@ -134,6 +138,7 @@ fn main() -> ExitCode {
         allow_tls_only: args.allow_tls_only,
         sound: !args.no_sound,
         clipboard: !args.no_clipboard,
+        udp: args.udp,
         env_password,
     };
     let mut app = app::App::new(settings, event_loop.create_proxy());
@@ -161,5 +166,16 @@ mod tests {
         assert!(!args.no_sound && !args.no_clipboard);
         let args = Args::try_parse_from(["rmstsc-gui", "--no-sound", "--no-clipboard"]).unwrap();
         assert!(args.no_sound && args.no_clipboard);
+    }
+
+    #[test]
+    fn udp_is_off_by_default_in_the_gui_args() {
+        let args = Args::try_parse_from(["rmstsc-gui"]).unwrap();
+        assert!(!args.udp);
+        let args = Args::try_parse_from(["rmstsc-gui", "--udp"]).unwrap();
+        assert!(args.udp);
+        assert!(Args::try_parse_from(["rmstsc-gui", "--no-udp"]).is_err());
+        // The protocol version is a headless-client option only.
+        assert!(Args::try_parse_from(["rmstsc-gui", "--udp", "--udp-version", "2"]).is_err());
     }
 }

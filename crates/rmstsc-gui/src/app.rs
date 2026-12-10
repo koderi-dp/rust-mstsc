@@ -47,6 +47,8 @@ pub struct Settings {
     pub sound: bool,
     /// Share the clipboard with the session.
     pub clipboard: bool,
+    /// Also use RDP's UDP side channel when the server offers it (off by default; experimental).
+    pub udp: bool,
     pub env_password: Option<Secret>,
 }
 
@@ -278,6 +280,7 @@ impl App {
             scale_factor,
             sound: s.sound,
             clipboard: self.clipboard.backend_factory().map(rmstsc_session::ClipboardFactory::new),
+            udp: s.udp.then_some(rmstsc_session::UdpOffer::Default),
         };
         self.current = Some(Current {
             key: Self::credential_key(&request.host, request.port, &request.user),

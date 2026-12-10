@@ -148,6 +148,31 @@ Findings worth keeping:
 - The Windows clipboard backend must be created on the window's thread, and its messages must
   go straight to the session: a paste blocks that thread until the data arrives.
 
+## Plan 4: transport resilience on Windows ARM64 (2026-12-10)
+
+Branch `feat/transport-resilience`, IronRDP from the fork at `8802edec`. On the Snapdragon laptop:
+`just check` clean, 217 tests and 15 end-to-end tests pass. CI
+passed on all three runners for tasks 1 to 3 (`bf8e81e`'s parent); tasks 4 to 7 run in CI with the
+pull request.
+
+Headless sessions against the test VM (`nuck10.lan`, pinned certificate):
+
+| Run | Result |
+|---|---|
+| 75 s idle with keepalive on the socket | one connect, no reconnect, no warning |
+| 20 s, statistics | round trip 10.9 ms at best, 30.4 ms at the end; 466 kB in, 11 kB out. `ping`: 4 to 7 ms |
+| UDP off | connected in 0.2 s |
+| UDP, version 3 or 1 offered | UDP handshake timeout after 10 s, session continues on TCP |
+| UDP, version 2 offered | UDP transport established, connected in 0.2 s, frames arrive; only 5.7 kB on TCP in 20 s |
+
+For comparison, mstsc to the same host (user's check): UDP, round trip 3 ms, 38 FPS, codec AVC.
+
+Not checked, all needing a person: reconnect time after a 75 s Wi-Fi drop (was 16.8 s after the
+radio came back); time until the reconnect card appears when the network is cut on the VM side,
+idle and while typing (target about 15 s; was 28 s at best); the info panel's NETWORK rows in the
+window. Not checked at all: the Linux statistics reader outside CI, UDP over hours or through a
+reconnect, the three release archives of `v0.1.0` (built, not downloaded and run).
+
 ## Hardware inventory
 
 For plans 2, 3 and 8. Reported only; no code uses it yet.

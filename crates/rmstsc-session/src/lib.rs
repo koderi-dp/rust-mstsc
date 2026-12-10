@@ -20,4 +20,4 @@ mod ironrdp_engine;
 mod pinning;
 
 pub use pinning::{format_sha256, parse_sha256_hex};
-pub use ironrdp_engine::{IronRdpEngine, Secret, Target};
+pub use ironrdp_engine::{IronRdpEngine, Secret, Target, UdpOffer};
