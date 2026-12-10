@@ -16,6 +16,8 @@ struct DesktopTexture {
     linear: wgpu::BindGroup,
     width: u16,
     height: u16,
+    /// A texture of someone else's (`show_texture`), which `upload` must not write to.
+    external: bool,
 }
 
 /// Draws the remote desktop: keeps it in one texture, uploads only changed rectangles, and draws it
@@ -153,7 +155,7 @@ impl Renderer {
             return 0;
         }
         let mut rect = dirty;
-        if self.desktop_size() != Some((width, height)) {
+        if self.desktop_size() != Some((width, height)) || self.desktop.as_ref().is_some_and(|d| d.external) {
             self.desktop = Some(self.create_texture(device, width, height));
             rect = DirtyRect { x: 0, y: 0, width: w, height: h };
         }
@@ -205,6 +207,23 @@ impl Renderer {
         pass.draw(0..3, 0..1);
     }
 
+    /// Shows `texture` instead of uploaded pixels, for example the output of
+    /// [`crate::compositor::Compositor`]; `draw` then scales and dims it as it does uploads. The
+    /// texture's fourth channel is ignored. It must be a 2D float texture with `TEXTURE_BINDING`,
+    /// and when the target is sRGB, viewable in the sRGB variant of its format (the compositor's
+    /// output is). The next `upload` replaces it with the renderer's own texture.
+    pub fn show_texture(&mut self, device: &wgpu::Device, texture: &wgpu::Texture) {
+        // As for uploads: the bytes are sRGB-encoded already, so an sRGB target reads them as sRGB.
+        let format = if self.texture_format.is_srgb() {
+            texture.format().add_srgb_suffix()
+        } else {
+            texture.format().remove_srgb_suffix()
+        };
+        let view = texture.create_view(&wgpu::TextureViewDescriptor { format: Some(format), ..Default::default() });
+        let size = |n: u32| u16::try_from(n).unwrap_or(u16::MAX);
+        self.desktop = Some(self.bind(device, texture.clone(), &view, size(texture.width()), size(texture.height()), true));
+    }
+
     fn create_texture(&self, device: &wgpu::Device, width: u16, height: u16) -> DesktopTexture {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("rmstsc desktop"),
@@ -217,12 +236,24 @@ impl Renderer {
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.bind(device, texture, &view, width, height, false)
+    }
+
+    fn bind(
+        &self,
+        device: &wgpu::Device,
+        texture: wgpu::Texture,
+        view: &wgpu::TextureView,
+        width: u16,
+        height: u16,
+        external: bool,
+    ) -> DesktopTexture {
         let bind_group = |sampler: &wgpu::Sampler| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("rmstsc desktop"),
                 layout: &self.layout,
                 entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
                     wgpu::BindGroupEntry { binding: 2, resource: self.source.as_entire_binding() },
                 ],
@@ -234,6 +265,7 @@ impl Renderer {
             texture,
             width,
             height,
+            external,
         }
     }
 }
