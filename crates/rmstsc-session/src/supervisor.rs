@@ -7,6 +7,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::engine::{Engine, EngineEvent, offer_frame};
+use crate::frame_stats::{EverySecond, FRAMES_TARGET, ForwardedFrames};
 use crate::input::{InputSource, SessionInput, input_channel};
 use crate::network::NetworkChanges;
 use crate::pointer::PointerEvent;
@@ -94,6 +95,7 @@ impl<E: Engine> Supervisor<E> {
 
     async fn run_inner(&mut self, out: &mpsc::Sender<SessionEvent>, close: &CancellationToken) -> StopReason {
         let Self { engine, controller, input, retry_now, network } = self;
+        let frames = &mut EverySecond::<ForwardedFrames>::new();
         let input = &mut input.0;
         let mut attempt = 0u32;
         loop {
@@ -153,7 +155,8 @@ impl<E: Engine> Supervisor<E> {
                     }
                     Some(EngineEvent::FrameReady) => {
                         // Droppable: never let a slow consumer delay control events.
-                        offer_frame(out, SessionEvent::FrameReady);
+                        let delivered = offer_frame(out, SessionEvent::FrameReady);
+                        record_forwarded(frames, delivered);
                     }
                     Some(EngineEvent::ReconnectPrompt { attempt, respond }) => {
                         // The link is down until the engine reports `Reconnected`.
@@ -211,6 +214,25 @@ impl<E: Engine> Supervisor<E> {
             }
         }
     }
+}
+
+/// Counts one `FrameReady` from the engine, and logs the previous second's count under
+/// `rmstsc_frames` when it is due.
+fn record_forwarded(frames: &mut EverySecond<ForwardedFrames>, delivered: bool) {
+    let now = std::time::Instant::now();
+    if let Some((summary, window)) = frames.take_due(now) {
+        tracing::debug!(
+            target: FRAMES_TARGET,
+            window_ms = window.as_millis(),
+            frame_ready = summary.frame_ready,
+            frame_ready_dropped = summary.frame_ready_dropped,
+            "Frames forwarded"
+        );
+    }
+    frames.record(now, |s| {
+        s.frame_ready += 1;
+        s.frame_ready_dropped += u64::from(!delivered);
+    });
 }
 
 fn now() -> std::time::Instant {

@@ -203,6 +203,13 @@ fn log_graphics_raises_only_the_graphics_pipeline_to_debug() {
     let graphics = log_filter(args.log_graphics);
     assert!(graphics.would_enable("ironrdp_egfx::client", &Level::DEBUG));
     assert!(!graphics.would_enable("ironrdp_egfx::client", &Level::TRACE));
+    // The H.264 decoder and our own frame-path summaries come with it.
+    assert!(graphics.would_enable("ironrdp_egfx_native::media_foundation", &Level::DEBUG));
+    assert!(!graphics.would_enable("ironrdp_egfx_native::media_foundation", &Level::TRACE));
+    assert!(graphics.would_enable("rmstsc_frames", &Level::DEBUG));
+    assert!(!graphics.would_enable("rmstsc_frames", &Level::TRACE));
+    assert!(!quiet.would_enable("rmstsc_frames", &Level::DEBUG));
+    assert!(!quiet.would_enable("ironrdp_egfx_native::media_foundation", &Level::DEBUG));
     // Authentication and connection crates stay at info: their debug output is not audited for secrets.
     for target in ["sspi", "ironrdp_connector", "ironrdp_client", "ironrdp_tokio", "rmstsc_session"] {
         assert!(!graphics.would_enable(target, &Level::DEBUG), "{target} must stay at info");

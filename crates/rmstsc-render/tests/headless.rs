@@ -157,10 +157,12 @@ fn bgra_pixels_render_unchanged_at_native_size() {
 fn partial_upload_changes_only_the_dirty_rect() {
     let Some(gpu) = gpu("partial_upload_changes_only_the_dirty_rect") else { return };
     let mut renderer = Renderer::new(&gpu.device, FORMAT);
-    renderer.upload(&gpu.device, &gpu.queue, 4, 4, &[0x00FF_0000; 16], full(4, 4));
+    assert_eq!(renderer.upload(&gpu.device, &gpu.queue, 4, 4, &[0x00FF_0000; 16], full(4, 4)), 16);
     // The whole framebuffer turned green, but only the 2x2 centre is reported as changed: the
     // renderer must upload exactly that rectangle.
-    renderer.upload(&gpu.device, &gpu.queue, 4, 4, &[0x0000_FF00; 16], DirtyRect { x: 1, y: 1, width: 2, height: 2 });
+    let uploaded =
+        renderer.upload(&gpu.device, &gpu.queue, 4, 4, &[0x0000_FF00; 16], DirtyRect { x: 1, y: 1, width: 2, height: 2 });
+    assert_eq!(uploaded, 4, "pixels uploaded");
     let shown = render(&gpu, &renderer, FORMAT, (4, 4), Viewport { x: 0.0, y: 0.0, width: 4.0, height: 4.0 });
     for y in 0..4 {
         for x in 0..4 {
@@ -177,7 +179,9 @@ fn a_new_desktop_size_replaces_the_texture() {
     let mut renderer = Renderer::new(&gpu.device, FORMAT);
     renderer.upload(&gpu.device, &gpu.queue, 4, 4, &[0x00FF_0000; 16], full(4, 4));
     // A resize arrives with only part marked dirty; the new texture must still be filled entirely.
-    renderer.upload(&gpu.device, &gpu.queue, 2, 2, &[0x0000_00FF; 4], DirtyRect { x: 0, y: 0, width: 1, height: 1 });
+    let uploaded =
+        renderer.upload(&gpu.device, &gpu.queue, 2, 2, &[0x0000_00FF; 4], DirtyRect { x: 0, y: 0, width: 1, height: 1 });
+    assert_eq!(uploaded, 4, "the whole new texture is uploaded");
     assert_eq!(renderer.desktop_size(), Some((2, 2)));
     let shown = render(&gpu, &renderer, FORMAT, (2, 2), Viewport { x: 0.0, y: 0.0, width: 2.0, height: 2.0 });
     assert_eq!(shown, [0xFF00_00FF; 4]);

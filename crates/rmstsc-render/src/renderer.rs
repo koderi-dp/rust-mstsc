@@ -138,6 +138,7 @@ impl Renderer {
     /// Uploads the `dirty` part of a `width` x `height` framebuffer (`pixels`: row-major,
     /// `0x00RRGGBB`). A new size replaces the texture and uploads all of it, whatever `dirty` says.
     /// Calls with an empty size or too few pixels are ignored.
+    /// Returns the number of pixels written to the texture, 0 when nothing was.
     pub fn upload(
         &mut self,
         device: &wgpu::Device,
@@ -146,10 +147,10 @@ impl Renderer {
         height: u16,
         pixels: &[u32],
         dirty: DirtyRect,
-    ) {
+    ) -> u64 {
         let (w, h) = (u32::from(width), u32::from(height));
         if w == 0 || h == 0 || pixels.len() < (w * h) as usize {
-            return;
+            return 0;
         }
         let mut rect = dirty;
         if self.desktop_size() != Some((width, height)) {
@@ -161,9 +162,9 @@ impl Renderer {
         let y = rect.y.min(h);
         let rect_w = rect.width.min(w - x);
         let rect_h = rect.height.min(h - y);
-        let Some(desktop) = &self.desktop else { return };
+        let Some(desktop) = &self.desktop else { return 0 };
         if rect_w == 0 || rect_h == 0 {
-            return;
+            return 0;
         }
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
@@ -180,6 +181,7 @@ impl Renderer {
             },
             wgpu::Extent3d { width: rect_w, height: rect_h, depth_or_array_layers: 1 },
         );
+        u64::from(rect_w) * u64::from(rect_h)
     }
 
     /// Draws the `source` part of the desktop (desktop pixels) into `viewport` of the current pass; the

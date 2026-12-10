@@ -21,6 +21,7 @@ use zeroize::Zeroizing;
 
 use crate::clipboard::ClipboardFactory;
 use crate::engine::{Engine, EngineEvent, offer_frame};
+use crate::frame_stats::{EverySecond, FRAMES_TARGET, SessionFrames};
 use crate::framebuffer::SharedFramebuffer;
 use crate::input::SessionInput;
 use crate::link::SharedLink;
@@ -528,6 +529,43 @@ pub(crate) fn map_input(input: SessionInput) -> RdpInputEvent {
     }
 }
 
+/// The number of pixels a desktop update changes.
+fn region_pixels(update: &DesktopUpdate) -> u64 {
+    let region = update.region();
+    let width = u64::from(region.right.saturating_sub(region.left)) + 1;
+    let height = u64::from(region.bottom.saturating_sub(region.top)) + 1;
+    width * height
+}
+
+/// Adds one applied desktop update to the second's summary, and logs the previous second's
+/// summary under `rmstsc_frames` when it is due.
+fn record_update(
+    frames: &mut EverySecond<SessionFrames>,
+    now: std::time::Instant,
+    pixels: u64,
+    apply: Duration,
+    delivered: bool,
+) {
+    if let Some((summary, window)) = frames.take_due(now) {
+        tracing::debug!(
+            target: FRAMES_TARGET,
+            window_ms = window.as_millis(),
+            updates = summary.updates,
+            pixels = summary.pixels,
+            apply_us_total = summary.apply.total_us(),
+            apply_us_max = summary.apply.max_us(),
+            frame_ready_dropped = summary.frame_ready_dropped,
+            "Session frames"
+        );
+    }
+    frames.record(now, |s| {
+        s.updates += 1;
+        s.pixels += pixels;
+        s.apply.add(apply);
+        s.frame_ready_dropped += u64::from(!delivered);
+    });
+}
+
 /// Runs one IronRDP client to completion, translating its output events and forwarding input.
 /// Returns how the run ended, or `None` when nobody listens any more. Must be called inside a `LocalSet`.
 async fn drive(
@@ -560,6 +598,7 @@ async fn drive(
     let mut prompt_pending = false;
     let mut deadline = Some(Instant::now() + CONNECT_TIMEOUT);
     let (answered_tx, mut answered_rx) = mpsc::unbounded_channel::<()>();
+    let mut frames = EverySecond::<SessionFrames>::new();
 
     let end = loop {
         let event = tokio::select! {
@@ -617,8 +656,11 @@ async fn drive(
             Action::Update(update) => {
                 // Never dropped: the framebuffer keeps every region. Only the notification is
                 // droppable, so control events never queue behind frames.
+                let applying = std::time::Instant::now();
                 framebuffer.apply(&update);
-                offer_frame(&events, EngineEvent::FrameReady);
+                let applied = std::time::Instant::now();
+                let delivered = offer_frame(&events, EngineEvent::FrameReady);
+                record_update(&mut frames, applied, region_pixels(&update), applied - applying, delivered);
                 if events.is_closed() {
                     run.abort();
                     return None;

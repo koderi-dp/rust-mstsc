@@ -1,7 +1,7 @@
 # Plan 3: Hardware decode
 
-> **Status: started (2026-12-10).** Task 1 is in progress. Tasks 3 to 6 are an outline; their
-> shape depends on what task 1 measures and on decision 2 below.
+> **Status: started (2026-12-10).** Task 1 is done: the client keeps up, the server sends 32
+> frames per second and no H.264. Task 2 is next. Tasks 3 to 6 are an outline.
 
 **Goal (the user's, 2026-12-10):** 60 frames per second with GPU decode, and a 3 to 5 ms round
 trip, against the test VM. mstsc on the same machine and host: 38 FPS, AVC decoded on the GPU,
@@ -43,20 +43,48 @@ Other facts that matter:
 
 ## Task 1: Measure before changing anything
 
-- [ ] Fork: per graphics frame, one debug line under `ironrdp_egfx` with the frame id, the codecs
-  used, the H.264 byte count, and the time spent in the decoder, in conversion, and in total
-  between StartFrame and the acknowledgement.
-- [ ] Here: under `--log-graphics`, time the remaining steps (9, 10 and presentation) and count
-  dropped `FrameReady` events. `--log-graphics` then exists in the window too if it does not.
-- [ ] A repeatable load: `testufo.com` open in the VM session, client at 1280 x 720 and at the
-  size the user really works with.
-- [ ] Record per step: time per frame, and frames per second sent by the server against frames
-  presented. Result goes into `docs/verification.md` and decides the order of tasks 2 to 4.
+- [x] Fork commit `e00a841d`: one debug line per graphics frame (`Frame done`: codecs, H.264
+  bytes, decode, convert and total time, regions), and one when the decoder is created.
+- [x] Here: `--log-graphics` also raises `rmstsc_frames`, which reports once a second what the
+  session loop applied, what was dropped, and what the window uploaded and presented.
+- [x] Measured against the test VM with `testufo.com` running in the session (release build,
+  1280 x 720, 20 to 25 s, 2026-12-10):
 
-## Task 2: Fix what the measurement shows on the CPU path
+  | | Headless | Window |
+  |---|---|---|
+  | Frames from the server | 32 per second, steady | 32 per second, steady |
+  | Codecs in those frames | ClearCodec, RemoteFX Progressive, cache and surface copies | the same |
+  | H.264 | none (0 bytes) | none |
+  | Time in IronRDP per frame | 0.6 ms median, 1.0 ms at p90 | 3.5 ms median, 4.2 ms at p90 |
+  | Copy into our framebuffer | about 1 ms per second in total | not separately read |
+  | Texture upload | | 0.3 ms per frame, 0.7 ms at most |
+  | Present | | under 1 ms per frame once running; Vulkan, Mailbox |
+  | Frames shown | | 32 to 35 per second: every frame the server sent |
 
-Only what task 1 proves. Candidates: buffer reuse and fewer copies in steps 2, 3 and 6 to 9,
-`FrameReady` handling, the acknowledgement (queue depth). Each as a small fork change with a test.
+  **Result: the client is not the limit.** It shows every frame the server sends and spends
+  under 5 ms on each. The server sends 32 frames per second (testufo in the VM reports the same
+  32) and no H.264 at all, although it confirmed AVC420 and AVC444. To mstsc the same server
+  sends AVC at 38 frames per second (user's screenshot).
+- [ ] Not explained: in the window run the server sent almost nothing for about 5 s shortly
+  after connecting (0 to 6 frames per second), then ran steadily. Not seen headless.
+- [ ] Not measured: larger sizes than 1280 x 720; the 5 frames per second seen while dragging a
+  window in plan 2 (a debug build then, release now); `wgpu` picks Vulkan on this machine, not
+  DirectX 12, which matters for task 4.
+
+## Task 2: Get the server to send what it sends to mstsc
+
+Hardware decode cannot help while no H.264 arrives, so this comes first.
+
+- [ ] Frame rate: a Windows RDP host sends about 30 frames per second unless told otherwise
+  (the `DWMFRAMEINTERVAL` registry value under `Terminal Server\WinStations`, 15 for 60 per
+  second). That is a setting on the VM, so the user's to change. To check: whether it explains
+  32, and why mstsc reads 38.
+- [ ] Codec: find what makes the host choose AVC for mstsc and Progressive for us. Candidates:
+  capability flags of the sets we advertise, the connection type and performance flags in the
+  Client Info PDU, the bandwidth the server measured, colour depth, a host policy. A capture of
+  mstsc's capability exchange would settle it.
+- [ ] Then measure again with H.264 arriving: decode and convert times per frame are what
+  tasks 3 and 4 are judged by.
 
 ## Task 3: Hardware decode, picture still read back
 
@@ -90,9 +118,10 @@ Vulkan Video) and macOS follow the Windows work and are not part of this plan's 
 
 ## Decisions
 
-1. **Measure first, then fix the CPU path before the GPU path.** Proposed: yes.
+1. **Measure first.** Done; it moved the first problem to the server side (task 2).
 2. **How far to go on the GPU.** Task 3 keeps IronRDP's structure and costs one read-back per
    frame. Task 4 is mstsc's design and the roadmap's "zero-copy", and means carrying a larger
-   change in our fork. Proposed: decide after task 3's measurement.
+   change in our fork. The user (2026-12-10): a fork change is fine if it is pluggable, so task 4
+   is designed as an interface the embedder implements, not as a rewrite inside IronRDP.
 3. **AVC444.** While only the CPU can merge the views, it may be cheaper to negotiate AVC420
    only. The embedder cannot restrict that today. Proposed: decide from task 1's numbers.

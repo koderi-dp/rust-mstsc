@@ -4,6 +4,7 @@
 
 mod app;
 mod dialog;
+mod frame_log;
 mod gpu;
 mod icon;
 mod icons;
@@ -177,5 +178,22 @@ mod tests {
         assert!(Args::try_parse_from(["rmstsc-gui", "--no-udp"]).is_err());
         // The protocol version is a headless-client option only.
         assert!(Args::try_parse_from(["rmstsc-gui", "--udp", "--udp-version", "2"]).is_err());
+    }
+
+    #[test]
+    fn log_graphics_raises_the_graphics_targets_in_the_gui_too() {
+        use tracing::Level;
+
+        let args = Args::try_parse_from(["rmstsc-gui"]).unwrap();
+        assert!(!args.log_graphics);
+        let quiet = rmstsc::logging::log_filter(args.log_graphics);
+        assert!(!quiet.would_enable("rmstsc_frames", &Level::DEBUG));
+
+        let args = Args::try_parse_from(["rmstsc-gui", "--log-graphics"]).unwrap();
+        let graphics = rmstsc::logging::log_filter(args.log_graphics);
+        for target in ["ironrdp_egfx::client", "ironrdp_egfx_native::media_foundation", "rmstsc_frames"] {
+            assert!(graphics.would_enable(target, &Level::DEBUG), "{target}");
+        }
+        assert!(!graphics.would_enable("ironrdp_connector", &Level::DEBUG));
     }
 }
