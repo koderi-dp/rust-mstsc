@@ -301,16 +301,44 @@ Steps:
   the only path; the decoder-independent compositor above is what every machine gets; the copy
   to our own texture (not binding the decoder's array) is kept. To try later: D3D12 video
   decode, `CODECAPI_AVLowLatencyMode`, whether a busy renderer keeps the GPU's clock up.
-- [ ] 4c. Fork: external composition. The embedder supplies the graphics handler; IronRDP then
-  does not compose and hands over every command with full data: StartFrame, RGBA for the
-  non-H.264 codecs, raw alpha, cache imports, and for H.264 the regions, QP values, the AVC444
-  view kind and the decoder's picture (planes, or an opaque GPU picture).
-- [ ] 4d. Client: a compositor in `rmstsc-render` (surfaces and cache as textures; upload,
-  fill, copy; per-surface Y, U, V state; AVC420 conversion and AVC444 v1/v2 merge in shaders,
-  tested bit-exact against IronRDP's CPU arithmetic).
-- [ ] 4e. Connect: session-side handler feeding the compositor, the window on DirectX 12 where
-  the GPU decoder is used, shared-texture import in `rmstsc-platform`, decoder returning GPU
-  pictures. Fallback to today's path when the device does not support what is needed.
+- [x] 4c. Fork commits `f0d3e479` and `79d588b4`: external composition. The embedder supplies
+  the graphics handler (`ConfigBuilder::with_graphics_handler`); IronRDP then composes nothing
+  and hands over every command: StartFrame, RGBA for the non-H.264 codecs, alpha values, and
+  for H.264 the raw regions, QP values, the AVC444 layout and view kind, and the decoder's
+  picture unconverted (planes, or an opaque picture a GPU decoder may return). Not supported in
+  that mode: the persistent bitmap cache, RemoteApp window updates.
+- [x] 4d. `rmstsc_render::compositor`: surfaces, cache and output as textures; upload, fill,
+  copy, alpha; AVC420 conversion and the AVC444 v1/v2 merge with per-surface Y, U, V state in
+  WGSL. Bit-exact with IronRDP's CPU arithmetic in the tests on a software adapter and on the
+  Adreno under Vulkan and DirectX 12. Back to back at 2880 x 1800, AVC444v2: 2.5 to 2.9 ms per
+  full-surface frame, 1.1 ms for a 200 x 200 change, of which 1.0 ms is uploading the planes.
+- [x] 4e, first half: `--gpu-compose` in the window. `rmstsc-session` has a plain-data
+  `GraphicsSink`; the window implements it with the compositor and shows its output texture.
+  Pictures are still decoded on the CPU and uploaded as planes. A randomised test sends the same
+  commands through IronRDP's CPU compositor and through ours: colours are equal on every frame.
+  Known difference: an Alpha command whose rectangle misses the surface does not reach the
+  handler (a gap in the fork's external mode; not visible, alpha is not displayed).
+- [x] First run against the test VM (2026-12-11; window, full screen 2880 x 1800, `--h264`,
+  release build, 22 s each, about 80 frames per second from the server in both):
+
+  | | CPU composition | `--gpu-compose` |
+  |---|---|---|
+  | H.264 decode per frame (CPU) | 6.5 ms | 6.5 ms |
+  | Conversion per frame (CPU) | 0.4 ms | none |
+  | Total in IronRDP per frame | 7.0 ms median, 7.7 ms at p90 | 7.3 ms median, 8.0 ms at p90 |
+  | Of that, calls into the compositor | | about 0.9 ms (copy and upload of the planes) |
+  | Framebuffer copy and texture upload | about 0.3 ms per frame | none |
+  | Present per redraw | about 0.6 ms | about 0.4 ms |
+  | Warnings or errors | none | none |
+
+  **It works against the real host and costs about the same as before for this content.** With
+  testufo only small regions change, so the conversion it removes was small, and uploading two
+  full pictures' planes costs as much. The CPU relief has to come from the other half: pictures
+  that never leave the GPU. Full-screen changes (video), where CPU conversion of 5 million
+  pixels per frame is expensive, are not measured yet. The picture has not been looked at.
+- [ ] 4e, second half: the decoder returns GPU pictures (shared texture and fence, as in 4a),
+  the window runs on DirectX 12 when they are used, `rmstsc-platform` imports them, the
+  compositor takes them as NV12 views.
 - [ ] 4f. Measure against the VM (CPU time per frame, time to picture, full-screen video) and
   have the picture checked.
 
