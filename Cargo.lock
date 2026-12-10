@@ -5080,6 +5080,7 @@ dependencies = [
  "egui",
  "egui-wgpu",
  "egui-winit",
+ "ironrdp-cliprdr",
  "pollster",
  "rmstsc",
  "rmstsc-input",
@@ -5112,6 +5113,8 @@ name = "rmstsc-platform"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ironrdp-cliprdr",
+ "ironrdp-cliprdr-native",
  "keyring",
  "tracing",
  "windows",
@@ -5140,6 +5143,7 @@ dependencies = [
  "async-trait",
  "fastrand",
  "ironrdp-client",
+ "ironrdp-cliprdr",
  "ironrdp-connector",
  "ironrdp-graphics",
  "ironrdp-input",

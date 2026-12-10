@@ -8,6 +8,7 @@ description = "Windowed RDP client."
 [dependencies]
 rmstsc = { path = "../rmstsc" }
 rmstsc-session = { path = "../rmstsc-session" }
+ironrdp-cliprdr.workspace = true
 rmstsc-resilience = { path = "../rmstsc-resilience" }
 rmstsc-input = { path = "../rmstsc-input" }
 rmstsc-render = { path = "../rmstsc-render" }

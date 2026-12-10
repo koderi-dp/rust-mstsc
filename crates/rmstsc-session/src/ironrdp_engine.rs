@@ -3,7 +3,7 @@ use std::fmt;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use ironrdp_client::config::{Config, ConfigBuilder, Destination};
+use ironrdp_client::config::{ClipboardType, Config, ConfigBuilder, Destination};
 use ironrdp_client::output_channel::output_channel;
 use ironrdp_client::rdp::{AutoReconnectDecision, DesktopUpdate, RdpClient, RdpInputEvent, RdpOutputEvent};
 use ironrdp_pdu::geometry::InclusiveRectangle;
@@ -20,6 +20,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
+use crate::clipboard::ClipboardFactory;
 use crate::engine::{Engine, EngineEvent, offer_frame};
 use crate::framebuffer::SharedFramebuffer;
 use crate::input::SessionInput;
@@ -119,10 +120,16 @@ pub struct Target {
     /// The local display's scale in percent (175 for 175%), sent at connect so the server draws text
     /// and controls at the same size, as mstsc does. `None` sends nothing (the server uses 100%).
     pub scale_factor: Option<u32>,
+    /// Play the session's audio on this computer (RDPSND).
+    pub sound: bool,
+    /// Share the clipboard with the server through this backend; `None` turns clipboard
+    /// redirection off.
+    pub clipboard: Option<ClipboardFactory>,
 }
 
 pub struct IronRdpEngine {
     config: Config,
+    clipboard: Option<ClipboardFactory>,
     silence_timeout: Option<Duration>,
     /// Shared with the window and kept across engine runs, so the picture survives reconnects.
     framebuffer: SharedFramebuffer,
@@ -161,7 +168,9 @@ impl IronRdpEngine {
             .with_graphics_pipeline(true)
             // Periodic synthetic input makes a dead TCP link fail on write instead of idling forever.
             .with_input_keepalive_interval(KEEPALIVE_INTERVAL)
-            .with_tcp_connect_attempt_timeout(TCP_CONNECT_TIMEOUT);
+            .with_tcp_connect_attempt_timeout(TCP_CONNECT_TIMEOUT)
+            .with_sound(target.sound)
+            .with_clipboard(if target.clipboard.is_some() { ClipboardType::Enable } else { ClipboardType::Disable });
         if let Some(domain) = &target.domain {
             builder = builder.with_domain(domain.clone());
         }
@@ -177,6 +186,7 @@ impl IronRdpEngine {
         }
         Ok(Self {
             config: builder.build()?,
+            clipboard: target.clipboard.clone(),
             silence_timeout: target.silence_timeout,
             framebuffer: SharedFramebuffer::new(),
         })
@@ -330,6 +340,7 @@ impl Engine for IronRdpEngine {
         let config = self.config.clone();
         let silence_timeout = self.silence_timeout;
         let framebuffer = self.framebuffer.clone();
+        let clipboard = self.clipboard.clone();
         let (done_tx, done_rx) = oneshot::channel::<()>();
         // `RdpClient::run` is not `Send`, so each run lives on its own thread with a
         // current-thread runtime and a `LocalSet`.
@@ -338,7 +349,7 @@ impl Engine for IronRdpEngine {
             match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                 Ok(rt) => {
                     let local = tokio::task::LocalSet::new();
-                    local.block_on(&rt, drive(config, silence_timeout, framebuffer, thread_events, input, close));
+                    local.block_on(&rt, drive(config, clipboard, silence_timeout, framebuffer, thread_events, input, close));
                 }
                 Err(e) => {
                     tracing::error!("cannot build runtime for IronRDP engine: {e}");
@@ -430,6 +441,7 @@ pub(crate) fn map_output_event(event: RdpOutputEvent) -> Action {
 pub(crate) fn map_input(input: SessionInput) -> RdpInputEvent {
     match input {
         SessionInput::FastPath(events) => RdpInputEvent::FastPath(events),
+        SessionInput::Clipboard(message) => RdpInputEvent::Clipboard(message),
         SessionInput::Resize { width, height, scale_factor } => {
             RdpInputEvent::Resize { width, height, scale_factor, physical_size: None }
         }
@@ -440,6 +452,7 @@ pub(crate) fn map_input(input: SessionInput) -> RdpInputEvent {
 /// Must be called inside a `LocalSet`.
 async fn drive(
     config: Config,
+    clipboard: Option<ClipboardFactory>,
     silence_timeout: Option<Duration>,
     framebuffer: SharedFramebuffer,
     events: mpsc::Sender<EngineEvent>,
@@ -449,9 +462,12 @@ async fn drive(
     let (out_tx, mut out_rx) = output_channel(64);
     // Desktop updates carry only the changed region, which the framebuffer accumulates; full-image
     // events would copy the whole desktop for every change.
-    let client = RdpClient::new(config, out_tx)
+    let mut client = RdpClient::new(config, out_tx)
         .with_auto_reconnect(IRONRDP_RECONNECT_ATTEMPTS)
         .with_desktop_updates();
+    if let Some(clipboard) = clipboard {
+        client = client.with_cliprdr_backend_factory(Box::new(clipboard));
+    }
     let input = client.input_sender();
     let run = tokio::task::spawn_local(client.run());
     let mut close_sent = false;
@@ -570,6 +586,7 @@ async fn drive(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use ironrdp_cliprdr::backend::ClipboardMessage;
 
     #[test] fn secret_is_redacted() {
         let s = Secret::new("hunter2".into());
@@ -577,7 +594,8 @@ mod tests {
         assert_eq!(s.expose(), "hunter2");
         let t = Target { host: "h".into(), port: 3389, username: "u".into(), domain: None,
                          password: s, width: 800, height: 600,
-                         accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, silence_timeout: None, scale_factor: None };
+                         accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, silence_timeout: None, scale_factor: None,
+                         sound: false, clipboard: None };
         assert!(!format!("{t:?}").contains("hunter2"));
     }
     #[test] fn input_is_mapped_to_ironrdp_events() {
@@ -625,13 +643,15 @@ mod tests {
     #[test] fn engine_builds_from_a_target() {
         let t = Target { host: "127.0.0.1".into(), port: 3389, username: "u".into(), domain: None,
                          password: Secret::new("p".into()), width: 800, height: 600,
-                         accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, silence_timeout: None, scale_factor: None };
+                         accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, silence_timeout: None, scale_factor: None,
+                         sound: false, clipboard: None };
         assert!(IronRdpEngine::new(&t).is_ok());
     }
     fn secure_target() -> Target {
         Target { host: "h".into(), port: 3389, username: "u".into(), domain: None,
                  password: Secret::new("p".into()), width: 800, height: 600,
-                 accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, silence_timeout: None, scale_factor: None }
+                 accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, silence_timeout: None, scale_factor: None,
+                         sound: false, clipboard: None }
     }
     #[test] fn no_scale_factor_is_sent_by_default() {
         let e = IronRdpEngine::new(&secure_target()).unwrap();
@@ -651,6 +671,40 @@ mod tests {
         for (desktop, device) in [(100, 100), (124, 100), (125, 140), (150, 140), (159, 140), (160, 180), (300, 180)] {
             assert_eq!(device_scale_factor(desktop), device, "{desktop}%");
         }
+    }
+    /// A factory that is never asked for a backend (configuration tests do not connect).
+    #[derive(Debug)]
+    struct UnusedClipboard;
+    impl ironrdp_cliprdr::backend::CliprdrBackendFactory for UnusedClipboard {
+        fn build_cliprdr_backend(&self) -> Box<dyn ironrdp_cliprdr::backend::CliprdrBackend> {
+            unreachable!("configuration tests never connect")
+        }
+    }
+    #[test] fn engine_enables_sound_only_when_asked() {
+        let off = IronRdpEngine::new(&secure_target()).unwrap();
+        assert!(!off.config.channels().sound);
+        assert_ne!(off.config.connector().audio_playback_mode, Some(ironrdp_connector::AudioPlaybackMode::Client));
+        let mut t = secure_target();
+        t.sound = true;
+        let on = IronRdpEngine::new(&t).unwrap();
+        assert!(on.config.channels().sound);
+        assert_eq!(on.config.connector().audio_playback_mode, Some(ironrdp_connector::AudioPlaybackMode::Client));
+    }
+    #[test] fn engine_redirects_the_clipboard_only_with_a_factory() {
+        // Without a factory IronRDP would build its own Windows clipboard on the session thread,
+        // which pumps no window messages, so local copies would never reach the server.
+        let off = IronRdpEngine::new(&secure_target()).unwrap();
+        assert!(matches!(off.config.channels().clipboard, ClipboardType::Disable));
+        assert!(off.clipboard.is_none());
+        let mut t = secure_target();
+        t.clipboard = Some(ClipboardFactory::new(Box::new(UnusedClipboard)));
+        let on = IronRdpEngine::new(&t).unwrap();
+        assert!(matches!(on.config.channels().clipboard, ClipboardType::Enable));
+        assert!(on.clipboard.is_some());
+    }
+    #[test] fn clipboard_input_is_forwarded_to_ironrdp() {
+        let sent = map_input(SessionInput::Clipboard(ClipboardMessage::SendInitiateCopy(Vec::new())));
+        assert!(matches!(sent, RdpInputEvent::Clipboard(ClipboardMessage::SendInitiateCopy(formats)) if formats.is_empty()));
     }
     #[test] fn engine_defaults_to_strict_certificates_and_nla_only() {
         let e = IronRdpEngine::new(&secure_target()).unwrap();

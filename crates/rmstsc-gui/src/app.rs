@@ -41,6 +41,10 @@ pub struct Settings {
     pub pinned_cert_sha256: Option<[u8; 32]>,
     pub accept_invalid_certificate: bool,
     pub allow_tls_only: bool,
+    /// Play the session's audio here.
+    pub sound: bool,
+    /// Share the clipboard with the session.
+    pub clipboard: bool,
     pub env_password: Option<Secret>,
 }
 
@@ -65,6 +69,11 @@ struct Current {
 pub struct App {
     settings: Settings,
     store: Box<dyn CredentialStore>,
+    /// The OS clipboard, created once on this (the event loop's) thread; each session gets a
+    /// backend factory from it.
+    clipboard: Box<dyn rmstsc_platform::ClipboardAdapter>,
+    /// Where the clipboard's messages go: the running session's input.
+    clipboard_target: crate::session::ClipboardToSession,
     proxy: EventLoopProxy<UserEvent>,
     window: Option<Arc<Window>>,
     gpu: Option<Gpu>,
@@ -106,10 +115,18 @@ pub struct App {
 impl App {
     pub fn new(settings: Settings, proxy: EventLoopProxy<UserEvent>) -> Self {
         let scale = settings.scale;
+        let clipboard_target = crate::session::ClipboardToSession::default();
+        let clipboard = if settings.clipboard {
+            rmstsc_platform::clipboard(clipboard_target.clone())
+        } else {
+            rmstsc_platform::fallback_clipboard()
+        };
         let session_size = settings.size;
         Self {
             settings,
             store: rmstsc_platform::credential_store(),
+            clipboard,
+            clipboard_target,
             proxy,
             window: None,
             gpu: None,
@@ -239,6 +256,8 @@ impl App {
             pinned_cert_sha256: s.pinned_cert_sha256,
             silence_timeout: None,
             scale_factor,
+            sound: s.sound,
+            clipboard: self.clipboard.backend_factory().map(rmstsc_session::ClipboardFactory::new),
         };
         self.current = Some(Current {
             key: Self::credential_key(&request.host, request.port, &request.user),
@@ -257,6 +276,7 @@ impl App {
         }
         match session::start(target, self.proxy.clone()) {
             Ok(handle) => {
+                self.clipboard_target.set(Some(handle.input.clone()));
                 self.session = Some(handle);
                 self.form = None;
                 self.status = Status::Connecting;
@@ -425,6 +445,7 @@ impl App {
             SessionEvent::Stopped(reason) => {
                 tracing::info!(?reason, "stopped");
                 self.stopped = Some(reason);
+                self.clipboard_target.set(None);
                 self.session = None;
                 if let Some(current) = self.current.take()
                     && reason == StopReason::AuthFailed
@@ -530,6 +551,8 @@ impl App {
                     vec![
                         ("Connected for", up_for),
                         ("Reconnects", format_reconnects(self.stats.reconnects(), self.stats.last_outage())),
+                        ("Clipboard", if self.clipboard.is_available() { "Shared" } else { "Off" }.to_owned()),
+                        ("Audio", if self.settings.sound { "Played here" } else { "Off" }.to_owned()),
                         ("Certificate", certificate.to_owned()),
                     ],
                 ),

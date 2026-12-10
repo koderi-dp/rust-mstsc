@@ -1,9 +1,11 @@
+mod clipboard;
 mod engine;
 mod framebuffer;
 mod input;
 mod pointer;
 mod supervisor;
 
+pub use clipboard::ClipboardFactory;
 pub use engine::{Engine, EngineEvent};
 pub use framebuffer::{FrameSnapshot, Rect, SharedFramebuffer};
 pub use input::{InputHandle, InputSource, SessionInput, input_channel};

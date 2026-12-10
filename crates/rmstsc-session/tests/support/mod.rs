@@ -200,5 +200,7 @@ pub fn target(addr: SocketAddr, password: &str) -> Target {
         pinned_cert_sha256: None,
         silence_timeout: None,
         scale_factor: None,
+        sound: false,
+        clipboard: None,
     }
 }

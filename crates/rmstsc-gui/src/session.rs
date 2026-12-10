@@ -16,6 +16,32 @@ pub enum UserEvent {
     Session(SessionEvent),
 }
 
+/// Carries the clipboard backend's messages straight into the running session's input queue.
+///
+/// Not through the window's event loop: when another program pastes, the Windows clipboard backend
+/// asks the server for the data and then blocks the window's thread until it arrives, so a message
+/// queued on that thread would only leave after the wait had timed out. The window points this at
+/// each new session (`set`) and clears it when the session stops.
+#[derive(Clone, Debug, Default)]
+pub struct ClipboardToSession(std::sync::Arc<std::sync::Mutex<Option<InputHandle>>>);
+
+impl ClipboardToSession {
+    pub fn set(&self, input: Option<InputHandle>) {
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = input;
+    }
+}
+
+impl ironrdp_cliprdr::backend::ClipboardMessageProxy for ClipboardToSession {
+    fn send_clipboard_message(&self, message: ironrdp_cliprdr::backend::ClipboardMessage) {
+        let input = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Without a session, or while it reconnects (input is then discarded), there is no
+        // clipboard channel to send to; the backend re-announces the clipboard when one opens.
+        if let Some(input) = input.as_ref() {
+            input.send(rmstsc_session::SessionInput::Clipboard(message));
+        }
+    }
+}
+
 /// The window's handle on a running session.
 pub struct SessionHandle {
     pub input: InputHandle,

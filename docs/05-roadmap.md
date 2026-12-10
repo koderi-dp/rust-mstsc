@@ -49,7 +49,7 @@ the client:
 
 - Window and input: `winit`. Rendering: `wgpu` (DirectX 12 on Windows, Vulkan
   on Linux, Metal on macOS) with WGSL shaders. Connection dialog and settings:
-  `egui` on the same renderer. Clipboard `arboard`, audio `cpal`.
+  `egui` on the same renderer. Clipboard through IronRDP's native backends (`WinClipboard` on Windows), audio through IronRDP's `cpal` playback.
 - Raw Direct3D 11 presentation was considered and rejected: it would suit a
   Windows-only client, but not a portable one.
 - Hardware decode is per platform behind one decoder interface: Media

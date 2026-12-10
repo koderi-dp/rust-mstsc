@@ -60,6 +60,12 @@ pub struct Args {
     /// Log the graphics pipeline at debug level (see the README).
     #[arg(long)]
     log_graphics: bool,
+    /// Do not play the session's audio here (it is played here by default, as in mstsc).
+    #[arg(long)]
+    no_sound: bool,
+    /// Do not share the clipboard with the session (shared by default, as in mstsc).
+    #[arg(long)]
+    no_clipboard: bool,
 }
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
@@ -120,6 +126,8 @@ fn main() -> ExitCode {
         pinned_cert_sha256: args.cert_sha256,
         accept_invalid_certificate: args.insecure_accept_any_certificate,
         allow_tls_only: args.allow_tls_only,
+        sound: !args.no_sound,
+        clipboard: !args.no_clipboard,
         env_password,
     };
     let mut app = app::App::new(settings, event_loop.create_proxy());
@@ -132,4 +140,20 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     ExitCode::from(app.stopped.map_or(0, exit_code))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use clap::Parser as _;
+
+    use super::Args;
+
+    #[test]
+    fn sound_and_clipboard_are_on_by_default_in_the_gui_args() {
+        let args = Args::try_parse_from(["rmstsc-gui"]).unwrap();
+        assert!(!args.no_sound && !args.no_clipboard);
+        let args = Args::try_parse_from(["rmstsc-gui", "--no-sound", "--no-clipboard"]).unwrap();
+        assert!(args.no_sound && args.no_clipboard);
+    }
 }

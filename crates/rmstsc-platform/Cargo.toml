@@ -8,9 +8,11 @@ description = "OS integration that needs unsafe code: the only crate in the work
 [dependencies]
 anyhow = "1"
 zeroize = "1"
+ironrdp-cliprdr.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 keyring.workspace = true
+ironrdp-cliprdr-native.workspace = true
 # Only the Windows code logs (fonts not found, store errors).
 tracing.workspace = true
 windows = { workspace = true, features = [

@@ -320,6 +320,23 @@ crates/
 - [ ] **Step 4:** Run `just test`; check by hand in Task 10 (text both ways, an image, audio playback).
 - [ ] **Step 5:** Commit: `feat: clipboard and audio on Windows`
 
+**Done 2026-12-10, with these changes to the steps above:**
+- IronRDP's `WinClipboard` initialises OLE itself, so the platform crate needs no `unsafe` code
+  here. It must be created on a thread that pumps window messages: the winit thread. Without a
+  factory IronRDP would build its own on the session thread, which pumps none, so local copies
+  would never reach the server; the engine therefore turns clipboard redirection off when it is
+  given no factory (the CLI).
+- `rmstsc_platform::clipboard(proxy)` takes the proxy at creation (the `WinClipboard` needs it
+  then). One factory serves every engine run of a session (`rmstsc_session::ClipboardFactory`).
+- The proxy sends straight into the running session's input, not through the event loop: on a
+  local paste the backend requests the data and blocks the window's thread until it arrives.
+- Audio was already on in IronRDP by default; `Target.sound` now sets it explicitly (GUI on, CLI
+  off). The GUI has `--no-sound` and `--no-clipboard`.
+- IronRDP, like mstsc, ignores local clipboard changes while the session window is active (it
+  takes them for remote copies); copy in another program, then switch to the session.
+- Checked on the test VM: text both ways, an image from local to remote. Still to check by hand
+  in Task 10: audio playback, file copy, image from remote to local.
+
 ---
 
 ### Task 9: System keys on Windows, fullscreen only (Decision 2)

@@ -9,6 +9,9 @@ pub enum SessionInput {
     FastPath(SmallVec<[FastPathInputEvent; 2]>),
     /// Asks the server to change the desktop size (Display Control, or a reconnect if unavailable).
     Resize { width: u16, height: u16, scale_factor: u32 },
+    /// A message from the local clipboard backend (formats copied, data for a paste) for the
+    /// server's clipboard channel.
+    Clipboard(ironrdp_cliprdr::backend::ClipboardMessage),
 }
 
 /// The window's end of the input path. Cloneable and never blocks. It outlives engine runs: the

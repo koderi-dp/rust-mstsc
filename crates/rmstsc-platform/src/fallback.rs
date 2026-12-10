@@ -9,6 +9,18 @@ pub fn lock_keys() -> LockKeyState {
     LockKeyState::default()
 }
 
+/// Shares nothing: without an OS implementation the session runs without clipboard redirection.
+pub struct NoClipboard;
+
+impl crate::clipboard::ClipboardAdapter for NoClipboard {
+    fn is_available(&self) -> bool {
+        false
+    }
+    fn backend_factory(&self) -> Option<Box<dyn ironrdp_cliprdr::backend::CliprdrBackendFactory + Send>> {
+        None
+    }
+}
+
 /// Stores nothing: without an OS store, "Remember password" is hidden and passwords stay in memory.
 pub struct NoCredentialStore;
 

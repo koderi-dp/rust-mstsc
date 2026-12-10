@@ -4,6 +4,7 @@
 //! window never calls an OS API itself.
 
 mod accent;
+mod clipboard;
 mod credentials;
 mod fallback;
 mod ui_font;
@@ -12,6 +13,7 @@ mod windows;
 
 pub use credentials::{CredentialKey, CredentialStore};
 pub use accent::AccentColours;
+pub use clipboard::ClipboardAdapter;
 pub use ui_font::UiFont;
 
 /// The user's accent colours (Windows: Settings > Personalisation > Colours); `None` uses the
@@ -50,6 +52,33 @@ pub fn icon_font() -> Option<UiFont> {
     {
         None
     }
+}
+
+/// The OS clipboard for the session (Windows: IronRDP's `WinClipboard`). Call it on the window's
+/// thread, which must pump window messages; `proxy` carries the clipboard's messages to the
+/// session. Without an implementation, or if it cannot be set up (logged), the session runs
+/// without clipboard redirection.
+pub fn clipboard(proxy: impl ironrdp_cliprdr::backend::ClipboardMessageProxy + 'static) -> Box<dyn ClipboardAdapter> {
+    #[cfg(windows)]
+    {
+        match windows::clipboard::create(proxy) {
+            Ok(clipboard) => Box::new(clipboard),
+            Err(e) => {
+                tracing::warn!(error = %e, "the clipboard cannot be shared with the session");
+                fallback_clipboard()
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        drop(proxy);
+        fallback_clipboard()
+    }
+}
+
+/// A clipboard that shares nothing.
+pub fn fallback_clipboard() -> Box<dyn ClipboardAdapter> {
+    Box::new(fallback::NoClipboard)
 }
 
 /// The OS store for saved passwords: Windows Credential Manager on Windows, the fallback (stores

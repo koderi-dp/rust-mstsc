@@ -10,6 +10,7 @@ ironrdp-client.workspace = true
 ironrdp-connector.workspace = true
 ironrdp-session.workspace = true
 ironrdp-pdu.workspace = true
+ironrdp-cliprdr.workspace = true
 ironrdp-tls.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
