@@ -367,6 +367,20 @@ crates/
 - [ ] **Step 4:** Run `just test`; check by hand in Task 10.
 - [ ] **Step 5:** Commit: `feat: forward Windows system keys to the remote session`
 
+**Done 2026-12-10, with these findings:**
+- The hook runs on its own thread with its own message loop, and is installed again each time
+  capture starts. Windows asks the newest low-level hook first, and other programs' hooks can keep
+  keys from older ones; mstsc re-arms its hook on focus for the same reason (seen by decompiling
+  `mstscax.dll` on an x64 machine: `WH_KEYBOARD_LL`, global, callback gated on focus).
+- winit registers the process for raw keyboard input by default (device events). While such a
+  process is in front, Windows did not call low-level keyboard hooks reliably: the Windows key and
+  Alt+Tab reached the laptop. `listen_device_events(DeviceEvents::Never)` fixes it; we use no
+  device events. mstsc registers raw input for the mouse only.
+- Captured combinations: the Windows keys, Alt+Tab, Alt+Esc, Alt+Space, Alt+F4, Ctrl+Esc
+  (`is_system_combo`). Ctrl+Alt+Del cannot be captured; a "send Ctrl+Alt+Del" command is not built.
+- Checked by the user on the Snapdragon laptop: in full screen both the Windows key and Alt+Tab
+  act on the VM only.
+
 ---
 
 ### Task 10: Verification on Windows

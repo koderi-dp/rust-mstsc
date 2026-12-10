@@ -14,6 +14,8 @@ use winit::event_loop::EventLoopProxy;
 #[derive(Debug)]
 pub enum UserEvent {
     Session(SessionEvent),
+    /// A system key (Windows key, Alt+Tab, ...) captured in full screen, for the session.
+    SystemKey(winit::keyboard::KeyCode, bool),
 }
 
 /// Carries the clipboard backend's messages straight into the running session's input queue.

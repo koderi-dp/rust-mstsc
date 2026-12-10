@@ -21,6 +21,16 @@ impl crate::clipboard::ClipboardAdapter for NoClipboard {
     }
 }
 
+/// Captures nothing: system keys keep acting locally.
+pub struct NoSystemKeyCapture;
+
+impl crate::system_keys::SystemKeyCapture for NoSystemKeyCapture {
+    fn is_available(&self) -> bool {
+        false
+    }
+    fn set_state(&self, _state: crate::system_keys::CaptureState) {}
+}
+
 /// Stores nothing: without an OS store, "Remember password" is hidden and passwords stay in memory.
 pub struct NoCredentialStore;
 

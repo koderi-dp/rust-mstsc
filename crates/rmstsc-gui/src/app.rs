@@ -74,6 +74,12 @@ pub struct App {
     clipboard: Box<dyn rmstsc_platform::ClipboardAdapter>,
     /// Where the clipboard's messages go: the running session's input.
     clipboard_target: crate::session::ClipboardToSession,
+    /// Captures system keys while the window is focused and full screen.
+    system_keys: Box<dyn rmstsc_platform::SystemKeyCapture>,
+    /// The window has keyboard focus.
+    focused: bool,
+    /// The capture state last given to `system_keys`, to log changes.
+    capture_state: std::cell::Cell<Option<rmstsc_platform::CaptureState>>,
     proxy: EventLoopProxy<UserEvent>,
     window: Option<Arc<Window>>,
     gpu: Option<Gpu>,
@@ -115,6 +121,15 @@ pub struct App {
 impl App {
     pub fn new(settings: Settings, proxy: EventLoopProxy<UserEvent>) -> Self {
         let scale = settings.scale;
+        let key_proxy = proxy.clone();
+        let sink: rmstsc_platform::KeySink = Box::new(move |key, pressed| {
+            // Never blocks: the hook must answer Windows quickly.
+            let _ = key_proxy.send_event(UserEvent::SystemKey(key, pressed));
+        });
+        let system_keys = rmstsc_platform::system_key_capture(sink).unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "system keys stay local");
+            rmstsc_platform::fallback_system_key_capture(Box::new(|_, _| {}))
+        });
         let clipboard_target = crate::session::ClipboardToSession::default();
         let clipboard = if settings.clipboard {
             rmstsc_platform::clipboard(clipboard_target.clone())
@@ -127,6 +142,9 @@ impl App {
             store: rmstsc_platform::credential_store(),
             clipboard,
             clipboard_target,
+            system_keys,
+            focused: true,
+            capture_state: std::cell::Cell::new(None),
             proxy,
             window: None,
             gpu: None,
@@ -560,7 +578,32 @@ impl App {
         }
     }
 
+    /// Whether system keys go to the session now: focused, full screen and connected (decision 2).
+    fn capturing(&self) -> bool {
+        let fullscreen = self.window.as_ref().is_some_and(|w| w.fullscreen().is_some());
+        let connected = self.session.is_some() && self.form.is_none();
+        connected && rmstsc_platform::should_capture(rmstsc_platform::CaptureState { focused: self.focused, fullscreen })
+    }
+
+    fn update_capture(&self) {
+        let fullscreen = self.window.as_ref().is_some_and(|w| w.fullscreen().is_some());
+        let connected = self.session.is_some() && self.form.is_none();
+        let state = rmstsc_platform::CaptureState { focused: self.focused && connected, fullscreen };
+        if self.capture_state.replace(Some(state)) != Some(state) {
+            tracing::info!(
+                focused = self.focused,
+                connected,
+                fullscreen,
+                capturing = rmstsc_platform::should_capture(state),
+                "system-key capture"
+            );
+        }
+        self.system_keys.set_state(state);
+    }
+
     fn redraw(&mut self, event_loop: &ActiveEventLoop) {
+        // Full screen and the session come and go between frames; keep the capture in step.
+        self.update_capture();
         let Some(window) = self.window.clone() else { return };
         if let (Some(gpu), Some(session)) = (&mut self.gpu, &self.session)
             && gpu.upload(&session.framebuffer)
@@ -710,6 +753,14 @@ impl ApplicationHandler<UserEvent> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::Session(event) => self.session_event(event_loop, event),
+            UserEvent::SystemKey(key, pressed) => {
+                tracing::debug!(?key, pressed, "captured system key");
+                // A release always goes through, so nothing stays held on the remote side.
+                if self.session.is_some() && self.form.is_none() && (self.capturing() || !pressed) {
+                    let events = self.translator.key(key, pressed);
+                    self.send(events);
+                }
+            }
         }
     }
 
@@ -769,9 +820,13 @@ impl ApplicationHandler<UserEvent> for App {
                 let events = self.translator.wheel(delta);
                 self.send(events);
             }
-            WindowEvent::Focused(false) => {
-                let events = self.translator.focus_lost();
-                self.send(events);
+            WindowEvent::Focused(focused) => {
+                self.focused = focused;
+                self.update_capture();
+                if !focused {
+                    let events = self.translator.focus_lost();
+                    self.send(events);
+                }
             }
             _ => {}
         }

@@ -9,6 +9,8 @@ description = "OS integration that needs unsafe code: the only crate in the work
 anyhow = "1"
 zeroize = "1"
 ironrdp-cliprdr.workspace = true
+# winit's key codes are the interface for captured system keys.
+winit.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 keyring.workspace = true
@@ -21,6 +23,17 @@ windows = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Input_KeyboardAndMouse",
     "UI_ViewManagement",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(windows)'.dev-dependencies]
+# Tests inject a key with SendInput to check the hook.
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 # This crate does not inherit the workspace lints, because a crate that inherits them cannot

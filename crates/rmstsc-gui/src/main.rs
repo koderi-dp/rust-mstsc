@@ -115,6 +115,11 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // winit registers the process for raw keyboard and mouse input (device events) by default. We
+    // use none of them, and while a raw-keyboard process is in front Windows does not call
+    // low-level keyboard hooks reliably, so the system-key capture would miss the Windows key and
+    // Alt+Tab. mstsc registers raw input for the mouse only.
+    event_loop.listen_device_events(winit::event_loop::DeviceEvents::Never);
     let settings = app::Settings {
         host: args.host,
         port: args.port,

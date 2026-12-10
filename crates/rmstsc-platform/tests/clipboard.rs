@@ -15,9 +15,16 @@ fn fallback_clipboard_is_unavailable_and_returns_no_factory() {
     assert!(clipboard.backend_factory().is_none());
 }
 
+/// IronRDP registers the clipboard's hidden window class with a check-then-register that races
+/// when two threads create their first clipboard at once. The app creates one, on one thread; the
+/// tests take turns.
+#[cfg(windows)]
+static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(windows)]
 #[test]
 fn windows_clipboard_builds_a_backend_for_every_connection() {
+    let _one_at_a_time = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let clipboard = rmstsc_platform::clipboard(Ignore);
     assert!(clipboard.is_available());
     let factory = clipboard.backend_factory().expect("an available clipboard gives a factory");
@@ -29,6 +36,7 @@ fn windows_clipboard_builds_a_backend_for_every_connection() {
 #[cfg(windows)]
 #[test]
 fn windows_clipboard_can_be_created_again_on_the_same_thread() {
+    let _one_at_a_time = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     // The hidden window's class is registered once per process; a second clipboard reuses it.
     let first = rmstsc_platform::clipboard(Ignore);
     drop(first);

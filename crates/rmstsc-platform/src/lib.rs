@@ -6,6 +6,7 @@
 mod accent;
 mod clipboard;
 mod credentials;
+mod system_keys;
 mod fallback;
 mod ui_font;
 #[cfg(windows)]
@@ -14,6 +15,7 @@ mod windows;
 pub use credentials::{CredentialKey, CredentialStore};
 pub use accent::AccentColours;
 pub use clipboard::ClipboardAdapter;
+pub use system_keys::{CaptureState, KeySink, SystemKeyCapture, is_system_combo, should_capture};
 pub use ui_font::UiFont;
 
 /// The user's accent colours (Windows: Settings > Personalisation > Colours); `None` uses the
@@ -74,6 +76,27 @@ pub fn clipboard(proxy: impl ironrdp_cliprdr::backend::ClipboardMessageProxy + '
         drop(proxy);
         fallback_clipboard()
     }
+}
+
+/// Sends system keys (the Windows key, Alt+Tab, ...) to `sink` instead of the local OS while the
+/// window is focused and full screen (`SystemKeyCapture::set_state`). Windows: a low-level
+/// keyboard hook on its own thread, removed on drop; one capture per process. Elsewhere: the
+/// fallback, keys stay local.
+pub fn system_key_capture(sink: KeySink) -> anyhow::Result<Box<dyn SystemKeyCapture>> {
+    #[cfg(windows)]
+    {
+        Ok(Box::new(windows::keyboard_hook::create(sink)?))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(fallback_system_key_capture(sink))
+    }
+}
+
+/// A capture that captures nothing; `sink` is never called.
+pub fn fallback_system_key_capture(sink: KeySink) -> Box<dyn SystemKeyCapture> {
+    drop(sink);
+    Box::new(fallback::NoSystemKeyCapture)
 }
 
 /// A clipboard that shares nothing.
