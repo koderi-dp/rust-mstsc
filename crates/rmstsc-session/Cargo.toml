@@ -20,6 +20,8 @@ anyhow = "1"
 num-traits = "0.2"
 zeroize = "1"
 sha2 = "0.10"
+# The computer name where COMPUTERNAME is not set (Linux, macOS); already in the lock file.
+gethostname = "=1.1.0"
 # Same major version as IronRDP's input events use.
 smallvec = "1.15"
 

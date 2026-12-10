@@ -55,6 +55,24 @@ pub(crate) fn device_scale_factor(desktop_scale: u32) -> u32 {
     }
 }
 
+/// The platform reported to the server, from `std::env::consts::OS`.
+fn platform_type(os: &str) -> MajorPlatformType {
+    match os {
+        "windows" => MajorPlatformType::WINDOWS,
+        "macos" => MajorPlatformType::OSX,
+        "ios" => MajorPlatformType::IOS,
+        "android" => MajorPlatformType::ANDROID,
+        "linux" | "freebsd" | "netbsd" | "openbsd" | "dragonfly" | "solaris" | "illumos" => MajorPlatformType::UNIX,
+        _ => MajorPlatformType::UNSPECIFIED,
+    }
+}
+
+/// This computer's name: `COMPUTERNAME` where it is set (Windows, the name mstsc sends), otherwise
+/// the host name (Linux, macOS).
+fn computer_name(computer_name_env: Option<String>, host_name: Option<String>) -> Option<String> {
+    computer_name_env.filter(|name| !name.trim().is_empty()).or(host_name)
+}
+
 /// The client name sent to the server: the computer name (as mstsc does), shortened to fit the field.
 fn client_name_from(computer_name: Option<String>) -> String {
     let name = computer_name.unwrap_or_default();
@@ -163,8 +181,11 @@ impl IronRdpEngine {
             .with_desktop_height(target.height)
             .with_client_build(CLIENT_BUILD)
             .with_client_dir(CLIENT_DIR)
-            .with_platform(MajorPlatformType::WINDOWS)
-            .with_client_name(client_name_from(std::env::var("COMPUTERNAME").ok()))
+            .with_platform(platform_type(std::env::consts::OS))
+            .with_client_name(client_name_from(computer_name(
+                std::env::var("COMPUTERNAME").ok(),
+                gethostname::gethostname().into_string().ok(),
+            )))
             .with_graphics_pipeline(true)
             // Periodic synthetic input makes a dead TCP link fail on write instead of idling forever.
             .with_input_keepalive_interval(KEEPALIVE_INTERVAL)
@@ -889,6 +910,22 @@ mod tests {
         assert_eq!(client_name_from(Some("A-VERY-LONG-COMPUTER-NAME".into())), "A-VERY-LONG-COM");
         assert_eq!(client_name_from(Some("  ".into())), "rmstsc");
         assert_eq!(client_name_from(None), "rmstsc");
+    }
+    #[test] fn the_reported_platform_follows_the_os() {
+        assert_eq!(platform_type("windows"), MajorPlatformType::WINDOWS);
+        assert_eq!(platform_type("linux"), MajorPlatformType::UNIX);
+        assert_eq!(platform_type("freebsd"), MajorPlatformType::UNIX);
+        assert_eq!(platform_type("macos"), MajorPlatformType::OSX);
+        assert_eq!(platform_type("android"), MajorPlatformType::ANDROID);
+        assert_eq!(platform_type("ios"), MajorPlatformType::IOS);
+        assert_eq!(platform_type("something-else"), MajorPlatformType::UNSPECIFIED);
+    }
+    #[test] fn the_computer_name_falls_back_to_the_host_name() {
+        // Windows sets COMPUTERNAME (the name mstsc sends); Linux and macOS do not.
+        assert_eq!(computer_name(Some("WORKSTATION-01".into()), Some("ws01.lan".into())), Some("WORKSTATION-01".into()));
+        assert_eq!(computer_name(None, Some("laptop".into())), Some("laptop".into()));
+        assert_eq!(computer_name(Some(" ".into()), Some("laptop".into())), Some("laptop".into()));
+        assert_eq!(computer_name(None, None), None);
         let e = IronRdpEngine::new(&secure_target()).unwrap();
         assert_eq!(e.config.connector().client_build, CLIENT_BUILD);
         assert_eq!(e.config.connector().client_dir, CLIENT_DIR);

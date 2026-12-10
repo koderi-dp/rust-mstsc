@@ -583,7 +583,7 @@ impl App {
             let hex = rmstsc_session::format_sha256(&pin);
             format!("Pinned · {}…{}", &hex[..4], &hex[hex.len() - 4..])
         } else {
-            "Checked against Windows' trusted roots".to_owned()
+            "Checked against the system's trusted roots".to_owned()
         };
         let show_pin_bar =
             fullscreen && self.session.is_some() && (self.pin_bar_pinned || self.pin_bar_shown || self.info_open);
