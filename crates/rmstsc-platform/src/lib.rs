@@ -3,6 +3,7 @@
 //! module per OS and a fallback for every other OS (see "Platform adapters" in plan 2), so the
 //! window never calls an OS API itself.
 
+mod accent;
 mod credentials;
 mod fallback;
 mod ui_font;
@@ -10,7 +11,21 @@ mod ui_font;
 mod windows;
 
 pub use credentials::{CredentialKey, CredentialStore};
+pub use accent::AccentColours;
 pub use ui_font::UiFont;
+
+/// The user's accent colours (Windows: Settings > Personalisation > Colours); `None` uses the
+/// Fluent default blue.
+pub fn accent_colours() -> Option<AccentColours> {
+    #[cfg(windows)]
+    {
+        windows::accent::read()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
 
 /// The system's UI font (Segoe UI on Windows); `None` keeps egui's built-in font.
 pub fn ui_font() -> Option<UiFont> {

@@ -158,7 +158,7 @@ fn dialog(
 ) -> Vec2 {
     // Like mstsc's connection dialog, the dialog is the whole window: drawn from the top-left
     // corner without a card border, and the window is sized to it (app.rs).
-    let surface = ctx.global_style().visuals.window_fill;
+    let surface = style::surface(ctx);
     let shown = egui::Area::new(Id::unique("connect-dialog")).fixed_pos(egui::Pos2::ZERO).show(ctx, |ui| {
         egui::Frame::new().fill(surface).inner_margin(egui::Margin::symmetric(22, 20)).show(ui, |ui| {
             ui.label(RichText::new("Connect to a remote computer").heading());

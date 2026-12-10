@@ -572,7 +572,7 @@ impl ApplicationHandler<UserEvent> for App {
             Ok((window, gpu)) => {
                 let ctx = egui::Context::default();
                 let dark = window.theme() != Some(winit::window::Theme::Light);
-                crate::style::install(&ctx, rmstsc_platform::ui_font(), dark);
+                crate::style::install(&ctx, rmstsc_platform::ui_font(), rmstsc_platform::accent_colours(), dark);
                 let state = egui_winit::State::new(
                     ctx.clone(),
                     egui::ViewportId::ROOT,

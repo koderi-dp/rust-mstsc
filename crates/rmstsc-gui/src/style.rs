@@ -1,59 +1,84 @@
-//! The look of the egui overlay, after the design mockup: the system UI font (Segoe UI on
-//! Windows), flat surfaces, hairline borders, 12 px card corners, 8 px control corners, and one
-//! filled primary button. Follows the system's light or dark mode.
+//! The look of the egui overlay: Microsoft's Fluent 2 (the Windows 11 / WinUI look), so the
+//! dialog reads like a Windows dialog. Colours, corner radii, control height and type sizes are
+//! Fluent 2's, as collected in fluent-egui 0.1.1 (`src/winui/theme.rs`, MIT OR Apache-2.0,
+//! https://github.com/laststudio/fluent-egui); the crate itself is not a dependency. The font is
+//! the system UI font (Segoe UI on Windows) and the accent is the user's Windows accent colour,
+//! both through `rmstsc-platform`. Follows the system's light or dark mode.
 
 use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Shadow, Stroke, TextStyle, Visuals};
 
 /// The few colours the overlay uses, per mode.
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
+    /// Window and dialog background.
     pub surface: Color32,
+    /// Cards on top of the surface (reconnect card, pin bar).
+    pub card: Color32,
     pub field: Color32,
     pub field_hover: Color32,
+    pub field_pressed: Color32,
     pub border: Color32,
-    pub border_strong: Color32,
+    pub card_border: Color32,
     pub text: Color32,
     pub text_secondary: Color32,
-    pub primary_fill: Color32,
-    pub on_primary: Color32,
+    /// The filled primary button and focus: the accent shade Fluent uses in this mode.
     pub accent: Color32,
+    pub on_accent: Color32,
     pub danger: Color32,
 }
 
-pub fn palette(dark: bool) -> Palette {
+fn rgb([r, g, b]: [u8; 3]) -> Color32 {
+    Color32::from_rgb(r, g, b)
+}
+
+/// Fluent 2's palette for the mode; `accent` is the user's accent colours, if known.
+pub fn palette(dark: bool, accent: Option<rmstsc_platform::AccentColours>) -> Palette {
     if dark {
         Palette {
-            surface: Color32::from_rgb(0x1f, 0x1f, 0x1f),
-            field: Color32::from_rgb(0x2b, 0x2b, 0x2b),
-            field_hover: Color32::from_rgb(0x33, 0x33, 0x33),
-            border: Color32::from_white_alpha(22),
-            border_strong: Color32::from_white_alpha(45),
-            text: Color32::from_rgb(0xec, 0xec, 0xec),
-            text_secondary: Color32::from_rgb(0xa3, 0xa3, 0xa3),
-            primary_fill: Color32::from_rgb(0xef, 0xef, 0xef),
-            on_primary: Color32::from_rgb(0x19, 0x19, 0x19),
-            accent: Color32::from_rgb(0x4c, 0x9a, 0xf0),
-            danger: Color32::from_rgb(0xf2, 0x7a, 0x7a),
+            surface: Color32::from_rgb(32, 32, 32),
+            card: Color32::from_rgb(43, 43, 43),
+            field: Color32::from_rgb(58, 58, 58),
+            field_hover: Color32::from_rgb(66, 66, 66),
+            field_pressed: Color32::from_rgb(50, 50, 50),
+            border: Color32::from_white_alpha(25),
+            card_border: Color32::from_white_alpha(18),
+            text: Color32::WHITE,
+            text_secondary: Color32::from_rgb(200, 200, 200),
+            accent: accent.map_or(Color32::from_rgb(96, 205, 255), |a| rgb(a.light)),
+            on_accent: Color32::BLACK,
+            danger: Color32::from_rgb(255, 153, 164),
         }
     } else {
         Palette {
-            surface: Color32::WHITE,
-            field: Color32::from_rgb(0xf3, 0xf3, 0xf3),
-            field_hover: Color32::from_rgb(0xeb, 0xeb, 0xeb),
-            border: Color32::from_black_alpha(20),
-            border_strong: Color32::from_black_alpha(45),
-            text: Color32::from_rgb(0x1a, 0x1a, 0x1a),
-            text_secondary: Color32::from_rgb(0x66, 0x66, 0x66),
-            primary_fill: Color32::from_rgb(0x19, 0x19, 0x19),
-            on_primary: Color32::WHITE,
-            accent: Color32::from_rgb(0x1f, 0x6f, 0xd6),
-            danger: Color32::from_rgb(0xc2, 0x2d, 0x2d),
+            surface: Color32::from_rgb(243, 243, 243),
+            card: Color32::WHITE,
+            field: Color32::from_rgb(255, 255, 255),
+            field_hover: Color32::from_rgb(249, 249, 249),
+            field_pressed: Color32::from_rgb(245, 245, 245),
+            border: Color32::from_black_alpha(38),
+            card_border: Color32::from_black_alpha(16),
+            text: Color32::from_rgb(27, 27, 27),
+            text_secondary: Color32::from_rgb(92, 92, 92),
+            accent: accent.map_or(Color32::from_rgb(0, 95, 184), |a| rgb(a.dark)),
+            on_accent: Color32::WHITE,
+            danger: Color32::from_rgb(196, 43, 28),
         }
     }
 }
 
-/// Installs the font and the visuals. `font` is the system UI font; without it egui keeps its own.
-pub fn install(ctx: &egui::Context, font: Option<rmstsc_platform::UiFont>, dark: bool) {
+/// The palette installed in `ctx` (set by `install`).
+pub fn current(ctx: &egui::Context) -> Palette {
+    ctx.data(|d| d.get_temp(egui::Id::NULL)).unwrap_or_else(|| palette(ctx.global_style().visuals.dark_mode, None))
+}
+
+/// Installs the font and the Fluent visuals. `font` is the system UI font (egui keeps its own
+/// without it); `accent` the user's accent colours (Fluent's default blue without it).
+pub fn install(
+    ctx: &egui::Context,
+    font: Option<rmstsc_platform::UiFont>,
+    accent: Option<rmstsc_platform::AccentColours>,
+    dark: bool,
+) {
     if let Some(font) = font {
         let mut fonts = FontDefinitions::default();
         fonts.font_data.insert(font.name.clone(), FontData::from_owned(font.bytes).into());
@@ -63,26 +88,28 @@ pub fn install(ctx: &egui::Context, font: Option<rmstsc_platform::UiFont>, dark:
         }
         ctx.set_fonts(fonts);
     }
-    let p = palette(dark);
+    let p = palette(dark, accent);
+    ctx.data_mut(|d| d.insert_temp(egui::Id::NULL, p));
     let mut visuals = if dark { Visuals::dark() } else { Visuals::light() };
-    visuals.window_fill = p.surface;
+    visuals.window_fill = p.card;
     visuals.panel_fill = p.surface;
-    visuals.window_stroke = Stroke::new(1.0, p.border);
-    visuals.window_corner_radius = CornerRadius::same(12);
+    visuals.window_stroke = Stroke::new(1.0, p.card_border);
+    visuals.window_corner_radius = CornerRadius::same(8);
+    visuals.menu_corner_radius = CornerRadius::same(8);
     visuals.window_shadow = Shadow::NONE;
     visuals.popup_shadow = Shadow::NONE;
-    visuals.menu_corner_radius = CornerRadius::same(8);
     visuals.extreme_bg_color = p.field;
     visuals.error_fg_color = p.danger;
-    visuals.selection.bg_fill = p.accent.gamma_multiply(0.35);
+    visuals.hyperlink_color = p.accent;
+    visuals.selection.bg_fill = p.accent.gamma_multiply(0.3);
     visuals.selection.stroke = Stroke::new(1.0, p.accent);
     visuals.override_text_color = Some(p.text);
-    let radius = CornerRadius::same(8);
+    let radius = CornerRadius::same(4);
     for (state, fill, stroke) in [
         (&mut visuals.widgets.inactive, p.field, p.border),
-        (&mut visuals.widgets.hovered, p.field_hover, p.border_strong),
-        (&mut visuals.widgets.active, p.field_hover, p.border_strong),
-        (&mut visuals.widgets.open, p.field_hover, p.border_strong),
+        (&mut visuals.widgets.hovered, p.field_hover, p.border),
+        (&mut visuals.widgets.active, p.field_pressed, p.accent),
+        (&mut visuals.widgets.open, p.field_hover, p.border),
     ] {
         state.bg_fill = fill;
         state.weak_bg_fill = fill;
@@ -91,7 +118,7 @@ pub fn install(ctx: &egui::Context, font: Option<rmstsc_platform::UiFont>, dark:
         state.fg_stroke = Stroke::new(1.0, p.text);
         state.expansion = 0.0;
     }
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.card_border);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.text);
     let theme = if dark { egui::Theme::Dark } else { egui::Theme::Light };
     ctx.set_theme(theme);
@@ -99,28 +126,32 @@ pub fn install(ctx: &egui::Context, font: Option<rmstsc_platform::UiFont>, dark:
     ctx.all_styles_mut(|style| {
         // Dialog and card text is not selectable, as in a native dialog.
         style.interaction.selectable_labels = false;
-        style.spacing.item_spacing = egui::vec2(8.0, 10.0);
-        style.spacing.button_padding = egui::vec2(14.0, 6.0);
-        style.spacing.interact_size.y = 30.0;
-        style.spacing.combo_width = 260.0;
+        style.spacing.item_spacing = egui::vec2(10.0, 8.0);
+        style.spacing.button_padding = egui::vec2(12.0, 6.0);
+        style.spacing.interact_size = egui::vec2(40.0, 32.0);
         style.text_styles = [
             (TextStyle::Small, FontId::proportional(12.0)),
             (TextStyle::Body, FontId::proportional(14.0)),
             (TextStyle::Button, FontId::proportional(14.0)),
-            (TextStyle::Heading, FontId::proportional(18.0)),
+            (TextStyle::Heading, FontId::proportional(20.0)),
             (TextStyle::Monospace, FontId::monospace(13.0)),
         ]
         .into();
     });
 }
 
-/// The one filled button of a view (Connect).
+/// The one filled button of a view (Connect), in the accent colour.
 pub fn primary_button(ctx: &egui::Context, text: &str) -> egui::Button<'static> {
-    let p = palette(ctx.global_style().visuals.dark_mode);
-    egui::Button::new(egui::RichText::new(text.to_owned()).color(p.on_primary)).fill(p.primary_fill).stroke(Stroke::NONE)
+    let p = current(ctx);
+    egui::Button::new(egui::RichText::new(text.to_owned()).color(p.on_accent)).fill(p.accent).stroke(Stroke::NONE)
 }
 
 /// Secondary text colour (field labels, detail lines).
 pub fn secondary(ctx: &egui::Context) -> Color32 {
-    palette(ctx.global_style().visuals.dark_mode).text_secondary
+    current(ctx).text_secondary
+}
+
+/// The dialog's background (the whole window while the dialog is shown).
+pub fn surface(ctx: &egui::Context) -> Color32 {
+    current(ctx).surface
 }
