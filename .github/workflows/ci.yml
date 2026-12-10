@@ -22,7 +22,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   # Keep in step with rust-toolchain.toml.
-  RUST_TOOLCHAIN: "1.94.1"
+  RUST_TOOLCHAIN: "1.100.1"
   JUST_VERSION: "1.59.0"
   # No debug info in CI builds: faster compiles and a smaller cache.
   CARGO_PROFILE_DEV_DEBUG: "0"

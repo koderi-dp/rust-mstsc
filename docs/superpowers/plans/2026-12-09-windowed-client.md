@@ -32,13 +32,13 @@ Rules:
 - `unsafe` appears only inside OS modules of `rmstsc-platform`.
 - The window asks an adapter what it can do (`is_available()`) and adapts its UI: no "Remember password" box without a store, no clipboard indicator without a clipboard.
 
-**Tech Stack:** Rust 1.94.1, IronRDP at `5f0c63d7db4e93ec759afaef003a968358e7eec2` (features `rustls`, `clipboard`, `sound`), `ironrdp-input` (same commit), winit 0.30.13, wgpu 29.0.4, egui / egui-wgpu / egui-winit 0.35.0, `keyring` 4.2.0 (feature `v1`, which keyring 4 requires and which includes the Windows Credential Manager store; Rust 1.88+), `windows` crate (platform crate only), tokio, tracing, just, GitHub Actions.
+**Tech Stack:** Rust 1.100.1 (was 1.94.1 until 2026-12-10), IronRDP at `5f0c63d7db4e93ec759afaef003a968358e7eec2` (features `rustls`, `clipboard`, `sound`), `ironrdp-input` (same commit), winit 0.30.13, wgpu 29.0.4, egui / egui-wgpu / egui-winit 0.35.0, `keyring` 4.2.0 (feature `v1`, which keyring 4 requires and which includes the Windows Credential Manager store; Rust 1.88+), `windows` crate (platform crate only), tokio, tracing, just, GitHub Actions.
 
 **Spec and references:** `docs/05-roadmap.md` (plan 2), `docs/03-mstsc-gpu-pipeline.md` (section 3, present resilience), IronRDP's own viewer at the pinned commit (`crates/ironrdp-viewer`: `keymap.rs`, `clipboard.rs`, `app.rs`, `main.rs`), which uses the same winit version and shows how IronRDP expects input, cursor, clipboard and resize to be wired.
 
 ## Facts checked while writing this plan (2026-12-09)
 
-- egui 0.38 needs Rust 1.95; the toolchain is pinned to 1.94.1 to match IronRDP, so egui is 0.35.0. In a throwaway project, egui 0.35 resolves to wgpu 29.0.4 and winit 0.30.13.
+- Upgraded 2026-12-10: Rust 1.100.1, egui 0.38.0, wgpu 30.0.2, winit 0.30.13 (unchanged). The text below records the first choice: egui 0.38 needs Rust 1.95; the toolchain was pinned to 1.94.1 to match IronRDP, so egui was 0.35.0. In a throwaway project, egui 0.35 resolves to wgpu 29.0.4 and winit 0.30.13.
 - IronRDP delivers pixels as packed `0x00RRGGBB` `u32` (`RdpOutputEvent::Image`, and `DesktopUpdate` when the client is built with `RdpClient::with_desktop_updates()`). On little-endian hardware those bytes are B, G, R, 0: a `Bgra8Unorm` texture with alpha ignored.
 - `DesktopUpdate` carries only a dirty region. The plan 1 adapter drops frames when the channel is full (`offer_frame`); that is harmless for full snapshots but would corrupt the picture for regions. Task 3 exists for this reason.
 - Input goes in as `RdpInputEvent` through `RdpClient::input_sender()`: `FastPath(...)` for keyboard and mouse, `Resize { width, height, scale_factor, physical_size }` for the desktop size, `Close`. `ironrdp-input::Database` keeps key and button state, turns `Operation`s into fast-path events, and `release_all()` lifts every held key.
@@ -50,7 +50,7 @@ Rules:
 ## Global Constraints
 
 - IronRDP stays pinned to `5f0c63d7db4e93ec759afaef003a968358e7eec2`. Add `ironrdp-input` and `ironrdp-cliprdr-native` to `[workspace.dependencies]` with the same `git` and `rev`.
-- winit, wgpu and egui crates are pinned with `=` versions (`=0.30.13`, `=29.0.4`, `=0.35.0`). An upgrade is a deliberate task, because the toolchain pin limits what is compatible.
+- winit, wgpu and egui crates are pinned with `=` versions (`=0.30.13`, `=30.0.2`, `=0.38.0` since 2026-12-10). An upgrade is a deliberate task, because the toolchain pin limits what is compatible.
 - `unsafe` is allowed only in `rmstsc-platform` (decided 2026-12-09, see `CLAUDE.md`). Every unsafe block has a `// SAFETY:` comment and is exercised by a test or, for the keyboard hook, by the manual checklist in Task 10. All other crates keep `unsafe_code = "forbid"`.
 - Every crate builds and passes its tests on Windows (x64, ARM64) and Linux. OS-specific code lives only in `rmstsc-platform`'s OS modules, behind `cfg(target_os)`, with a fallback module for every other OS (see "Platform adapters"). The IronRDP adapter in `rmstsc-session` may use `cfg` only where IronRDP's own API requires it.
 - The password rules of plan 1 stay: never in arguments, logs, metrics, `Debug` output or error text; never retried after an authentication failure. The window gets the password from its dialog and, if the user ticks "Remember password", from Windows Credential Manager (Decision 1); the CLI keeps `RMSTSC_PASSWORD`.

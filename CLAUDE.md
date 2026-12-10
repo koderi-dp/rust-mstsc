@@ -71,7 +71,9 @@ just e2e     # end-to-end reconnect tests (host architecture only)
   provider (`aws-lc-sys`) is built from C (`winget install LLVM.LLVM`, then
   add `C:\Program Files\LLVM\bin` to PATH). `just check` fails early without it.
 - `just check` needs both `x86_64-pc-windows-msvc` and
-  `aarch64-pc-windows-msvc` added to the pinned toolchain (1.94.1).
+  `aarch64-pc-windows-msvc` added to the pinned toolchain (1.100.1). The pin
+  is ours, not IronRDP's minimum: IronRDP's repo pins 1.94.1, and it builds and
+  passes all tests on 1.100.1 (checked 2026-12-10).
 - Where WSL is installed, `bash` on PATH is WSL's Linux shell. The justfile
   therefore names `C:/Program Files/Git/bin/bash.exe` on Windows; with Git
   elsewhere, use `just --shell <bash.exe> --shell-arg -cu <recipe>`.

@@ -4,7 +4,7 @@ A headless Rust RDP client built on IronRDP's client engine. It survives link dr
 
 ## Prerequisites
 
-- Rust 1.94.1, installed automatically through `rust-toolchain.toml` (rustup).
+- Rust 1.100.1, installed automatically through `rust-toolchain.toml` (rustup).
 - Both Windows targets for that toolchain, because `just check` checks both: `rustup target add aarch64-pc-windows-msvc x86_64-pc-windows-msvc` (run inside the project; the host's own target is already there).
 - LLVM with `clang-cl` on PATH, needed because the rustls crypto provider (`aws-lc-sys`) is built from C for ARM64: `winget install LLVM.LLVM` (installs the native build on ARM64; add `C:\Program Files\LLVM\bin` to PATH), `scoop install llvm` (then add `%USERPROFILE%\scoop\apps\llvm\current\bin` to PATH), or the Visual Studio "C++ Clang Compiler for Windows" component. `just check` stops early with a message if `clang-cl` is missing.
 - [`just`](https://github.com/casey/just) and a shell for it (Git Bash). On Windows the justfile runs `C:/Program Files/Git/bin/bash.exe` by full path, not `bash` from PATH, because on a machine with WSL that name resolves to the Linux shell. If Git is installed elsewhere, pass its bash: `just --shell <path-to-bash.exe> --shell-arg -cu check`.
@@ -12,7 +12,7 @@ A headless Rust RDP client built on IronRDP's client engine. It survives link dr
 On Linux (tested on Ubuntu 24.04, including WSL):
 
 - `sudo apt install build-essential pkg-config clang cmake git rustup libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libasound2-dev libvulkan-dev mesa-vulkan-drivers vulkan-tools libva-dev vainfo mesa-utils` (the windowing, audio, Vulkan and VA-API packages are for the windowed client and hardware decode, plans 2 and 3).
-- `rustup default 1.94.1` (`rust-toolchain.toml` selects it inside the project).
+- `rustup default 1.100.1` (`rust-toolchain.toml` selects it inside the project).
 - `just` 1.59 or newer: `cargo install just --locked`. Ubuntu's packaged `just` is too old for this justfile.
 
 ## Build

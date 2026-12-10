@@ -1,6 +1,6 @@
 //! What the window shows about the session: nothing while connected, a card while reconnecting.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rmstsc_resilience::StopReason;
 
@@ -33,6 +33,22 @@ impl Status {
     /// queued against a connection that is not there.
     pub fn accepts_input(&self) -> bool {
         matches!(self, Status::Connected)
+    }
+}
+
+/// How often the reconnect card's countdown redraws.
+pub const CARD_TICK: Duration = Duration::from_millis(500);
+
+/// When the window must next redraw by itself: when egui's own timer is due (`repaint_delay`, for
+/// example a blinking text cursor; `Duration::MAX` means never), and at least every `CARD_TICK`
+/// while the reconnect card counts down. `None` means wait for the next input or session event:
+/// an idle window draws nothing.
+pub fn next_wake(now: Instant, repaint_delay: Duration, reconnecting: bool) -> Option<Instant> {
+    let egui = (repaint_delay != Duration::MAX).then(|| now + repaint_delay);
+    let card = reconnecting.then(|| now + CARD_TICK);
+    match (egui, card) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
     }
 }
 
@@ -117,5 +133,33 @@ mod pin_bar_tests {
         // Shown: stays while the pointer is over the bar (40 points tall at 175%: 70 pixels).
         assert!(pin_bar_visible(true, 60.0, ppp));
         assert!(!pin_bar_visible(true, 90.0, ppp));
+    }
+}
+
+#[cfg(test)]
+mod wake_tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    #[test]
+    fn an_idle_window_sleeps_until_something_happens() {
+        // egui's "no repaint needed" is Duration::MAX: no timed wake-up at all (no busy redraw).
+        let now = Instant::now();
+        assert_eq!(next_wake(now, Duration::MAX, false), None);
+    }
+
+    #[test]
+    fn egui_timers_wake_the_window_when_due() {
+        // A blinking text cursor asks for a repaint in about half a second.
+        let now = Instant::now();
+        assert_eq!(next_wake(now, Duration::from_millis(500), false), Some(now + Duration::from_millis(500)));
+    }
+
+    #[test]
+    fn the_reconnect_card_ticks_at_least_twice_a_second() {
+        let now = Instant::now();
+        assert_eq!(next_wake(now, Duration::MAX, true), Some(now + CARD_TICK));
+        assert_eq!(next_wake(now, Duration::from_millis(100), true), Some(now + Duration::from_millis(100)));
     }
 }

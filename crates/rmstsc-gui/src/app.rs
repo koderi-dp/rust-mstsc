@@ -22,13 +22,11 @@ use crate::gpu::{Gpu, UiFrame};
 use crate::remember;
 use crate::resize::{clamp_size, scale_percent};
 use crate::session::{self, SessionHandle, UserEvent};
-use crate::status::{Status, pin_bar_visible, stop_message};
+use crate::status::{Status, next_wake, pin_bar_visible, stop_message};
 use crate::ui::{self, Overlay, PinBar, Scrollbars, UiAction};
 
 /// How dark the frozen picture is drawn behind the reconnect card.
 const RECONNECT_DIM: f32 = 0.45;
-/// How often the reconnect card's countdown redraws.
-const CARD_TICK: Duration = Duration::from_millis(500);
 
 /// What the command line set; the dialog starts from it.
 pub struct Settings {
@@ -86,6 +84,8 @@ pub struct App {
     modifiers: ModifiersState,
     /// The release of a key whose press was used locally (shortcuts) is not sent.
     swallow_release: Option<KeyCode>,
+    /// When the window must redraw by itself next (egui timers, the reconnect card's countdown).
+    wake_at: Option<Instant>,
     /// The window was asked to close; exit once the session has stopped.
     closing: bool,
     /// Why the last session stopped; decides the exit code.
@@ -118,6 +118,7 @@ impl App {
             translator: InputTranslator::new(),
             modifiers: ModifiersState::empty(),
             swallow_release: None,
+            wake_at: None,
             closing: false,
             stopped: None,
             failed: None,
@@ -541,13 +542,13 @@ impl App {
             }
             window.set_resizable(false);
         }
-        let repaint_soon = output.viewport_output.values().any(|v| v.repaint_delay.is_zero());
+        let repaint_delay = output.viewport_output.values().map(|v| v.repaint_delay).min().unwrap_or(Duration::MAX);
+        let reconnecting = matches!(self.status, Status::Reconnecting { .. });
+        self.wake_at = next_wake(Instant::now(), repaint_delay, reconnecting);
         for action in actions {
             self.handle_ui_action(event_loop, action);
         }
-        if repaint_soon {
-            self.request_redraw();
-        }
+
     }
 }
 
@@ -602,7 +603,10 @@ impl ApplicationHandler<UserEvent> for App {
         // egui sees every event first; what it uses (dialog typing, clicks on the card, scrollbars,
         // the pin bar) does not reach the remote session.
         let used_by_ui = match (&mut self.egui, &self.window) {
-            (Some(egui), Some(window)) => {
+            // Never feed the redraw itself back to egui: it answers "repaint" for almost every event,
+            // so passing RedrawRequested made each frame request the next one (the idle dialog drew
+            // about 460 frames per second).
+            (Some(egui), Some(window)) if !matches!(event, WindowEvent::RedrawRequested) => {
                 let response = egui.state.on_window_event(window, &event);
                 if response.repaint {
                     window.request_redraw();
@@ -660,12 +664,15 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        // The reconnect card counts down, so it redraws while it is shown.
-        if matches!(self.status, Status::Reconnecting { .. }) {
-            self.request_redraw();
-            event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + CARD_TICK));
-        } else {
-            event_loop.set_control_flow(ControlFlow::Wait);
+        // Sleep until the next timed redraw (egui timers, the reconnect countdown) or the next event.
+        match self.wake_at {
+            Some(at) if at <= Instant::now() => {
+                self.wake_at = None;
+                self.request_redraw();
+                event_loop.set_control_flow(ControlFlow::Wait);
+            }
+            Some(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),
+            None => event_loop.set_control_flow(ControlFlow::Wait),
         }
     }
 }

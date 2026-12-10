@@ -122,12 +122,11 @@ fn render_part(
     let slice = readback.slice(..);
     slice.map_async(wgpu::MapMode::Read, |r| r.unwrap());
     gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-    let bytes = slice.get_mapped_range();
+    let bytes = slice.get_mapped_range().unwrap();
     let mut pixels = Vec::new();
     for row in bytes.chunks(padded_row as usize).take(height as usize) {
-        for px in row[..(width * 4) as usize].chunks_exact(4) {
-            pixels.push(u32::from_le_bytes([px[0], px[1], px[2], px[3]]));
-        }
+        let (whole_pixels, _) = row[..(width * 4) as usize].as_chunks::<4>();
+        pixels.extend(whole_pixels.iter().map(|px| u32::from_le_bytes(*px)));
     }
     pixels
 }

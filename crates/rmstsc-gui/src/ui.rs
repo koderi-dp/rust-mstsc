@@ -97,7 +97,7 @@ pub fn draw(ctx: &Context, overlay: Overlay<'_>) -> UiOutput {
 
     if let Some((title, detail)) = overlay.card {
         // The frozen picture behind the card is dimmed by the desktop renderer (app.rs).
-        egui::Area::new(Id::new("reconnect-card")).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+        egui::Area::new(Id::unique("reconnect-card")).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
             egui::Frame::window(ui.style()).inner_margin(16.0).show(ui, |ui| {
                 ui.set_min_width(320.0);
                 ui.label(RichText::new(title).heading());
@@ -116,7 +116,7 @@ pub fn draw(ctx: &Context, overlay: Overlay<'_>) -> UiOutput {
     }
 
     if let Some(bar) = overlay.pin_bar {
-        egui::Area::new(Id::new("pin-bar")).anchor(Align2::CENTER_TOP, Vec2::ZERO).show(ctx, |ui| {
+        egui::Area::new(Id::unique("pin-bar")).anchor(Align2::CENTER_TOP, Vec2::ZERO).show(ctx, |ui| {
             egui::Frame::window(ui.style()).inner_margin(egui::Margin::symmetric(10, 4)).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let pin = if bar.pinned { "Unpin" } else { "Pin" };
@@ -159,7 +159,7 @@ fn dialog(
     // Like mstsc's connection dialog, the dialog is the whole window: drawn from the top-left
     // corner without a card border, and the window is sized to it (app.rs).
     let surface = ctx.global_style().visuals.window_fill;
-    let shown = egui::Area::new(Id::new("connect-dialog")).fixed_pos(egui::Pos2::ZERO).show(ctx, |ui| {
+    let shown = egui::Area::new(Id::unique("connect-dialog")).fixed_pos(egui::Pos2::ZERO).show(ctx, |ui| {
         egui::Frame::new().fill(surface).inner_margin(egui::Margin::symmetric(22, 20)).show(ui, |ui| {
             ui.label(RichText::new("Connect to a remote computer").heading());
             ui.add_space(12.0);
@@ -273,7 +273,7 @@ fn scrollbars(ctx: &Context, bars: &Scrollbars, pixels_per_point: f32, actions: 
     for (horizontal, track, window, desktop, pan) in axes {
         let length = if horizontal { track.width() } else { track.height() };
         let Some((start, size)) = thumb(length, px(window), px(desktop), pan) else { continue };
-        let id = Id::new(("scrollbar", horizontal));
+        let id = Id::unique(("scrollbar", horizontal));
         egui::Area::new(id).fixed_pos(track.min).order(egui::Order::Foreground).show(ctx, |ui| {
             let (rect, response) = ui.allocate_exact_size(track.size(), Sense::drag());
             let painter = ui.painter();

@@ -32,6 +32,7 @@ impl Gpu {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: Some(&surface),
             force_fallback_adapter: false,
+            ..Default::default()
         }))
         .context("no graphics adapter can draw into the window")?;
         let info = adapter.get_info();
@@ -106,8 +107,10 @@ impl Gpu {
         };
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        for (id, delta) in &ui.textures.set {
-            self.egui.update_texture(&self.device, &self.queue, *id, delta);
+        for (id, deltas) in &ui.textures.set {
+            for delta in deltas {
+                self.egui.update_texture(&self.device, &self.queue, *id, delta);
+            }
         }
         let screen = egui_wgpu::ScreenDescriptor {
             size_in_pixels: [self.config.width, self.config.height],
@@ -135,6 +138,6 @@ impl Gpu {
         for id in &ui.textures.free {
             self.egui.free_texture(id);
         }
-        frame.present();
+        self.queue.present(frame);
     }
 }
