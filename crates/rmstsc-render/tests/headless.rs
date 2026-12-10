@@ -32,9 +32,22 @@ fn gpu(test: &str) -> Option<Gpu> {
     Some(Gpu { device, queue })
 }
 
-/// Clears a `width` x `height` target of `format` to black, draws the renderer into `viewport`,
-/// and returns the target's pixels as BGRA bytes packed into `u32` (0xAARRGGBB).
-fn render(gpu: &Gpu, renderer: &Renderer, format: wgpu::TextureFormat, (width, height): (u32, u32), viewport: Viewport) -> Vec<u32> {
+/// Draws the whole desktop into `viewport`; see `render_part`.
+fn render(gpu: &Gpu, renderer: &Renderer, format: wgpu::TextureFormat, size: (u32, u32), viewport: Viewport) -> Vec<u32> {
+    let (w, h) = renderer.desktop_size().map_or((0.0, 0.0), |(w, h)| (f32::from(w), f32::from(h)));
+    render_part(gpu, renderer, format, size, viewport, Viewport { x: 0.0, y: 0.0, width: w, height: h })
+}
+
+/// Clears a `width` x `height` target of `format` to black, draws the `source` part of the desktop
+/// into `viewport`, and returns the target's pixels as BGRA bytes packed into `u32` (0xAARRGGBB).
+fn render_part(
+    gpu: &Gpu,
+    renderer: &Renderer,
+    format: wgpu::TextureFormat,
+    (width, height): (u32, u32),
+    viewport: Viewport,
+    source: Viewport,
+) -> Vec<u32> {
     let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
     let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("test target"),
@@ -67,7 +80,7 @@ fn render(gpu: &Gpu, renderer: &Renderer, format: wgpu::TextureFormat, (width, h
             })],
             ..Default::default()
         });
-        renderer.draw(&mut pass, viewport);
+        renderer.draw(&gpu.queue, &mut pass, viewport, source);
     }
     encoder.copy_texture_to_buffer(
         target.as_image_copy(),
@@ -175,4 +188,17 @@ fn nothing_is_drawn_before_the_first_upload() {
     assert_eq!(renderer.desktop_size(), None);
     let shown = render(&gpu, &renderer, FORMAT, (2, 2), Viewport { x: 0.0, y: 0.0, width: 2.0, height: 2.0 });
     assert_eq!(shown, [0xFF00_0000; 4]);
+}
+
+#[test]
+fn a_cropped_source_shows_that_part_unscaled() {
+    // Native mode in a small window: a 2x2 part of a 4x4 desktop fills a 2x2 target, 1:1.
+    let Some(gpu) = gpu("a_cropped_source_shows_that_part_unscaled") else { return };
+    let desktop: Vec<u32> = (0..16u32).map(|i| i * 0x0001_0101).collect();
+    let mut renderer = Renderer::new(&gpu.device, FORMAT);
+    renderer.upload(&gpu.device, &gpu.queue, 4, 4, &desktop, full(4, 4));
+    let full_view = Viewport { x: 0.0, y: 0.0, width: 2.0, height: 2.0 };
+    let shown = render_part(&gpu, &renderer, FORMAT, (2, 2), full_view, Viewport { x: 1.0, y: 2.0, width: 2.0, height: 2.0 });
+    // Pixels (1,2), (2,2), (1,3), (2,3) of the desktop, i.e. indices 9, 10, 13, 14.
+    assert_eq!(shown, opaque(&[desktop[9], desktop[10], desktop[13], desktop[14]]));
 }

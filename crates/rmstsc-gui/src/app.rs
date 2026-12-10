@@ -4,11 +4,11 @@
 use std::sync::Arc;
 
 use rmstsc_input::{Events, InputTranslator, LockKeys};
-use rmstsc_render::ScaleMode;
+use rmstsc_render::{Layout, ScaleMode, Viewport, layout};
 use rmstsc_resilience::StopReason;
 use rmstsc_session::{SessionEvent, SessionInput, Target};
 use winit::application::ApplicationHandler;
-use winit::dpi::PhysicalSize;
+use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
@@ -31,7 +31,14 @@ pub struct App {
     target: Option<Target>,
     host: String,
     initial_size: PhysicalSize<u32>,
+    start_fullscreen: bool,
     scale: ScaleMode,
+    /// The session's resolution, fixed for the whole session like mstsc's.
+    session_size: (u16, u16),
+    /// The pointer in window pixels; in native mode it pans a window smaller than the desktop.
+    pointer: PhysicalPosition<f64>,
+    /// The source rectangle last drawn, to redraw only when panning changes it.
+    last_source: Option<Viewport>,
     proxy: EventLoopProxy<UserEvent>,
     window: Option<Arc<Window>>,
     gpu: Option<Gpu>,
@@ -48,14 +55,18 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(target: Target, scale: ScaleMode, proxy: EventLoopProxy<UserEvent>) -> Self {
+    pub fn new(target: Target, scale: ScaleMode, start_fullscreen: bool, proxy: EventLoopProxy<UserEvent>) -> Self {
         let host = target.host.clone();
         let initial_size = PhysicalSize::new(u32::from(target.width), u32::from(target.height));
         Self {
             target: Some(target),
             host,
             initial_size,
+            start_fullscreen,
             scale,
+            session_size: (target_width(&initial_size), target_height(&initial_size)),
+            pointer: PhysicalPosition::new(0.0, 0.0),
+            last_source: None,
             proxy,
             window: None,
             gpu: None,
@@ -89,9 +100,12 @@ impl App {
     }
 
     fn start(&mut self, event_loop: &ActiveEventLoop) -> anyhow::Result<()> {
+        // `--fullscreen` starts fullscreen on the current monitor, so the session gets the monitor's
+        // resolution, like mstsc with its display slider at "Full Screen".
         let attributes = Window::default_attributes()
             .with_title(format!("{} - connecting - rmstsc", self.host))
-            .with_inner_size(self.initial_size);
+            .with_inner_size(self.initial_size)
+            .with_fullscreen(self.start_fullscreen.then_some(Fullscreen::Borderless(None)));
         let window = Arc::new(event_loop.create_window(attributes)?);
         let gpu = Gpu::new(window.clone())?;
         let Some(mut target) = self.target.take() else { return Ok(()) };
@@ -100,10 +114,53 @@ impl App {
         let (width, height) = clamp_size(size.width, size.height);
         target.width = width;
         target.height = height;
+        self.session_size = (width, height);
         self.session = Some(session::start(target, self.proxy.clone())?);
         self.window = Some(window);
         self.gpu = Some(gpu);
+        self.apply_size_cap();
         Ok(())
+    }
+
+    /// In native mode a window may not grow past the session's resolution, as in mstsc: there is
+    /// nothing more to show. Smart sizing (Fit, Stretch) and fullscreen have no cap.
+    fn apply_size_cap(&self) {
+        let Some(window) = &self.window else { return };
+        let cap = (self.scale == ScaleMode::Native && window.fullscreen().is_none())
+            .then(|| PhysicalSize::new(u32::from(self.session_size.0), u32::from(self.session_size.1)));
+        window.set_max_inner_size(cap);
+    }
+
+    /// The current layout: where which part of the desktop is drawn. `None` before the first frame.
+    fn current_layout(&self) -> Option<Layout> {
+        let gpu = self.gpu.as_ref()?;
+        let desktop = gpu.desktop_size()?;
+        let (w, h) = gpu.surface_size();
+        let pan = (self.pointer.x as f32 / w.max(1) as f32, self.pointer.y as f32 / h.max(1) as f32);
+        Some(layout((w, h), desktop, self.scale, pan))
+    }
+
+    /// Points mouse mapping at `layout`, the same one drawn, so the pixel under the local pointer is
+    /// the remote pixel it acts on.
+    fn use_layout(&mut self, layout: Layout) {
+        if let Some((w, h)) = self.gpu.as_ref().and_then(Gpu::desktop_size) {
+            self.translator.set_desktop_size(w, h);
+        }
+        self.translator.set_view(layout.viewport, layout.source);
+    }
+
+    fn request_redraw(&self) {
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
+    /// Ctrl+Alt+S switches smart sizing on (Fit) and off (Native), like mstsc's system-menu entry.
+    fn toggle_smart_sizing(&mut self) {
+        self.scale = if self.scale == ScaleMode::Native { ScaleMode::Fit } else { ScaleMode::Native };
+        tracing::info!(scale = ?self.scale, "scale mode");
+        self.apply_size_cap();
+        self.request_redraw();
     }
 
     /// Ctrl+Alt+Enter or Ctrl+Alt+Pause (mstsc's Ctrl+Alt+Break) toggles fullscreen.
@@ -119,6 +176,12 @@ impl App {
                 let fullscreen = window.fullscreen().is_none().then_some(Fullscreen::Borderless(None));
                 window.set_fullscreen(fullscreen);
             }
+            self.apply_size_cap();
+            self.swallow_release = Some(code);
+            return;
+        }
+        if pressed && !event.repeat && self.modifiers.control_key() && self.modifiers.alt_key() && code == KeyCode::KeyS {
+            self.toggle_smart_sizing();
             self.swallow_release = Some(code);
             return;
         }
@@ -200,14 +263,26 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::RedrawRequested => {
                 let (Some(gpu), Some(session)) = (&mut self.gpu, &self.session) else { return };
-                if let Some(shown) = gpu.render(&session.framebuffer, self.scale) {
-                    self.translator.set_desktop_size(shown.desktop.0, shown.desktop.1);
-                    self.translator.set_viewport(shown.viewport);
+                gpu.upload(&session.framebuffer);
+                let empty = Viewport { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
+                let layout = self.current_layout().unwrap_or(Layout { viewport: empty, source: empty });
+                self.use_layout(layout);
+                self.last_source = Some(layout.source);
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.draw(layout);
                 }
             }
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
             WindowEvent::KeyboardInput { event, .. } => self.keyboard(&event),
             WindowEvent::CursorMoved { position, .. } => {
+                self.pointer = position;
+                // Panning can change the shown part; map with the new layout and redraw if it did.
+                if let Some(layout) = self.current_layout() {
+                    self.use_layout(layout);
+                    if self.last_source != Some(layout.source) {
+                        self.request_redraw();
+                    }
+                }
                 let events = self.translator.mouse_move(position);
                 self.send(events);
             }
@@ -226,4 +301,12 @@ impl ApplicationHandler<UserEvent> for App {
             _ => {}
         }
     }
+}
+
+fn target_width(size: &PhysicalSize<u32>) -> u16 {
+    u16::try_from(size.width).unwrap_or(u16::MAX)
+}
+
+fn target_height(size: &PhysicalSize<u32>) -> u16 {
+    u16::try_from(size.height).unwrap_or(u16::MAX)
 }

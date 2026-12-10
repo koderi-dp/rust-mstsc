@@ -37,6 +37,8 @@ pub struct InputTranslator {
     db: Database,
     desktop: Option<(u16, u16)>,
     viewport: Option<Viewport>,
+    /// The part of the desktop shown in the viewport, in desktop pixels; `None` = all of it.
+    source: Option<Viewport>,
 }
 
 impl InputTranslator {
@@ -51,7 +53,14 @@ impl InputTranslator {
 
     /// Where the renderer draws the desktop, so window positions can be mapped to desktop pixels.
     pub fn set_viewport(&mut self, viewport: Viewport) {
+        self.set_view(viewport, None);
+    }
+
+    /// Like `set_viewport`, when the window shows only `source` (desktop pixels) of the desktop, as
+    /// in native mode with a window smaller than the desktop.
+    pub fn set_view(&mut self, viewport: Viewport, source: impl Into<Option<Viewport>>) {
         self.viewport = (viewport.width > 0.0 && viewport.height > 0.0).then_some(viewport);
+        self.source = source.into().filter(|s| s.width > 0.0 && s.height > 0.0);
     }
 
     /// A key went down or up. Keys RDP cannot send (see `scancode`) produce nothing.
@@ -85,16 +94,17 @@ impl InputTranslator {
         let (Some((width, height)), Some(view)) = (self.desktop, self.viewport) else {
             return Events::new();
         };
-        let to_desktop = |window: f64, origin: f32, size: f32, desktop: u16| -> u16 {
-            let scaled = (window - f64::from(origin)) / f64::from(size) * f64::from(desktop);
+        let source = self.source.unwrap_or(Viewport { x: 0.0, y: 0.0, width: f32::from(width), height: f32::from(height) });
+        let to_desktop = |window: f64, origin: f32, size: f32, src_origin: f32, src_size: f32, desktop: u16| -> u16 {
+            let scaled = (window - f64::from(origin)) / f64::from(size) * f64::from(src_size) + f64::from(src_origin);
             let max = f64::from(desktop - 1);
             // In range after the clamp, so the conversion cannot overflow.
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let pixel = scaled.floor().clamp(0.0, max) as u16;
             pixel
         };
-        let x = to_desktop(position.x, view.x, view.width, width);
-        let y = to_desktop(position.y, view.y, view.height, height);
+        let x = to_desktop(position.x, view.x, view.width, source.x, source.width, width);
+        let y = to_desktop(position.y, view.y, view.height, source.y, source.height, height);
         self.db.apply([Operation::MouseMove(MousePosition { x, y })])
     }
 

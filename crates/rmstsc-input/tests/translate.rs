@@ -208,3 +208,16 @@ fn reset_forgets_held_keys_and_synchronizes_lock_keys() {
     assert!(t.key(KeyCode::KeyA, false).is_empty());
     assert!(t.focus_lost().is_empty());
 }
+
+#[test]
+fn mouse_position_is_mapped_through_a_cropped_source() {
+    // Native mode in a 400x300 window showing the bottom-right quarter of an 800x600 desktop.
+    let mut t = InputTranslator::new();
+    t.set_desktop_size(800, 600);
+    t.set_view(
+        Viewport { x: 0.0, y: 0.0, width: 400.0, height: 300.0 },
+        Viewport { x: 400.0, y: 300.0, width: 400.0, height: 300.0 },
+    );
+    assert_eq!(positions(&t.mouse_move(PhysicalPosition::new(10.0, 20.0))), [(410, 320)]);
+    assert_eq!(positions(&t.mouse_move(PhysicalPosition::new(399.0, 299.0))), [(799, 599)]);
+}

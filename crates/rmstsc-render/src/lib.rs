@@ -6,4 +6,4 @@ mod renderer;
 mod scale;
 
 pub use renderer::{DirtyRect, Renderer};
-pub use scale::{ScaleMode, Viewport, viewport};
+pub use scale::{Layout, ScaleMode, Viewport, layout};

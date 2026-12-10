@@ -33,9 +33,13 @@ struct Args {
     /// Initial window height in physical pixels.
     #[arg(long, default_value_t = 800)]
     height: u16,
-    /// How the desktop is fitted into the window.
-    #[arg(long, value_enum, default_value_t = Scale::Fit)]
+    /// How the desktop is shown: native (1:1, like mstsc without smart sizing; default), fit (smart
+    /// sizing) or stretch. Ctrl+Alt+S switches between native and fit while connected.
+    #[arg(long, value_enum, default_value_t = Scale::Native)]
     scale: Scale,
+    /// Start fullscreen; the session gets the monitor's resolution instead of --width/--height.
+    #[arg(long)]
+    fullscreen: bool,
     /// Trust the server certificate with this SHA-256 fingerprint (see the README).
     #[arg(long, value_name = "HEX", value_parser = rmstsc_session::parse_sha256_hex, conflicts_with = "insecure_accept_any_certificate")]
     cert_sha256: Option<[u8; 32]>,
@@ -112,7 +116,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let mut app = app::App::new(target, args.scale.into(), event_loop.create_proxy());
+    let mut app = app::App::new(target, args.scale.into(), args.fullscreen, event_loop.create_proxy());
     if let Err(e) = event_loop.run_app(&mut app) {
         eprintln!("error: {e}");
         return ExitCode::FAILURE;

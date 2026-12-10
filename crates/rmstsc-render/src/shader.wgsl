@@ -17,9 +17,12 @@ fn vs_main(@builtin(vertex_index) index: u32) -> VertexOut {
 
 @group(0) @binding(0) var desktop: texture_2d<f32>;
 @group(0) @binding(1) var desktop_sampler: sampler;
+// The part of the desktop to show, in texture coordinates: xy = origin, zw = size.
+@group(0) @binding(2) var<uniform> source: vec4<f32>;
 
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    let uv = source.xy + in.uv * source.zw;
     // The desktop's fourth byte is padding (IronRDP's 0x00RRGGBB), not alpha.
-    return vec4<f32>(textureSample(desktop, desktop_sampler, in.uv).rgb, 1.0);
+    return vec4<f32>(textureSample(desktop, desktop_sampler, uv).rgb, 1.0);
 }

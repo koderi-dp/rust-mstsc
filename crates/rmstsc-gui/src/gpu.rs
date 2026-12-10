@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use anyhow::Context as _;
-use rmstsc_render::{DirtyRect, Renderer, ScaleMode, Viewport, viewport};
+use rmstsc_render::{DirtyRect, Layout, Renderer};
 use rmstsc_session::SharedFramebuffer;
 use winit::window::Window;
 
@@ -13,13 +13,6 @@ pub struct Gpu {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     renderer: Renderer,
-}
-
-/// What the last frame showed, for mapping mouse positions.
-#[derive(Clone, Copy, Debug)]
-pub struct Shown {
-    pub desktop: (u16, u16),
-    pub viewport: Viewport,
 }
 
 impl Gpu {
@@ -59,9 +52,18 @@ impl Gpu {
         self.surface.configure(&self.device, &self.config);
     }
 
-    /// Uploads what changed in the framebuffer and draws a frame. Returns what was shown, or `None`
-    /// if nothing could be drawn (no desktop yet, or the surface is unavailable right now).
-    pub fn render(&mut self, framebuffer: &SharedFramebuffer, mode: ScaleMode) -> Option<Shown> {
+    /// The window surface's size in physical pixels.
+    pub fn surface_size(&self) -> (u32, u32) {
+        (self.config.width, self.config.height)
+    }
+
+    /// The remote desktop's size, once a frame arrived.
+    pub fn desktop_size(&self) -> Option<(u16, u16)> {
+        self.renderer.desktop_size()
+    }
+
+    /// Uploads what changed in the framebuffer to the desktop texture.
+    pub fn upload(&mut self, framebuffer: &SharedFramebuffer) {
         let (device, queue, renderer) = (&self.device, &self.queue, &mut self.renderer);
         framebuffer.take_dirty(|s| {
             let dirty = DirtyRect {
@@ -72,21 +74,21 @@ impl Gpu {
             };
             renderer.upload(device, queue, s.width, s.height, s.pixels, dirty);
         });
+    }
+
+    /// Draws a frame with `layout`. Skips the frame when the surface is unavailable right now.
+    pub fn draw(&mut self, layout: Layout) {
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame) | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
             wgpu::CurrentSurfaceTexture::Outdated => {
                 self.surface.configure(&self.device, &self.config);
-                return None;
+                return;
             }
             other => {
                 tracing::debug!(?other, "skipping a frame");
-                return None;
+                return;
             }
         };
-        let desktop = self.renderer.desktop_size();
-        let view_rect = desktop
-            .map(|d| viewport((self.config.width, self.config.height), d, mode))
-            .unwrap_or(Viewport { x: 0.0, y: 0.0, width: 0.0, height: 0.0 });
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         {
@@ -100,10 +102,9 @@ impl Gpu {
                 })],
                 ..Default::default()
             });
-            self.renderer.draw(&mut pass, view_rect);
+            self.renderer.draw(&self.queue, &mut pass, layout.viewport, layout.source);
         }
         self.queue.submit([encoder.finish()]);
         frame.present();
-        desktop.map(|desktop| Shown { desktop, viewport: view_rect })
     }
 }
