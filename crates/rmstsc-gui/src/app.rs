@@ -22,8 +22,9 @@ use crate::gpu::{Gpu, UiFrame};
 use crate::remember;
 use crate::resize::{clamp_size, scale_percent};
 use crate::session::{self, SessionHandle, UserEvent};
-use crate::status::{Status, next_wake, pin_bar_visible, stop_message};
-use crate::ui::{self, Overlay, PinBar, Scrollbars, UiAction};
+use crate::stats::{SessionStats, format_duration, format_rate, format_reconnects};
+use crate::status::{CARD_TICK, INFO_TICK, Status, next_wake, pin_bar_visible, stop_message};
+use crate::ui::{self, InfoPanel, Link, Overlay, PinBar, Scrollbars, UiAction};
 
 /// How dark the frozen picture is drawn behind the reconnect card.
 const RECONNECT_DIM: f32 = 0.45;
@@ -57,6 +58,8 @@ struct Current {
     remember: Option<Secret>,
     /// Whether the password came from the credential store (forgotten if the server rejects it).
     from_store: bool,
+    /// The scale factor sent to the server, in percent.
+    scale_factor: Option<u32>,
 }
 
 pub struct App {
@@ -80,6 +83,12 @@ pub struct App {
     pin_bar_pinned: bool,
     /// Whether the pointer currently keeps the pin bar shown (see `pin_bar_visible`).
     pin_bar_shown: bool,
+    /// The toolbar's connection-info panel is open (it keeps the toolbar shown).
+    info_open: bool,
+    /// Counters for the connection-info panel, reset for each new session.
+    stats: SessionStats,
+    /// The system icon font was installed (toolbar icons rather than text labels).
+    has_icons: bool,
     translator: InputTranslator,
     modifiers: ModifiersState,
     /// The release of a key whose press was used locally (shortcuts) is not sent.
@@ -115,6 +124,9 @@ impl App {
             pointer: PhysicalPosition::new(0.0, 0.0),
             pin_bar_pinned: false,
             pin_bar_shown: false,
+            info_open: false,
+            stats: SessionStats::new(Instant::now()),
+            has_icons: false,
             translator: InputTranslator::new(),
             modifiers: ModifiersState::empty(),
             swallow_release: None,
@@ -233,7 +245,10 @@ impl App {
             host: request.host.clone(),
             remember: request.remember.then(|| Secret::new(request.password.expose().to_owned())),
             from_store,
+            scale_factor,
         });
+        self.stats = SessionStats::new(Instant::now());
+        self.info_open = false;
         if !request.remember && !from_store {
             // Unticked: remove any password saved earlier for this computer and user.
             if let Some(current) = &self.current {
@@ -363,7 +378,10 @@ impl App {
 
     fn session_event(&mut self, event_loop: &ActiveEventLoop, event: SessionEvent) {
         match event {
-            SessionEvent::FrameReady => self.request_redraw(),
+            SessionEvent::FrameReady => {
+                self.stats.updates.add(Instant::now());
+                self.request_redraw();
+            }
             SessionEvent::InputReset => {
                 let locks = rmstsc_platform::lock_keys();
                 let events = self.translator.reset(LockKeys { caps: locks.caps, num: locks.num, scroll: locks.scroll });
@@ -377,6 +395,7 @@ impl App {
             SessionEvent::Connected => {
                 tracing::info!("connected");
                 self.status = Status::Connected;
+                self.stats.connected(Instant::now());
                 if let Some(current) = &mut self.current {
                     // The login worked: now it is safe to save the password, if asked to.
                     if let Some(password) = current.remember.take() {
@@ -390,6 +409,7 @@ impl App {
             SessionEvent::Reconnecting { attempt, delay } => {
                 tracing::info!(attempt, delay_ms = delay.as_millis(), "reconnecting");
                 let now = Instant::now();
+                self.stats.link_lost(now);
                 let down_since = match self.status {
                     Status::Reconnecting { down_since, .. } => down_since,
                     _ => now,
@@ -455,6 +475,7 @@ impl App {
             }
             UiAction::LeaveFullscreen => self.set_fullscreen(false),
             UiAction::TogglePin => self.pin_bar_pinned = !self.pin_bar_pinned,
+            UiAction::ToggleInfo => self.info_open = !self.info_open,
             UiAction::SetPan { horizontal, pan } => {
                 if horizontal {
                     self.pan.0 = pan;
@@ -466,10 +487,62 @@ impl App {
         self.request_redraw();
     }
 
+    /// The connection-info panel's rows. Round-trip time and data rates need our own socket
+    /// (plan 4), so they say so instead of showing a guess.
+    fn info_panel(&mut self, link: Link, certificate: &str) -> InfoPanel {
+        let now = Instant::now();
+        let not_measured = || "Not measured yet".to_owned();
+        let state = match (link, &self.status) {
+            (Link::Reconnecting, Status::Reconnecting { attempt, .. }) => format!("Reconnecting (attempt {attempt})"),
+            (Link::Reconnecting, _) => "Reconnecting".to_owned(),
+            (Link::Connected, Status::Connected) => "Connected".to_owned(),
+            (Link::Connected, _) => "Connecting".to_owned(),
+        };
+        let (width, height) = self.session_size;
+        let resolution = match self.current.as_ref().and_then(|c| c.scale_factor) {
+            Some(scale) => format!("{width} × {height} at {scale}%"),
+            None => format!("{width} × {height}"),
+        };
+        let scaling = match self.scale {
+            ScaleMode::Native => "Native, 1:1 with scrollbars",
+            ScaleMode::Fit => "Smart sizing (fit)",
+            ScaleMode::Stretch => "Stretched",
+        };
+        let up_for = self.stats.connected_for(now).map_or("—".to_owned(), format_duration);
+        InfoPanel {
+            sections: vec![
+                (
+                    "NETWORK",
+                    vec![("State", state), ("Round-trip time", not_measured()), ("Speed", not_measured())],
+                ),
+                (
+                    "DISPLAY",
+                    vec![
+                        ("Frame rate", format_rate(self.stats.frames.per_second(now))),
+                        // Every changed rectangle the server sends; one frame usually carries many.
+                        ("Regions updated", format_rate(self.stats.updates.per_second(now))),
+                        ("Resolution", resolution),
+                        ("Scaling", scaling.to_owned()),
+                    ],
+                ),
+                (
+                    "SESSION",
+                    vec![
+                        ("Connected for", up_for),
+                        ("Reconnects", format_reconnects(self.stats.reconnects(), self.stats.last_outage())),
+                        ("Certificate", certificate.to_owned()),
+                    ],
+                ),
+            ],
+        }
+    }
+
     fn redraw(&mut self, event_loop: &ActiveEventLoop) {
         let Some(window) = self.window.clone() else { return };
-        if let (Some(gpu), Some(session)) = (&mut self.gpu, &self.session) {
-            gpu.upload(&session.framebuffer);
+        if let (Some(gpu), Some(session)) = (&mut self.gpu, &self.session)
+            && gpu.upload(&session.framebuffer)
+        {
+            self.stats.frames.add(Instant::now());
         }
         let empty = Viewport { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
         let layout = match self.session {
@@ -489,7 +562,10 @@ impl App {
         } else {
             "Checked against Windows' trusted roots".to_owned()
         };
-        let show_pin_bar = fullscreen && self.session.is_some() && (self.pin_bar_pinned || self.pin_bar_shown);
+        let show_pin_bar =
+            fullscreen && self.session.is_some() && (self.pin_bar_pinned || self.pin_bar_shown || self.info_open);
+        let link = if matches!(self.status, Status::Reconnecting { .. }) { Link::Reconnecting } else { Link::Connected };
+        let info = (show_pin_bar && self.info_open).then(|| self.info_panel(link, &certificate));
         let scrollbars = (self.session.is_some() && self.scale == ScaleMode::Native && layout.source.width > 0.0)
             .then(|| self.gpu.as_ref().and_then(|g| g.desktop_size().map(|d| (g.surface_size(), d))))
             .flatten()
@@ -518,7 +594,14 @@ impl App {
                     monitor,
                     certificate: &certificate,
                     card: card.clone(),
-                    pin_bar: show_pin_bar.then_some(PinBar { host: &host, pinned, smart_sizing: smart }),
+                    pin_bar: show_pin_bar.then_some(PinBar {
+                        host: &host,
+                        pinned,
+                        smart_sizing: smart,
+                        icons: self.has_icons,
+                        link,
+                        info: info.clone(),
+                    }),
                     scrollbars: scrollbars.clone(),
                 },
             );
@@ -543,8 +626,14 @@ impl App {
             window.set_resizable(false);
         }
         let repaint_delay = output.viewport_output.values().map(|v| v.repaint_delay).min().unwrap_or(Duration::MAX);
-        let reconnecting = matches!(self.status, Status::Reconnecting { .. });
-        self.wake_at = next_wake(Instant::now(), repaint_delay, reconnecting);
+        let tick = if matches!(self.status, Status::Reconnecting { .. }) {
+            Some(CARD_TICK)
+        } else if show_pin_bar && self.info_open {
+            Some(INFO_TICK)
+        } else {
+            None
+        };
+        self.wake_at = next_wake(Instant::now(), repaint_delay, tick);
         for action in actions {
             self.handle_ui_action(event_loop, action);
         }
@@ -572,7 +661,9 @@ impl ApplicationHandler<UserEvent> for App {
             Ok((window, gpu)) => {
                 let ctx = egui::Context::default();
                 let dark = window.theme() != Some(winit::window::Theme::Light);
-                crate::style::install(&ctx, rmstsc_platform::ui_font(), rmstsc_platform::accent_colours(), dark);
+                let icons = rmstsc_platform::icon_font();
+                self.has_icons = icons.is_some();
+                crate::style::install(&ctx, rmstsc_platform::ui_font(), icons, rmstsc_platform::accent_colours(), dark);
                 let state = egui_winit::State::new(
                     ctx.clone(),
                     egui::ViewportId::ROOT,

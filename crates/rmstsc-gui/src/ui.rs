@@ -2,10 +2,11 @@
 //! scrollbars for native mode, and the full-screen pin bar. Drawing only; what the user clicked
 //! comes back as `UiAction`s for `app.rs` to carry out.
 
-use egui::{Align2, Color32, Context, CornerRadius, Id, RichText, Sense, Vec2};
+use egui::{Align2, Color32, Context, CornerRadius, FontFamily, Id, RichText, Sense, Stroke, Vec2};
 use rmstsc_render::ScaleMode;
 
 use crate::dialog::{ConnectionForm, DisplayChoice};
+use crate::icons;
 use crate::scrollbar::{pan_after_drag, thumb};
 use crate::style;
 
@@ -32,15 +33,35 @@ pub enum UiAction {
     Minimise,
     LeaveFullscreen,
     TogglePin,
+    /// The connection icon was clicked: open or close the connection-info panel.
+    ToggleInfo,
     /// A scrollbar was dragged: the native-mode view's new position (0 to 1) on that axis.
     SetPan { horizontal: bool, pan: f32 },
 }
 
-/// The full-screen pin bar's contents.
+/// The full-screen toolbar's contents (mstsc's connection bar).
 pub struct PinBar<'a> {
     pub host: &'a str,
     pub pinned: bool,
     pub smart_sizing: bool,
+    /// Draw icons from the system icon font; text labels without it.
+    pub icons: bool,
+    pub link: Link,
+    /// The connection-info panel, when open.
+    pub info: Option<InfoPanel>,
+}
+
+/// The connection's state, for the toolbar's connection icon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Link {
+    Connected,
+    Reconnecting,
+}
+
+/// The connection-info panel: titled sections of label and value rows.
+#[derive(Clone, Debug)]
+pub struct InfoPanel {
+    pub sections: Vec<(&'static str, Vec<(&'static str, String)>)>,
 }
 
 /// Native-mode scrollbars, in physical pixels.
@@ -116,30 +137,7 @@ pub fn draw(ctx: &Context, overlay: Overlay<'_>) -> UiOutput {
     }
 
     if let Some(bar) = overlay.pin_bar {
-        egui::Area::new(Id::unique("pin-bar")).anchor(Align2::CENTER_TOP, Vec2::ZERO).show(ctx, |ui| {
-            egui::Frame::window(ui.style()).inner_margin(egui::Margin::symmetric(10, 4)).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let pin = if bar.pinned { "Unpin" } else { "Pin" };
-                    if ui.small_button(pin).on_hover_text("Keep this bar visible").clicked() {
-                        actions.push(UiAction::TogglePin);
-                    }
-                    ui.label(bar.host);
-                    let smart = if bar.smart_sizing { "1:1" } else { "Fit" };
-                    if ui.small_button(smart).on_hover_text("Switch smart sizing (Ctrl+Alt+S)").clicked() {
-                        actions.push(UiAction::ToggleSmartSizing);
-                    }
-                    if ui.small_button("Minimise").clicked() {
-                        actions.push(UiAction::Minimise);
-                    }
-                    if ui.small_button("Window").on_hover_text("Leave full screen (Ctrl+Alt+Enter)").clicked() {
-                        actions.push(UiAction::LeaveFullscreen);
-                    }
-                    if ui.small_button("Disconnect").clicked() {
-                        actions.push(UiAction::Disconnect);
-                    }
-                });
-            });
-        });
+        toolbar(ctx, &bar, &mut actions);
     }
 
     if let Some(bars) = overlay.scrollbars {
@@ -294,4 +292,135 @@ fn scrollbars(ctx: &Context, bars: &Scrollbars, pixels_per_point: f32, actions: 
             }
         });
     }
+}
+
+/// Height of the toolbar's buttons, in points.
+const BAR_BUTTON: Vec2 = Vec2::new(36.0, 28.0);
+
+/// A toolbar button: a glyph of the icon font, or `label` without one. Flat until hovered, as in
+/// Windows' title bars.
+fn bar_button(ui: &mut egui::Ui, icons: bool, glyph: char, label: &str, tooltip: &str) -> bool {
+    let button = if icons {
+        egui::Button::new(RichText::new(glyph.to_string()).family(FontFamily::Name(icons::ICON_FAMILY.into())).size(14.0))
+            .min_size(BAR_BUTTON)
+    } else {
+        egui::Button::new(label).min_size(egui::vec2(0.0, BAR_BUTTON.y))
+    };
+    ui.add(button.frame_when_inactive(false).stroke(Stroke::NONE)).on_hover_text(tooltip).clicked()
+}
+
+/// The connection icon: four rising bars, like mstsc's. Until round-trip time is measured (plan 4)
+/// it shows the link's state, not a quality level: calm while connected, red while reconnecting.
+fn connection_icon(ui: &mut egui::Ui, link: Link, open: bool) -> bool {
+    let p = style::current(ui.ctx());
+    let (rect, response) = ui.allocate_exact_size(BAR_BUTTON, Sense::click());
+    let visuals = ui.style().interact_selectable(&response, open);
+    if response.hovered() || open {
+        ui.painter().rect_filled(rect, CornerRadius::same(4), visuals.weak_bg_fill);
+    }
+    let colour = match link {
+        Link::Connected => p.text,
+        Link::Reconnecting => p.danger,
+    };
+    let (bar_width, gap, tallest) = (3.0, 2.0, 14.0);
+    let left = rect.center().x - (4.0 * bar_width + 3.0 * gap) / 2.0;
+    let bottom = rect.center().y + tallest / 2.0;
+    for i in 0..4 {
+        let height = tallest * (i as f32 + 1.0) / 4.0;
+        let x = left + i as f32 * (bar_width + gap);
+        let bar = egui::Rect::from_min_max(egui::pos2(x, bottom - height), egui::pos2(x + bar_width, bottom));
+        ui.painter().rect_filled(bar, CornerRadius::same(1), colour);
+    }
+    let tooltip = match link {
+        Link::Connected => "Connected. Click for connection info",
+        Link::Reconnecting => "Reconnecting. Click for connection info",
+    };
+    response.on_hover_text(tooltip).clicked()
+}
+
+fn toolbar(ctx: &Context, bar: &PinBar<'_>, actions: &mut Vec<UiAction>) {
+    let p = style::current(ctx);
+    let shown = egui::Area::new(Id::unique("pin-bar")).anchor(Align2::CENTER_TOP, Vec2::ZERO).show(ctx, |ui| {
+        // Attached to the top edge, like mstsc's connection bar: only the lower corners are round.
+        let corners = CornerRadius { nw: 0, ne: 0, sw: 8, se: 8 };
+        egui::Frame::new()
+            .fill(p.card)
+            .stroke(Stroke::new(1.0, p.card_border))
+            .corner_radius(corners)
+            .inner_margin(egui::Margin::symmetric(6, 3))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                ui.horizontal(|ui| {
+                    let (pin_glyph, pin_label, pin_tip) = if bar.pinned {
+                        (icons::UNPIN, "Unpin", "Unpin the bar: it hides until the pointer reaches the top edge")
+                    } else {
+                        (icons::PIN, "Pin", "Pin the bar: keep it visible")
+                    };
+                    if bar_button(ui, bar.icons, pin_glyph, pin_label, pin_tip) {
+                        actions.push(UiAction::TogglePin);
+                    }
+                    if connection_icon(ui, bar.link, bar.info.is_some()) {
+                        actions.push(UiAction::ToggleInfo);
+                    }
+                    ui.add_sized([240.0, BAR_BUTTON.y], egui::Label::new(RichText::new(bar.host).strong()).truncate());
+                    let fit_tip = if bar.smart_sizing {
+                        "Smart sizing is on: back to 1:1 with scrollbars (Ctrl+Alt+S)"
+                    } else {
+                        "Smart sizing: fit the desktop to the screen (Ctrl+Alt+S)"
+                    };
+                    let fit_label = if bar.smart_sizing { "1:1" } else { "Fit" };
+                    if bar_button(ui, bar.icons, icons::FIT, fit_label, fit_tip) {
+                        actions.push(UiAction::ToggleSmartSizing);
+                    }
+                    if bar_button(ui, bar.icons, icons::MINIMISE, "Minimise", "Minimise") {
+                        actions.push(UiAction::Minimise);
+                    }
+                    if bar_button(ui, bar.icons, icons::BACK_TO_WINDOW, "Window", "Leave full screen (Ctrl+Alt+Enter)") {
+                        actions.push(UiAction::LeaveFullscreen);
+                    }
+                    if bar_button(ui, bar.icons, icons::CLOSE, "Disconnect", "Disconnect") {
+                        actions.push(UiAction::Disconnect);
+                    }
+                });
+            });
+    });
+    if let Some(info) = &bar.info {
+        let below = shown.response.rect.bottom() + 6.0;
+        info_panel(ctx, info, bar.icons, below, actions);
+    }
+}
+
+fn info_panel(ctx: &Context, info: &InfoPanel, icons: bool, top: f32, actions: &mut Vec<UiAction>) {
+    let secondary = style::secondary(ctx);
+    egui::Area::new(Id::unique("connection-info")).anchor(Align2::CENTER_TOP, egui::vec2(0.0, top)).show(ctx, |ui| {
+        egui::Frame::window(ui.style()).inner_margin(egui::Margin { left: 16, right: 8, top: 8, bottom: 16 }).show(ui, |ui| {
+            ui.set_width(340.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Connection info").size(16.0).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if bar_button(ui, icons, icons::CLOSE, "Close", "Close") {
+                        actions.push(UiAction::ToggleInfo);
+                    }
+                });
+            });
+            for (title, rows) in &info.sections {
+                ui.add_space(6.0);
+                ui.label(RichText::new(*title).size(12.0).color(secondary).strong());
+                egui::Grid::new(("info", *title)).num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+                    for (label, value) in rows {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(120.0, 18.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_min_width(120.0);
+                                ui.label(RichText::new(*label).color(secondary));
+                            },
+                        );
+                        ui.label(value);
+                        ui.end_row();
+                    }
+                });
+            }
+        });
+    });
 }

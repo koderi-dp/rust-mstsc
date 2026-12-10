@@ -73,9 +73,11 @@ impl Gpu {
     }
 
     /// Uploads what changed in the framebuffer to the desktop texture.
-    pub fn upload(&mut self, framebuffer: &SharedFramebuffer) {
+    /// Uploads what changed since the last frame; `true` when there was anything.
+    pub fn upload(&mut self, framebuffer: &SharedFramebuffer) -> bool {
         let (device, queue, renderer) = (&self.device, &self.queue, &mut self.renderer);
-        framebuffer.take_dirty(|s| {
+        framebuffer
+            .take_dirty(|s| {
             let dirty = DirtyRect {
                 x: u32::from(s.dirty.x),
                 y: u32::from(s.dirty.y),
@@ -83,7 +85,8 @@ impl Gpu {
                 height: u32::from(s.dirty.height),
             };
             renderer.upload(device, queue, s.width, s.height, s.pixels, dirty);
-        });
+            })
+            .is_some()
     }
 
     /// The device's largest texture side, for egui's font atlas.

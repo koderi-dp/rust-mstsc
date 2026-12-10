@@ -24,6 +24,9 @@ tracing = "0.1"
 winit = "=0.30.13"
 wgpu = "=30.0.2"
 egui = "=0.38.0"
+# Tests only: checks that the icon code points exist in the system icon font. Already in the
+# lock file through egui.
+ttf-parser = "=0.25.1"
 egui-wgpu = "=0.38.0"
 egui-winit = "=0.38.0"
 # Windows Credential Manager for "Remember password" (Rust 1.88+). Used on Windows only.

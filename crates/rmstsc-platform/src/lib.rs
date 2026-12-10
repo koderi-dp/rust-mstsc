@@ -39,6 +39,19 @@ pub fn ui_font() -> Option<UiFont> {
     }
 }
 
+/// The system's icon font (Windows: Segoe Fluent Icons, or Segoe MDL2 Assets on Windows 10);
+/// `None` means text labels instead of icons.
+pub fn icon_font() -> Option<UiFont> {
+    #[cfg(windows)]
+    {
+        windows::ui_font::read_icons()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 /// The OS store for saved passwords: Windows Credential Manager on Windows, the fallback (stores
 /// nothing) elsewhere for now.
 pub fn credential_store() -> Box<dyn CredentialStore> {

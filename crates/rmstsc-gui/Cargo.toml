@@ -28,3 +28,6 @@ zeroize = "1"
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+ttf-parser.workspace = true

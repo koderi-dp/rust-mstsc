@@ -71,23 +71,29 @@ pub fn current(ctx: &egui::Context) -> Palette {
     ctx.data(|d| d.get_temp(egui::Id::NULL)).unwrap_or_else(|| palette(ctx.global_style().visuals.dark_mode, None))
 }
 
-/// Installs the font and the Fluent visuals. `font` is the system UI font (egui keeps its own
-/// without it); `accent` the user's accent colours (Fluent's default blue without it).
+/// Installs the fonts and the Fluent visuals. `font` is the system UI font (egui keeps its own
+/// without it), `icons` the system icon font (toolbar icons, under `icons::ICON_FAMILY`), `accent`
+/// the user's accent colours (Fluent's default blue without it).
 pub fn install(
     ctx: &egui::Context,
     font: Option<rmstsc_platform::UiFont>,
+    icons: Option<rmstsc_platform::UiFont>,
     accent: Option<rmstsc_platform::AccentColours>,
     dark: bool,
 ) {
+    let mut fonts = FontDefinitions::default();
     if let Some(font) = font {
-        let mut fonts = FontDefinitions::default();
         fonts.font_data.insert(font.name.clone(), FontData::from_owned(font.bytes).into());
         // First choice for text; egui's own fonts stay behind it for symbols Segoe UI lacks.
         for family in [FontFamily::Proportional, FontFamily::Monospace] {
             fonts.families.entry(family).or_default().insert(0, font.name.clone());
         }
-        ctx.set_fonts(fonts);
     }
+    if let Some(icons) = icons {
+        fonts.font_data.insert(icons.name.clone(), FontData::from_owned(icons.bytes).into());
+        fonts.families.insert(FontFamily::Name(crate::icons::ICON_FAMILY.into()), vec![icons.name]);
+    }
+    ctx.set_fonts(fonts);
     let p = palette(dark, accent);
     ctx.data_mut(|d| d.insert_temp(egui::Id::NULL, p));
     let mut visuals = if dark { Visuals::dark() } else { Visuals::light() };

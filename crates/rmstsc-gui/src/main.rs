@@ -5,10 +5,12 @@
 mod app;
 mod dialog;
 mod gpu;
+mod icons;
 mod remember;
 mod resize;
 mod scrollbar;
 mod session;
+mod stats;
 mod status;
 mod style;
 mod ui;
