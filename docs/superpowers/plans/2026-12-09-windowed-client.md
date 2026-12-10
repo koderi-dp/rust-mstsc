@@ -63,7 +63,7 @@ Rules:
 1. **Stuck keys.** Alt held while the window loses focus, or while the link drops, must not stay pressed on the server. Tests: Task 2 (`input_releases_all_keys_after_reconnect`), Task 4 (`focus_loss_releases_everything`, `reset_forgets_held_keys_and_synchronizes_lock_keys`).
 2. **Lost picture regions.** No dirty region may be dropped, however slow the window is. Test: Task 3 (`slow_consumer_still_sees_every_region`).
 3. **UI thread blocking.** Rendering and input must keep working while the session is reconnecting. Manual check in Task 10 (window stays responsive with Wi-Fi off).
-4. **Resize storms.** Dragging the window edge must not send hundreds of resize requests. Test: Task 6 (`resize_requests_are_debounced`).
+4. **Resizing must never drop the session.** The window scales the picture and sends no resize requests (decided 2026-12-10, see Task 6). Manual check: Task 10, item 4.
 5. **Password exposure** through the new dialog or new log lines. Test: Task 7 (`dialog_state_debug_hides_password`) and the existing CLI tests.
 6. **`unsafe` scope.** Review every block in `rmstsc-platform`; nothing else may contain `unsafe`.
 7. **Adapter boundary.** `rmstsc-gui` must contain no `cfg(windows)` code and no Windows API calls; every OS-specific capability goes through a `rmstsc-platform` trait with a fallback. Check: `rg "cfg\(windows\)|windows::" crates/rmstsc-gui` finds nothing.
@@ -261,7 +261,7 @@ crates/
 
 - [ ] **Step 1: Failing tests** for the pure parts, in `app.rs`: `resize_requests_are_debounced` (a burst of window sizes within 200 ms produces one `Resize` with the last size), `resize_is_clamped_to_server_limits` (even width, 200 to 8192), `scale_factor_is_sent_as_percent`.
 - [ ] **Step 2:** Run; expected failures.
-- [ ] **Step 3: Implement.** winit 0.30 `ApplicationHandler`. The session runs on a tokio runtime on another thread; its events reach the window through `EventLoopProxy` (`FrameReady` requests a redraw; `Connected`, `Reconnecting`, `Stopped` update state). Keyboard and mouse go through `InputTranslator` to `InputHandle`. Window resize: debounce, then `SessionInput::Resize`. Cursor: map `PointerBitmap`, `PointerDefault`, `PointerHidden`, `PointerPosition` as IronRDP's viewer does (needs the adapter to forward pointer events: add them to `EngineEvent` in this task, droppable like frames). Fullscreen: toggle with Ctrl+Alt+Break as mstsc does (Ctrl+Alt+Enter as a fallback where Break is missing, such as laptop keyboards). Closing the window cancels the session and waits at most 5 s, as the CLI does.
+- [ ] **Step 3: Implement.** winit 0.30 `ApplicationHandler`. The session runs on a tokio runtime on another thread; its events reach the window through `EventLoopProxy` (`FrameReady` requests a redraw; `Connected`, `Reconnecting`, `Stopped` update state). Keyboard and mouse go through `InputTranslator` to `InputHandle`. Window resize scales the picture only (decided 2026-12-10): against the test VM every `SessionInput::Resize` made IronRDP reconnect with the new size, because the server offers no Display Control channel (mstsc caps its window at the session size on the same VM), and the reconnect could land on the lock screen. IronRDP does not report whether Display Control is up, so the window cannot pick the safe case; live resize waits for that IronRDP change (roadmap, "Open risks"). The debounce code and its tests stay in `resize.rs`, unused, for then. Cursor: map `PointerBitmap`, `PointerDefault`, `PointerHidden`, `PointerPosition` as IronRDP's viewer does (needs the adapter to forward pointer events: add them to `EngineEvent` in this task, droppable like frames). Fullscreen: toggle with Ctrl+Alt+Break as mstsc does (Ctrl+Alt+Enter as a fallback where Break is missing, such as laptop keyboards). Closing the window cancels the session and waits at most 5 s, as the CLI does.
 - [ ] **Step 4:** Run `just test`, then run `just gui` against the test VM (see Task 10 for the checklist) and fix what is broken.
 - [ ] **Step 5:** Commit: `feat: rmstsc-gui window with session, input, resize, cursor and fullscreen`
 
@@ -363,7 +363,7 @@ crates/
   1. Connects; picture correct (colours, no tearing at native scale).
   2. Typing in Notepad: letters, digits, symbols, AltGr characters, arrows, Home/End, Delete.
   3. Mouse: move, left/right/middle click, double click, drag, wheel.
-  4. Window resize: remote desktop follows after the drag ends; scaling while dragging.
+  4. Window resize: the picture scales to the window (Fit by default); the session is not reconnected and stays unlocked.
   5. Fullscreen toggle and back; DPI change when the window moves between monitors (if a second monitor is available).
   6. Clipboard: text local→remote and remote→local; an image.
   7. Audio: play a sound on the VM; it is heard locally.

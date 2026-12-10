@@ -118,6 +118,13 @@ separate client mode without RDP's sessions, clipboard and drives, and is not pl
   0.x and their APIs change. Each upgrade is a deliberate task.
 - Plan 3 depends on a trait change in IronRDP. If upstream declines it we
   carry a fork.
+- Live resize depends on an IronRDP change too. When the server has no Display
+  Control channel, IronRDP answers a resize request with a full reconnect at the
+  new size, and it does not report whether the channel is up. Against the test
+  VM (no Display Control; mstsc caps its window at the session size there) this
+  dropped the session on every resize and could land on the lock screen. Until
+  IronRDP reports Display Control readiness or lets the embedder turn the
+  reconnect fallback off, the window scales only (decided 2026-12-10).
 - Plan 1 has run and passed on Snapdragon X2 Elite hardware (see
   `verification.md`). The Media Foundation decoders there accept a D3D11
   device; no frame has yet been decoded on the GPU.
