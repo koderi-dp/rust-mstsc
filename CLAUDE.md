@@ -141,10 +141,13 @@ audio playback, file copy, image from remote to local, AltGr typing, no stuck
 Alt after switching away.
 
 Plan 4 (transport resilience,
-`docs/superpowers/plans/2026-12-10-transport-resilience.md`) is implemented on
-branch `feat/transport-resilience` (2026-12-10); not merged. Still to check by
+`docs/superpowers/plans/2026-12-10-transport-resilience.md`) is merged into
+`master` (2026-12-10). Still to check by
 hand: reconnect time after a 75 s Wi-Fi drop, time to notice a network cut on
 the server side (idle and while typing), the NETWORK rows of the info panel.
 Left open on purpose: UDP is opt-in (`--udp`, see the plan's task 5), no
-"TCP + UDP" indicator, connect timeouts unchanged. Next: plan 3 (hardware
-decode).
+"TCP + UDP" indicator, connect timeouts unchanged.
+
+Plan 3 (hardware decode) is in progress on branch `feat/hardware-decode`.
+The goal to judge it by: 60 frames per second with GPU decode and a 3 to 5 ms
+round trip against the test VM.
