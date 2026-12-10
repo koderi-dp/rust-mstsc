@@ -175,9 +175,11 @@ The decoder's NV12 texture is shared into wgpu's DirectX 12 device
 commands instead of finished pixels, because surface-to-surface copies and the bitmap cache read
 pixels that H.264 produced. This is the large piece of the plan.
 
-## Task 5: AVC444 merge in a shader, optional deblock
+## Task 5: AVC444 merge in a shader, and mstsc's deblock filter
 
-Doc 03, 2.2 and 2.3. Until then AVC444 stays on the CPU path or is not advertised.
+Doc 03, 2.2 and 2.3. The deblock filter is wanted, not optional (the user, 2026-12-10, after
+seeing the refinement waves). It needs the per-region QP values from the AVC420 metablock, which
+IronRDP parses but does not hand on. Until then AVC444 stays on the CPU path or is not advertised.
 
 ## Task 6: Fallbacks and device loss
 
