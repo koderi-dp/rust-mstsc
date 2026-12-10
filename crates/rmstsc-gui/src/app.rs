@@ -53,6 +53,8 @@ pub struct Settings {
     /// Ask the server for H.264 with the graphics capability sets mstsc advertises (off by default;
     /// experimental).
     pub h264: bool,
+    /// Where H.264 pictures are decoded (the GPU unless `--cpu-decode`).
+    pub decode: rmstsc_session::H264Decode,
     pub env_password: Option<Secret>,
 }
 
@@ -289,6 +291,7 @@ impl App {
             clipboard: self.clipboard.backend_factory().map(rmstsc_session::ClipboardFactory::new),
             udp: s.udp.then_some(rmstsc_session::UdpOffer::Default),
             h264: s.h264,
+            decode: s.decode,
         };
         self.current = Some(Current {
             key: Self::credential_key(&request.host, request.port, &request.user),

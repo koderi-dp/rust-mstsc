@@ -165,6 +165,30 @@ pub struct Target {
     /// Off: IronRDP's default sets, to which a Windows host answers with ClearCodec and RemoteFX
     /// Progressive.
     pub h264: bool,
+    /// Where H.264 pictures are decoded. Has an effect on Windows only; elsewhere IronRDP's
+    /// default decoder stays.
+    pub decode: H264Decode,
+}
+
+/// Where the session's H.264 pictures are decoded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum H264Decode {
+    /// On the GPU when it can decode H.264, otherwise on the CPU.
+    #[default]
+    Gpu,
+    /// On the CPU.
+    Cpu,
+}
+
+/// The settings of the Windows decoder (Media Foundation) for `decode`.
+#[cfg(windows)]
+fn media_foundation_options(decode: H264Decode) -> ironrdp_client::h264::MediaFoundationOptions {
+    use ironrdp_client::h264::{HardwareDecode, MediaFoundationOptions};
+    let hardware = match decode {
+        H264Decode::Gpu => HardwareDecode::Auto,
+        H264Decode::Cpu => HardwareDecode::Off,
+    };
+    MediaFoundationOptions { hardware }
 }
 
 /// The highest RDP-UDP protocol version offered when the UDP side channel is on.
@@ -276,6 +300,12 @@ impl IronRdpEngine {
         }
         if target.h264 {
             builder = builder.with_graphics_capabilities(Some(mstsc_graphics_capabilities()));
+        }
+        // On the GPU, Media Foundation falls back to the CPU by itself when the GPU cannot decode.
+        #[cfg(windows)]
+        {
+            let decoder = ironrdp_client::h264::H264DecoderFactory::media_foundation_with(media_foundation_options(target.decode));
+            builder = builder.with_h264_decoder(Some(decoder));
         }
         if let Some(domain) = &target.domain {
             builder = builder.with_domain(domain.clone());
@@ -746,7 +776,7 @@ mod tests {
         Target { host: "h".into(), port: 3389, username: "u".into(), domain: None,
                  password: Secret::new("p".into()), width: 800, height: 600,
                  accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None,
-                 silence_timeout: None, scale_factor: None, sound: false, clipboard: None, udp: None, h264: false }
+                 silence_timeout: None, scale_factor: None, sound: false, clipboard: None, udp: None, h264: false, decode: H264Decode::Cpu }
     }
     #[tokio::test] async fn the_session_socket_gets_keepalive_and_a_bound_on_unacknowledged_data() {
         let engine = IronRdpEngine::new(&target()).unwrap();
@@ -797,7 +827,7 @@ mod tests {
         let t = Target { host: "h".into(), port: 3389, username: "u".into(), domain: None,
                          password: s, width: 800, height: 600,
                          accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, silence_timeout: None, scale_factor: None,
-                         sound: false, clipboard: None, udp: None, h264: false };
+                         sound: false, clipboard: None, udp: None, h264: false, decode: H264Decode::Cpu };
         assert!(!format!("{t:?}").contains("hunter2"));
     }
     #[test] fn input_is_mapped_to_ironrdp_events() {
@@ -846,14 +876,14 @@ mod tests {
         let t = Target { host: "127.0.0.1".into(), port: 3389, username: "u".into(), domain: None,
                          password: Secret::new("p".into()), width: 800, height: 600,
                          accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, silence_timeout: None, scale_factor: None,
-                         sound: false, clipboard: None, udp: None, h264: false };
+                         sound: false, clipboard: None, udp: None, h264: false, decode: H264Decode::Cpu };
         assert!(IronRdpEngine::new(&t).is_ok());
     }
     fn secure_target() -> Target {
         Target { host: "h".into(), port: 3389, username: "u".into(), domain: None,
                  password: Secret::new("p".into()), width: 800, height: 600,
                  accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, silence_timeout: None, scale_factor: None,
-                         sound: false, clipboard: None, udp: None, h264: false }
+                         sound: false, clipboard: None, udp: None, h264: false, decode: H264Decode::Cpu }
     }
     #[test] fn no_scale_factor_is_sent_by_default() {
         let e = IronRdpEngine::new(&secure_target()).unwrap();
@@ -920,6 +950,26 @@ mod tests {
             Set::V8_1 { flags: V81::from_bits_retain(0x02) },
             Set::V8 { flags: V8::from_bits_retain(0x02) },
         ]));
+    }
+    #[test] fn engine_builds_with_either_h264_decode_choice() {
+        for decode in [H264Decode::Gpu, H264Decode::Cpu] {
+            let mut t = secure_target();
+            t.decode = decode;
+            let e = IronRdpEngine::new(&t).unwrap();
+            // Only Windows has a decoder to choose; elsewhere IronRDP's default stays.
+            #[cfg(windows)]
+            assert!(e.config.channels().h264_decoder.is_some(), "{decode:?}");
+            #[cfg(not(windows))]
+            let _ = e;
+        }
+    }
+    /// The factory itself is opaque (its `Debug` names no options, and whether a decoder decodes on
+    /// the GPU is not visible through IronRDP's decoder trait), so the choice is checked here.
+    #[cfg(windows)]
+    #[test] fn gpu_decode_asks_media_foundation_for_hardware_and_cpu_decode_does_not() {
+        use ironrdp_client::h264::{HardwareDecode, MediaFoundationOptions};
+        assert_eq!(media_foundation_options(H264Decode::Gpu), MediaFoundationOptions { hardware: HardwareDecode::Auto });
+        assert_eq!(media_foundation_options(H264Decode::Cpu), MediaFoundationOptions { hardware: HardwareDecode::Off });
     }
     #[test] fn engine_offers_the_chosen_udp_version() {
         use ironrdp_client::config::UdpVersion;

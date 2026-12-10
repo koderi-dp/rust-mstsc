@@ -161,11 +161,31 @@ Hardware decode cannot help while no H.264 arrives, so this comes first.
 
 ## Task 3: Hardware decode, picture still read back
 
-- [ ] Fork: the Media Foundation decoder gets a D3D11 device (`D3D11_CREATE_DEVICE_VIDEO_SUPPORT`)
-  through an `IMFDXGIDeviceManager` and `MFT_MESSAGE_SET_D3D_MANAGER`. Falls back to today's
-  path when any of that fails.
-- [ ] Measure again. If 60 frames per second is reached here at the user's resolution, tasks 4
-  and 5 become optional (decision 2).
+- [x] Fork commit `2e8b9e82`: the Media Foundation decoder takes a D3D11 device
+  (`D3D11_CREATE_DEVICE_VIDEO_SUPPORT`) through an `IMFDXGIDeviceManager` when the embedder asks
+  (`MediaFoundationOptions { hardware: HardwareDecode::Auto }`), reads each picture back with
+  `IMF2DBuffer2::Lock2DSize`, and builds a CPU decoder instead when any setup step fails. The
+  default for other embedders is unchanged (CPU).
+- [x] Tested on the Snapdragon laptop's GPU: pictures are bit-exact with the CPU decoder's
+  (maximum difference 0 in the visible area, 12 access units each at 1920 x 1080 and
+  1366 x 768), and each access unit returns its own picture. Limit: the test streams are
+  baseline profile, which never reorders frames.
+- [x] Here: `Target.decode` (`Gpu` by default, `Cpu`), `--cpu-decode` in both clients.
+- [ ] Measured against the test VM, **preliminary** (2026-12-10; 2880 x 1800, headless, AVC444v2,
+  the screen was nearly still, so only about 50 frames per run, two runs each):
+
+  | | GPU decode | CPU decode |
+  |---|---|---|
+  | Decode per frame, median | 11.5 ms and 11.7 ms | 6.5 ms and 6.6 ms |
+  | Decode per frame, p90 | 14.8 ms and 15.4 ms | 11.3 ms and 11.4 ms |
+
+  **With read-back the GPU path is slower here, not faster.** Likely reasons, not separated yet:
+  an AVC444 frame is two pictures, so two round trips to the GPU and two read-backs per frame;
+  and the wait for the GPU dominates (the copy itself is about 0.2 ms). The agent's synthetic
+  runs at the same size agree in kind: on desktop-like content GPU 8 to 10 ms against CPU about
+  10 ms, on heavy content (every frame changes, 40 Mbit/s) GPU 8 to 11 ms against CPU 22 ms.
+- [ ] To do: the same measurement with a steady load (testufo visible), and the default decided
+  from it. Device loss is reported as an error and not recovered (task 6).
 
 ## Task 4: Picture stays on the GPU
 
