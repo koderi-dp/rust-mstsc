@@ -95,9 +95,20 @@ how:
 Direction for plan 7, to be decided when the plan is written:
 
 - Build on QUIC (`quinn`) rather than a new UDP protocol: unreliable datagrams (RFC 9221) for
-  video frames, reliable streams for input, clipboard and control.
+  video frames, reliable streams for input, clipboard, files and control.
+- One stream per channel (input, clipboard, files, control). QUIC delivers in order only within a
+  stream (RFC 9000), so a lost packet holds up only its own stream: a large paste or file must not
+  delay a keystroke.
+- A frame spans many datagrams. A datagram must fit in one packet (`quinn`'s
+  `Connection::max_datagram_size`: path-MTU dependent, at least "a little over a kilobyte"), and a
+  compressed desktop frame is tens of kilobytes or more. Losing one piece breaks the frame, so the
+  design needs forward error correction (as Moonlight uses) or the encoder refreshing the damaged
+  area; text must end sharp.
+- Suggestion, not decided: audio as datagrams too, as Sunshine and Moonlight send it (RTP over
+  UDP with error correction); late sound is useless, so resending it does not help.
 - Connection migration: a QUIC connection survives a changed IP address or network (Wi-Fi to
-  Ethernet, a new DHCP lease) without a reconnect. On the real host a 75 s Wi-Fi drop cost a 64 s
+  Ethernet, a new DHCP lease) without a reconnect. Only the client can move (RFC 9000), which fits:
+  the laptop changes networks, the server stays put. On the real host a 75 s Wi-Fi drop cost a 64 s
   outage and a full reconnect (`verification.md`); with migration the session pauses and resumes.
 - Feed the congestion controller's estimate to the server's encoder as the target bitrate; drop
   frames that are already stale instead of queueing them.
