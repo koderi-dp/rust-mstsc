@@ -1,7 +1,7 @@
 # Transport Resilience Implementation Plan (plan 4)
 
-> **Status: draft (2026-12-10).** Task 1 needs no decision and is started. Tasks 2 to 5 wait for
-> Decision 1 (switching the workspace to the IronRDP fork); see "Decisions" at the end.
+> **Status: in progress (2026-12-10).** Tasks 1 and 2 are done. Decision 1 (the fork) was answered
+> "Yes, switch" by the user on 2026-12-10; see "Decisions" at the end.
 
 **Goal:** The client notices a dead link in seconds instead of minutes, reconnects the moment the
 network is back, shows round-trip time and traffic in the connection-info panel, and uses RDP's UDP
@@ -76,15 +76,20 @@ route probe reports on Windows while Wi-Fi is off is not yet observed; the hand 
 
 ## Task 2: Socket hook in IronRDP (fork) and the switch to it
 
-- [ ] In the fork, on a branch from the pinned commit: `ConfigBuilder::with_tcp_stream_hook`, a
+- [x] In the fork, on a branch from the pinned commit: `ConfigBuilder::with_tcp_stream_hook`, a
   callback `Fn(&tokio::net::TcpStream) -> io::Result<()>` called for every TCP stream right after
   it connects (direct connections and redirection targets). No other behaviour change. One test.
-- [ ] Workspace: point the IronRDP dependencies at the fork, pinned to that commit. `just check`,
+- [x] Workspace: point the IronRDP dependencies at the fork, pinned to that commit. `just check`,
   `just test`, `just e2e` unchanged and green.
-- [ ] Update the pin rule in `CLAUDE.md` and the risk list in the roadmap.
+- [x] Update the pin rule in `CLAUDE.md` and the risk list in the roadmap.
 
 Commit (fork): `feat(client): hook for a freshly connected TCP stream`.
 Commit (here): `build: IronRDP from our fork, pinned`
+
+Done 2026-12-10. Fork branch `rmstsc/tcp-stream-hook`, commits `4ca65a4` (hook and test) and
+`a552b06` (rustfmt); the workspace is pinned to `a552b067fb1174aafaac532402e3eefe25801019`.
+`Cargo.lock` changed only in its source lines. `just check` clean, 189 tests, 13 end-to-end pass.
+The hook is not yet used by our code and not yet proposed upstream.
 
 ## Task 3: Fast dead-link detection
 
@@ -142,7 +147,8 @@ Commit: `feat: classify disconnects by the server's error code`
 ## Decisions
 
 1. **Switch the workspace to the fork** (tasks 2 to 6 depend on it). Proposed: yes, pinned by
-   commit, with the hook as the fork's first change, also proposed upstream. Open.
+   commit, with the hook as the fork's first change, also proposed upstream. **Decided: yes
+   (user, 2026-12-10).** Proposing the hook upstream is not done and needs its own yes.
 2. **Kill a session when its local address disappears?** Proposed: no. A short Wi-Fi drop that
    returns with the same address keeps the TCP connection today (`docs/verification.md`), and
    keepalive (task 3) covers a link that stays dead. Open.

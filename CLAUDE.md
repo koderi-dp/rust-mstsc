@@ -63,9 +63,13 @@ just e2e     # end-to-end reconnect tests (host architecture only)
 - No general log-level option: the debug output of the authentication and
   connection crates is not audited for secrets. `--log-graphics` raises only
   `ironrdp_egfx` to debug.
-- IronRDP is pinned to commit `5f0c63d7db4e93ec759afaef003a968358e7eec2`.
-  Never depend on a branch; an upgrade is a deliberate task. Its source is in
-  cargo's git checkout cache.
+- IronRDP comes from our fork `koderi-dp/Iron-rdp`, pinned to commit
+  `a552b067fb1174aafaac532402e3eefe25801019` (branch `rmstsc/tcp-stream-hook`:
+  upstream `5f0c63d7db4e93ec759afaef003a968358e7eec2` plus our changes, since
+  2026-12-10). Never depend on a branch; moving the pin or the upstream base
+  is a deliberate task. A change to IronRDP is made in a clone of the fork,
+  tested there, pushed, and then pinned here. Keep each change small enough
+  to propose upstream.
 - Do not weaken or delete tests to make them pass. Fix bugs with a failing
   test first.
 
@@ -124,12 +128,13 @@ Windows host, including a 75 s Wi-Fi drop with one reconnect
 (`docs/verification.md`). Start each new plan on its own branch from `master`.
 
 Plan 2 (windowed client, `docs/superpowers/plans/2026-12-09-windowed-client.md`)
-is implemented on branch `feat/windowed-client` and verified on Windows ARM64
-(2026-12-10, `docs/verification.md`); not merged. Still to check by hand:
+is merged into `master` (2026-12-10) and verified on Windows ARM64
+(`docs/verification.md`). Still to check by hand:
 audio playback, file copy, image from remote to local, AltGr typing, no stuck
 Alt after switching away.
 
-Next: plan 4 (transport resilience: own the socket for keepalive, round-trip
-time and traffic numbers in the connection-info panel, UDP) or plan 3
-(hardware decode). IronRDP extensions go into the fork
-`koderi-dp/Iron-rdp`; switching the workspace to it is a deliberate step.
+Plan 4 (transport resilience,
+`docs/superpowers/plans/2026-12-10-transport-resilience.md`) is in progress on
+branch `feat/transport-resilience`: tasks 1 (reconnect when the network
+returns) and 2 (socket hook in the fork, workspace pinned to it) are done.
+Next: task 3 (TCP keepalive). Plan 3 (hardware decode) follows.
