@@ -3,6 +3,8 @@
 //! return, unless `RMSTSC_REQUIRE_GPU_ADAPTER` is set (as in CI), where they fail instead.
 #![allow(clippy::unwrap_used)]
 
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+
 use rmstsc_render::{DirtyRect, Renderer, Viewport};
 
 struct Gpu {
@@ -10,14 +12,41 @@ struct Gpu {
     queue: wgpu::Queue,
 }
 
-fn gpu(test: &str) -> Option<Gpu> {
+/// One device for all tests, used by one test at a time. Creating and dropping a device per test,
+/// on parallel test threads, crashed the software adapter (WARP) on GitHub's Windows ARM64 runner
+/// with an access violation inside the driver (CI run 48443558746).
+static SHARED: OnceLock<Result<Gpu, String>> = OnceLock::new();
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+struct GpuTurn {
+    _turn: MutexGuard<'static, ()>,
+    gpu: &'static Gpu,
+}
+
+impl std::ops::Deref for GpuTurn {
+    type Target = Gpu;
+    fn deref(&self) -> &Gpu {
+        self.gpu
+    }
+}
+
+fn create_gpu() -> Result<Gpu, String> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         force_fallback_adapter: true,
         ..Default::default()
-    }));
-    let adapter = match adapter {
-        Ok(a) => a,
+    }))
+    .map_err(|e| e.to_string())?;
+    let (device, queue) =
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).map_err(|e| e.to_string())?;
+    Ok(Gpu { device, queue })
+}
+
+fn gpu(test: &str) -> Option<GpuTurn> {
+    // A test that failed while holding the turn must not block the others.
+    let turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    match SHARED.get_or_init(create_gpu) {
+        Ok(gpu) => Some(GpuTurn { _turn: turn, gpu }),
         // CI sets this, so a runner without an adapter fails instead of passing silently (test
         // output is captured, so a SKIPPED line would not be seen there).
         Err(e) if std::env::var_os("RMSTSC_REQUIRE_GPU_ADAPTER").is_some() => {
@@ -25,11 +54,9 @@ fn gpu(test: &str) -> Option<Gpu> {
         }
         Err(e) => {
             println!("SKIPPED {test}: no wgpu fallback adapter ({e})");
-            return None;
+            None
         }
-    };
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
-    Some(Gpu { device, queue })
+    }
 }
 
 /// Draws the whole desktop into `viewport`; see `render_part`.
