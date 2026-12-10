@@ -165,18 +165,21 @@ pub struct Target {
     /// Off: IronRDP's default sets, to which a Windows host answers with ClearCodec and RemoteFX
     /// Progressive.
     pub h264: bool,
-    /// Where H.264 pictures are decoded. Has an effect on Windows only; elsewhere IronRDP's
-    /// default decoder stays.
+    /// Where H.264 pictures are decoded; the CPU by default (at 2880 x 1800 GPU decode with
+    /// read-back took 12.0 ms per frame, CPU decode 6.3 ms; measured 2026-12-10). Has an effect on
+    /// Windows only; elsewhere IronRDP's default decoder stays.
     pub decode: H264Decode,
 }
 
-/// Where the session's H.264 pictures are decoded.
+/// Where the session's H.264 pictures are decoded. The CPU is the default: GPU decode with
+/// read-back took 12.0 ms per frame, CPU decode 6.3 ms (2880 x 1800, measured 2026-12-10).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum H264Decode {
-    /// On the GPU when it can decode H.264, otherwise on the CPU.
-    #[default]
+    /// On the GPU when it can decode H.264, otherwise on the CPU. Experimental: the picture is
+    /// copied back to memory.
     Gpu,
     /// On the CPU.
+    #[default]
     Cpu,
 }
 
@@ -950,6 +953,9 @@ mod tests {
             Set::V8_1 { flags: V81::from_bits_retain(0x02) },
             Set::V8 { flags: V8::from_bits_retain(0x02) },
         ]));
+    }
+    #[test] fn h264_decodes_on_the_cpu_by_default() {
+        assert_eq!(H264Decode::default(), H264Decode::Cpu);
     }
     #[test] fn engine_builds_with_either_h264_decode_choice() {
         for decode in [H264Decode::Gpu, H264Decode::Cpu] {

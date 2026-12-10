@@ -170,22 +170,29 @@ Hardware decode cannot help while no H.264 arrives, so this comes first.
   (maximum difference 0 in the visible area, 12 access units each at 1920 x 1080 and
   1366 x 768), and each access unit returns its own picture. Limit: the test streams are
   baseline profile, which never reorders frames.
-- [x] Here: `Target.decode` (`Gpu` by default, `Cpu`), `--cpu-decode` in both clients.
-- [ ] Measured against the test VM, **preliminary** (2026-12-10; 2880 x 1800, headless, AVC444v2,
-  the screen was nearly still, so only about 50 frames per run, two runs each):
+- [x] Here: `Target.decode` (`Cpu` by default, `Gpu`), `--gpu-decode` in both clients.
+- [x] Measured against the test VM (2026-12-10; 2880 x 1800, headless, release build, AVC444v2,
+  testufo visible, 63 frames per second, two runs of 15 s and about 930 frames each):
 
   | | GPU decode | CPU decode |
   |---|---|---|
-  | Decode per frame, median | 11.5 ms and 11.7 ms | 6.5 ms and 6.6 ms |
-  | Decode per frame, p90 | 14.8 ms and 15.4 ms | 11.3 ms and 11.4 ms |
+  | Decode per frame, median | 12.0 ms, 12.0 ms | 6.3 ms, 6.3 ms |
+  | Decode per frame, p90 | 13.1 ms, 12.8 ms | 7.0 ms, 7.0 ms |
+  | Total in IronRDP per frame, median | 12.5 ms | 6.7 ms |
 
-  **With read-back the GPU path is slower here, not faster.** Likely reasons, not separated yet:
-  an AVC444 frame is two pictures, so two round trips to the GPU and two read-backs per frame;
-  and the wait for the GPU dominates (the copy itself is about 0.2 ms). The agent's synthetic
-  runs at the same size agree in kind: on desktop-like content GPU 8 to 10 ms against CPU about
-  10 ms, on heavy content (every frame changes, 40 Mbit/s) GPU 8 to 11 ms against CPU 22 ms.
-- [ ] To do: the same measurement with a steady load (testufo visible), and the default decided
-  from it. Device loss is reported as an error and not recovered (task 6).
+  **With read-back the GPU path is about twice as slow as the CPU here**, so the CPU is the
+  default and the GPU is opt-in. An earlier run with a nearly still screen gave the same
+  figures. Likely reasons, not separated: an AVC444 frame is two pictures, so two round trips
+  to the GPU and two read-backs per frame; and the wait for the GPU dominates (the copy itself
+  is about 0.2 ms). The agent's synthetic runs at the same size: desktop-like content GPU 8 to
+  10 ms against CPU about 10 ms; heavy content (every frame changes, 40 Mbit/s) GPU 8 to 11 ms
+  against CPU 22 ms.
+- [ ] Not done: a measurement with heavy content from a real host (full-screen video), where
+  the synthetic runs say the GPU wins. Device loss is reported as an error and not recovered
+  (task 6).
+
+Task 3 by itself does not make the client faster. It is the decoder half of task 4, where the
+picture is not read back.
 
 ## Task 4: Picture stays on the GPU
 

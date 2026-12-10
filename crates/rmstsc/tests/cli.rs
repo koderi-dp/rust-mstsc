@@ -181,11 +181,12 @@ fn h264_is_off_by_default_and_h264_turns_it_on() {
 }
 
 #[test]
-fn h264_decodes_on_the_gpu_by_default_and_cpu_decode_moves_it_to_the_cpu() {
+fn h264_decodes_on_the_cpu_by_default_and_gpu_decode_moves_it_to_the_gpu() {
     let args = Args::try_parse_from(["rmstsc", "h", "--user", "u"]).unwrap();
-    assert_eq!(target_from(&args, "p".into()).decode, H264Decode::Gpu);
-    let args = Args::try_parse_from(["rmstsc", "h", "--user", "u", "--cpu-decode"]).unwrap();
     assert_eq!(target_from(&args, "p".into()).decode, H264Decode::Cpu);
+    let args = Args::try_parse_from(["rmstsc", "h", "--user", "u", "--gpu-decode"]).unwrap();
+    assert_eq!(target_from(&args, "p".into()).decode, H264Decode::Gpu);
+    assert!(Args::try_parse_from(["rmstsc", "h", "--user", "u", "--cpu-decode"]).is_err());
 }
 
 #[test]

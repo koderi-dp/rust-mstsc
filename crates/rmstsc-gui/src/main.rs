@@ -75,9 +75,10 @@ pub struct Args {
     /// Ask the server for H.264 (as mstsc does). Experimental: the picture has not been checked yet.
     #[arg(long)]
     h264: bool,
-    /// Decode H.264 on the CPU instead of the GPU.
+    /// Decode H.264 on the GPU. Experimental: the picture is copied back to memory, which is slower
+    /// than CPU decode for desktop content (measured 2026-12-10).
     #[arg(long)]
-    cpu_decode: bool,
+    gpu_decode: bool,
 }
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
@@ -147,7 +148,7 @@ fn main() -> ExitCode {
         clipboard: !args.no_clipboard,
         udp: args.udp,
         h264: args.h264,
-        decode: if args.cpu_decode { rmstsc_session::H264Decode::Cpu } else { rmstsc_session::H264Decode::Gpu },
+        decode: if args.gpu_decode { rmstsc_session::H264Decode::Gpu } else { rmstsc_session::H264Decode::Cpu },
         env_password,
     };
     let mut app = app::App::new(settings, event_loop.create_proxy());
@@ -197,9 +198,10 @@ mod tests {
     }
 
     #[test]
-    fn h264_decodes_on_the_gpu_unless_cpu_decode_is_given_in_the_gui_args() {
-        assert!(!Args::try_parse_from(["rmstsc-gui"]).unwrap().cpu_decode);
-        assert!(Args::try_parse_from(["rmstsc-gui", "--cpu-decode"]).unwrap().cpu_decode);
+    fn h264_decodes_on_the_cpu_unless_gpu_decode_is_given_in_the_gui_args() {
+        assert!(!Args::try_parse_from(["rmstsc-gui"]).unwrap().gpu_decode);
+        assert!(Args::try_parse_from(["rmstsc-gui", "--gpu-decode"]).unwrap().gpu_decode);
+        assert!(Args::try_parse_from(["rmstsc-gui", "--cpu-decode"]).is_err());
     }
 
     #[test]

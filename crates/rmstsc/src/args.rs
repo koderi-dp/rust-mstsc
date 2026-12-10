@@ -51,9 +51,10 @@ pub struct Args {
     /// Ask the server for H.264 (as mstsc does). Experimental: the picture has not been checked yet.
     #[arg(long)]
     pub h264: bool,
-    /// Decode H.264 on the CPU instead of the GPU.
+    /// Decode H.264 on the GPU. Experimental: the picture is copied back to memory, which is slower
+    /// than CPU decode for desktop content (measured 2026-12-10).
     #[arg(long)]
-    pub cpu_decode: bool,
+    pub gpu_decode: bool,
 }
 
 pub fn target_from(args: &Args, password: String) -> Target {
@@ -81,6 +82,6 @@ pub fn target_from(args: &Args, password: String) -> Target {
             Some(_) => UdpOffer::V3,
         }),
         h264: args.h264,
-        decode: if args.cpu_decode { H264Decode::Cpu } else { H264Decode::Gpu },
+        decode: if args.gpu_decode { H264Decode::Gpu } else { H264Decode::Cpu },
     }
 }

@@ -53,7 +53,7 @@ pub struct Settings {
     /// Ask the server for H.264 with the graphics capability sets mstsc advertises (off by default;
     /// experimental).
     pub h264: bool,
-    /// Where H.264 pictures are decoded (the GPU unless `--cpu-decode`).
+    /// Where H.264 pictures are decoded (the CPU unless `--gpu-decode`).
     pub decode: rmstsc_session::H264Decode,
     pub env_password: Option<Secret>,
 }
