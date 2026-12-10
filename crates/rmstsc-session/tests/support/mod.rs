@@ -199,5 +199,6 @@ pub fn target(addr: SocketAddr, password: &str) -> Target {
         allow_tls_only: false,
         pinned_cert_sha256: None,
         silence_timeout: None,
+        scale_factor: None,
     }
 }

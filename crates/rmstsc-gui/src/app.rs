@@ -15,7 +15,7 @@ use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::gpu::Gpu;
-use crate::resize::clamp_size;
+use crate::resize::{clamp_size, scale_percent};
 use crate::session::{self, SessionHandle, UserEvent};
 
 /// What the window shows in its title while not simply connected.
@@ -114,6 +114,10 @@ impl App {
         let (width, height) = clamp_size(size.width, size.height);
         target.width = width;
         target.height = height;
+        // The monitor's scale (175% on a 2880x1800 laptop panel), so the server draws at that size
+        // instead of tiny 100% text at full resolution.
+        target.scale_factor = Some(scale_percent(window.scale_factor()));
+        tracing::info!(width, height, scale_factor = target.scale_factor, "session size");
         self.session_size = (width, height);
         self.session = Some(session::start(target, self.proxy.clone())?);
         self.window = Some(window);

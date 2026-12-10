@@ -56,5 +56,7 @@ pub fn target_from(args: &Args, password: String) -> Target {
         allow_tls_only: args.allow_tls_only,
         pinned_cert_sha256: args.cert_sha256,
         silence_timeout: (args.silence_timeout > 0).then(|| std::time::Duration::from_secs(args.silence_timeout)),
+        // Headless: there is no display whose scale the server could match.
+        scale_factor: None,
     }
 }

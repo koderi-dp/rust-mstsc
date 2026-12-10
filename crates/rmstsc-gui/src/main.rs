@@ -108,6 +108,8 @@ fn main() -> ExitCode {
         allow_tls_only: args.allow_tls_only,
         pinned_cert_sha256: args.cert_sha256,
         silence_timeout: None,
+        // Set from the window's monitor when the window exists (app.rs).
+        scale_factor: None,
     };
     let event_loop = match EventLoop::<session::UserEvent>::with_user_event().build() {
         Ok(event_loop) => event_loop,

@@ -43,6 +43,16 @@ const FALLBACK_CLIENT_NAME: &str = "rmstsc";
 /// The client name field of the protocol holds 15 characters plus a terminator.
 const CLIENT_NAME_MAX_CHARS: usize = 15;
 
+/// The device scale factor for a desktop scale factor: the protocol allows only 100, 140 and 180
+/// ([MS-RDPBCGR] 2.2.1.3.2). Windows picks the nearest step the same way.
+pub(crate) fn device_scale_factor(desktop_scale: u32) -> u32 {
+    match desktop_scale {
+        0..=124 => 100,
+        125..=159 => 140,
+        _ => 180,
+    }
+}
+
 /// The client name sent to the server: the computer name (as mstsc does), shortened to fit the field.
 fn client_name_from(computer_name: Option<String>) -> String {
     let name = computer_name.unwrap_or_default();
@@ -105,6 +115,9 @@ pub struct Target {
     /// echo), so no probe can tell the two cases apart. Set it only for links that really drop silently.
     /// The connecting phase always has its own fixed timeout.
     pub silence_timeout: Option<Duration>,
+    /// The local display's scale in percent (175 for 175%), sent at connect so the server draws text
+    /// and controls at the same size, as mstsc does. `None` sends nothing (the server uses 100%).
+    pub scale_factor: Option<u32>,
 }
 
 pub struct IronRdpEngine {
@@ -150,6 +163,10 @@ impl IronRdpEngine {
             .with_tcp_connect_attempt_timeout(TCP_CONNECT_TIMEOUT);
         if let Some(domain) = &target.domain {
             builder = builder.with_domain(domain.clone());
+        }
+        if let Some(scale) = target.scale_factor {
+            let scale = scale.clamp(100, 500);
+            builder = builder.with_desktop_scale_factor(scale).with_device_scale_factor(device_scale_factor(scale));
         }
         // IronRDP runs strict validation first and consults the callback only when that fails, and a
         // callback forces strict validation, so it is installed only when validation is not disabled.
@@ -540,7 +557,7 @@ mod tests {
         assert_eq!(s.expose(), "hunter2");
         let t = Target { host: "h".into(), port: 3389, username: "u".into(), domain: None,
                          password: s, width: 800, height: 600,
-                         accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, silence_timeout: None };
+                         accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, silence_timeout: None, scale_factor: None };
         assert!(!format!("{t:?}").contains("hunter2"));
     }
     #[test] fn input_is_mapped_to_ironrdp_events() {
@@ -588,13 +605,32 @@ mod tests {
     #[test] fn engine_builds_from_a_target() {
         let t = Target { host: "127.0.0.1".into(), port: 3389, username: "u".into(), domain: None,
                          password: Secret::new("p".into()), width: 800, height: 600,
-                         accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, silence_timeout: None };
+                         accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, silence_timeout: None, scale_factor: None };
         assert!(IronRdpEngine::new(&t).is_ok());
     }
     fn secure_target() -> Target {
         Target { host: "h".into(), port: 3389, username: "u".into(), domain: None,
                  password: Secret::new("p".into()), width: 800, height: 600,
-                 accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, silence_timeout: None }
+                 accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, silence_timeout: None, scale_factor: None }
+    }
+    #[test] fn no_scale_factor_is_sent_by_default() {
+        let e = IronRdpEngine::new(&secure_target()).unwrap();
+        assert_eq!(e.config.connector().desktop_scale_factor, 0);
+        assert_eq!(e.config.connector().device_scale_factor, None);
+    }
+    #[test] fn scale_factor_is_sent_when_given() {
+        // A 175% display, as on the Snapdragon laptop: Windows on the server then draws at 175%.
+        let mut t = secure_target();
+        t.scale_factor = Some(175);
+        let e = IronRdpEngine::new(&t).unwrap();
+        assert_eq!(e.config.connector().desktop_scale_factor, 175);
+        assert_eq!(e.config.connector().device_scale_factor, Some(180));
+    }
+    #[test] fn device_scale_factor_follows_the_windows_steps() {
+        // The protocol allows only 100, 140 and 180 ([MS-RDPBCGR] 2.2.1.3.2).
+        for (desktop, device) in [(100, 100), (124, 100), (125, 140), (150, 140), (159, 140), (160, 180), (300, 180)] {
+            assert_eq!(device_scale_factor(desktop), device, "{desktop}%");
+        }
     }
     #[test] fn engine_defaults_to_strict_certificates_and_nla_only() {
         let e = IronRdpEngine::new(&secure_target()).unwrap();
