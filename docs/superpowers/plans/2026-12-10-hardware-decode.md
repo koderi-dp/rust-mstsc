@@ -196,11 +196,46 @@ picture is not read back.
 
 ## Task 4: Picture stays on the GPU
 
-The decoder's NV12 texture is shared into wgpu's DirectX 12 device
-(`create_texture_from_hal`), converted in a WGSL shader with mstsc's BT.709 full-range constants
-(doc 03, 2.1), and composed there. Needs a fork change that lets the embedder receive graphics
-commands instead of finished pixels, because surface-to-surface copies and the bitmap cache read
-pixels that H.264 produced. This is the large piece of the plan.
+What the code allows today (read 2026-12-10, fork `2e8b9e82`, wgpu 30.0.2):
+
+- IronRDP's compositor cannot be switched off, its handler receives only finished RGBA, and
+  `ironrdp-client` does not let the embedder supply a handler. The handler is not told about
+  StartFrame, the pixels of imported cache entries, QP values, or the AVC444 views.
+- AVC444 keeps a full-resolution Y, U, V picture per surface between frames, because a
+  luma-only or chroma-only update merges with what is stored. On the GPU that is a set of
+  textures per surface and a merge shader, not just "the latest NV12 picture".
+- The decoder copies every picture to memory and never reads the texture's array slice index.
+  Its textures come from Media Foundation's pool and are not created shareable.
+- `wgpu` picks Vulkan here because it tries Vulkan first and our window does not ask for a
+  backend. DirectX 12 is one field. On DirectX 12 wgpu 30 has what an import needs:
+  `texture_from_raw` for an `ID3D12Resource`, NV12 with per-plane views (sampling only), and a
+  queue wait on a foreign fence. The `windows` crate is one version (0.62.2) everywhere.
+
+Design chosen from that:
+
+- **Transport:** on the decoder's D3D11 device, copy the decoded slice into a texture of our
+  own, created shareable (NV12, one slice, NT handle), and signal a shared fence. The renderer,
+  on DirectX 12, opens each such texture once, waits on the fence, and samples the two planes.
+  One GPU-to-GPU copy instead of a read-back; the decoder's slice is free at once.
+- **IronRDP:** a pluggable command sink (the user, 2026-12-10: fork changes are fine if they
+  are pluggable). The embedder supplies a handler that receives every graphics command with
+  full data and an opaque GPU picture from the decoder, and IronRDP then does not compose. Our
+  client implements the surfaces as textures.
+- **Unsafe code** for the import goes into `rmstsc-platform` (Windows module), which gains
+  `wgpu` and the Direct3D features.
+
+Steps:
+
+- [ ] 4a. Proof on this GPU, throwaway code: decode with Media Foundation on D3D11, copy to a
+  shared NV12 texture, open it in wgpu on DirectX 12, convert in a shader, compare with the CPU
+  result. It also has to answer the question the task-3 numbers raise: **how long the GPU takes
+  to decode one picture when nobody waits to read it back.** Task 3 measured 12 ms per AVC444
+  frame, almost all of it waiting for the GPU. If the chip itself needs about 6 ms per
+  2880 x 1800 picture, keeping the picture on the GPU saves CPU time and the copies, but it does
+  not show a frame sooner than CPU decode (6.3 ms) does on this machine for desktop content.
+- [ ] 4b. Decide from 4a whether the rest is worth building now, and for which content.
+- [ ] 4c. Fork: command sink and opaque decoder picture. 4d. Client: surfaces as textures,
+  NV12 shader with IronRDP's integer coefficients as reference. 4e. Renderer on DirectX 12.
 
 ## Task 5: AVC444 merge in a shader, and mstsc's deblock filter
 
