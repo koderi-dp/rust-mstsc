@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use rmstsc_resilience::{Backoff, ConnectFailure, Limits, ReconnectController, SessionEnd};
 use rmstsc_resilience::StopReason;
-use rmstsc_session::{Engine, EngineEvent, InputHandle, SessionEvent, SessionInput, Supervisor, input_channel};
+use rmstsc_session::{Engine, EngineEvent, InputHandle, PointerEvent, SessionEvent, SessionInput, Supervisor, input_channel};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -20,6 +20,8 @@ enum Step {
     Wait(Duration),
     /// A reconnect prompt carrying the engine's attempt number.
     Prompt(u32),
+    PointerHidden,
+    PointerPosition(u16, u16),
     WaitForClose,
 }
 
@@ -58,6 +60,10 @@ impl Engine for ScriptedEngine {
                 match step {
                     Step::Connected => drop(events.send(EngineEvent::Connected).await),
                     Step::Reconnected => drop(events.send(EngineEvent::Reconnected).await),
+                    Step::PointerHidden => drop(events.send(EngineEvent::Pointer(PointerEvent::Hidden)).await),
+                    Step::PointerPosition(x, y) => {
+                        drop(events.send(EngineEvent::Pointer(PointerEvent::Position { x, y })).await);
+                    }
                     Step::Frames(n) => {
                         for _ in 0..n {
                             // Frame notifications are droppable: a full channel must not stall the engine.
@@ -125,7 +131,7 @@ fn setup_with(backoff: Backoff, scripts: Vec<Vec<Step>>) -> Harness {
 /// so the plan 1 sequences stay as they were.
 fn label(e: &SessionEvent) -> Option<String> {
     match e {
-        SessionEvent::InputReset => None,
+        SessionEvent::InputReset | SessionEvent::Pointer(_) => None,
         other => label_all(other),
     }
 }
@@ -137,6 +143,9 @@ fn label_all(e: &SessionEvent) -> Option<String> {
         SessionEvent::InputReset => "input_reset".into(),
         SessionEvent::Reconnecting { attempt, .. } => format!("reconnecting:{attempt}"),
         SessionEvent::FrameReady => return None,
+        SessionEvent::Pointer(PointerEvent::Hidden) => "pointer:hidden".into(),
+        SessionEvent::Pointer(PointerEvent::Position { x, y }) => format!("pointer:{x},{y}"),
+        SessionEvent::Pointer(_) => "pointer:other".into(),
         SessionEvent::Stopped(r) => format!("stopped:{r:?}"),
     })
 }
@@ -418,4 +427,20 @@ async fn slow_consumer_does_not_block_control_events() {
     }
     assert_eq!(labels, ["connecting:0", "connected", "stopped:ServerClosed"]);
     assert!(frames < 10_000, "frames must be dropped when the consumer is slow, got {frames}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn pointer_events_reach_the_window() {
+    let mut h = setup(vec![vec![Step::Connected, Step::PointerHidden, Step::PointerPosition(3, 4), Step::WaitForClose]]);
+    let mut labels = Vec::new();
+    while let Some(e) = h.rx.recv().await {
+        if let Some(l) = label_all(&e) {
+            let done = l == "pointer:3,4";
+            labels.push(l);
+            if done {
+                h.close.cancel();
+            }
+        }
+    }
+    assert_eq!(labels, ["connecting:0", "input_reset", "connected", "pointer:hidden", "pointer:3,4", "stopped:UserClosed"]);
 }

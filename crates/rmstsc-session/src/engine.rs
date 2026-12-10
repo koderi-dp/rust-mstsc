@@ -1,6 +1,7 @@
 use rmstsc_resilience::SessionEnd;
 
 use crate::input::SessionInput;
+use crate::pointer::PointerEvent;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -16,6 +17,8 @@ pub enum EngineEvent {
     /// The engine's framebuffer changed. Carries no pixels: they are in the framebuffer, so this
     /// notification can be dropped without losing anything.
     FrameReady,
+    /// The server changed or moved the pointer.
+    Pointer(PointerEvent),
     /// Always the last event of one engine run.
     Ended(SessionEnd),
 }

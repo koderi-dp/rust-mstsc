@@ -32,6 +32,7 @@ rmstsc-chaos = { path = "../rmstsc-chaos" }
 ironrdp-server = { workspace = true, default-features = false, features = ["helper", "rayon", "rustls-aws-lc-rs"] }
 rcgen = { version = "0.14", features = ["pem"] }
 async-trait = "0.1"
+ironrdp-graphics.workspace = true
 ironrdp-input.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 

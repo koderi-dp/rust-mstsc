@@ -6,13 +6,13 @@ use std::sync::Arc;
 use rmstsc_input::{Events, InputTranslator, LockKeys};
 use rmstsc_render::{Layout, ScaleMode, Viewport, layout};
 use rmstsc_resilience::StopReason;
-use rmstsc_session::{SessionEvent, SessionInput, Target};
+use rmstsc_session::{PointerEvent, SessionEvent, SessionInput, Target};
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
-use winit::window::{Fullscreen, Window, WindowId};
+use winit::window::{CursorIcon, CustomCursor, Fullscreen, Window, WindowId};
 
 use crate::gpu::Gpu;
 use crate::resize::{clamp_size, scale_percent};
@@ -197,6 +197,29 @@ impl App {
         self.send(events);
     }
 
+    /// Shows the server's pointer shapes instead of the local arrow, like mstsc. Server-side pointer
+    /// moves are not applied to the local pointer.
+    fn pointer_event(&self, event_loop: &ActiveEventLoop, pointer: PointerEvent) {
+        let Some(window) = &self.window else { return };
+        match pointer {
+            PointerEvent::Default => {
+                window.set_cursor(CursorIcon::Default);
+                window.set_cursor_visible(true);
+            }
+            PointerEvent::Hidden => window.set_cursor_visible(false),
+            PointerEvent::Position { .. } => {}
+            PointerEvent::Shape(shape) => {
+                match CustomCursor::from_rgba(shape.rgba.to_vec(), shape.width, shape.height, shape.hotspot_x, shape.hotspot_y) {
+                    Ok(source) => {
+                        window.set_cursor(event_loop.create_custom_cursor(source));
+                        window.set_cursor_visible(true);
+                    }
+                    Err(e) => tracing::warn!(error = %e, width = shape.width, height = shape.height, "unusable pointer shape"),
+                }
+            }
+        }
+    }
+
     fn session_event(&mut self, event_loop: &ActiveEventLoop, event: SessionEvent) {
         match event {
             SessionEvent::FrameReady => {
@@ -210,6 +233,7 @@ impl App {
                     self.translator.reset(LockKeys { caps: locks.caps, num: locks.num, scroll: locks.scroll });
                 self.send(events);
             }
+            SessionEvent::Pointer(pointer) => self.pointer_event(event_loop, pointer),
             SessionEvent::Connecting { .. } => {}
             SessionEvent::Connected => {
                 tracing::info!("connected");

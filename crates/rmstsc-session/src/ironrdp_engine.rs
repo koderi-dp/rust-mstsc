@@ -23,6 +23,7 @@ use zeroize::Zeroizing;
 use crate::engine::{Engine, EngineEvent, offer_frame};
 use crate::framebuffer::SharedFramebuffer;
 use crate::input::SessionInput;
+use crate::pointer::{PointerEvent, PointerShape};
 
 /// IronRDP's own cookie-reconnect budget; our supervisor applies the real policy
 /// on every prompt, so this only bounds IronRDP's internal counter.
@@ -366,6 +367,7 @@ pub(crate) enum Action {
     Reconnected,
     /// A changed part of the remote desktop, to apply to the framebuffer.
     Update(DesktopUpdate),
+    Pointer(PointerEvent),
     /// IronRDP asks whether to resume with the reconnect cookie; `response` carries our answer back.
     Prompt { attempt: u32, response: oneshot::Sender<AutoReconnectDecision> },
     /// The engine run is over.
@@ -387,6 +389,16 @@ pub(crate) fn map_output_event(event: RdpOutputEvent) -> Action {
             }
         }
         RdpOutputEvent::DesktopUpdate(update) => Action::Update(update),
+        RdpOutputEvent::PointerDefault => Action::Pointer(PointerEvent::Default),
+        RdpOutputEvent::PointerHidden => Action::Pointer(PointerEvent::Hidden),
+        RdpOutputEvent::PointerPosition { x, y } => Action::Pointer(PointerEvent::Position { x, y }),
+        RdpOutputEvent::PointerBitmap(pointer) => Action::Pointer(PointerEvent::Shape(PointerShape {
+            width: pointer.width,
+            height: pointer.height,
+            hotspot_x: pointer.hotspot_x,
+            hotspot_y: pointer.hotspot_y,
+            rgba: pointer.bitmap_data.as_slice().into(),
+        })),
         RdpOutputEvent::AutoReconnecting { response, attempt, .. } => Action::Prompt { attempt, response },
         RdpOutputEvent::LogonError(info) => {
             // Only the type is logged; the notification data can contain user details.
@@ -516,6 +528,14 @@ async fn drive(
                     return;
                 }
                 None
+            }
+            Action::Pointer(pointer) => {
+                if pointer.is_droppable() {
+                    offer_frame(&events, EngineEvent::Pointer(pointer));
+                    None
+                } else {
+                    Some(EngineEvent::Pointer(pointer))
+                }
             }
             Action::Prompt { attempt, response } => {
                 let (tx, rx) = oneshot::channel();
@@ -701,11 +721,33 @@ mod tests {
         let benign = ev(LogonErrorNotificationType::NtStatus(0x8000_0001), D::SessionId(3));
         assert!(matches!(map_output_event(benign), Action::Ignore));
     }
+    #[test] fn pointer_events_are_mapped() {
+        use crate::pointer::PointerEvent as P;
+        assert!(matches!(map_output_event(RdpOutputEvent::PointerDefault), Action::Pointer(P::Default)));
+        assert!(matches!(map_output_event(RdpOutputEvent::PointerHidden), Action::Pointer(P::Hidden)));
+        assert!(matches!(
+            map_output_event(RdpOutputEvent::PointerPosition { x: 5, y: 7 }),
+            Action::Pointer(P::Position { x: 5, y: 7 })
+        ));
+        let decoded = ironrdp_graphics::pointer::DecodedPointer {
+            width: 2,
+            height: 1,
+            hotspot_x: 1,
+            hotspot_y: 0,
+            bitmap_data: vec![1, 2, 3, 4, 5, 6, 7, 8],
+        };
+        let Action::Pointer(P::Shape(shape)) = map_output_event(RdpOutputEvent::PointerBitmap(std::sync::Arc::new(decoded))) else {
+            panic!("a pointer bitmap must become a pointer shape");
+        };
+        assert_eq!((shape.width, shape.height, shape.hotspot_x, shape.hotspot_y), (2, 1, 1, 0));
+        assert_eq!(&*shape.rgba, [1, 2, 3, 4, 5, 6, 7, 8]);
+    }
     #[test] fn lifecycle_events_are_mapped() {
         use ironrdp_session::GracefulDisconnectReason as R;
         assert!(matches!(map_output_event(RdpOutputEvent::Connected), Action::Connected));
         assert!(matches!(map_output_event(RdpOutputEvent::AutoReconnected), Action::Reconnected));
-        assert!(matches!(map_output_event(RdpOutputEvent::PointerHidden), Action::Ignore));
+        // Pointer events reach the window (pointer_events_are_mapped); other unhandled events are ignored.
+        assert!(matches!(map_output_event(RdpOutputEvent::LoginComplete), Action::Ignore));
         let user = RdpOutputEvent::Terminated(Ok(R::UserInitiated));
         assert!(matches!(map_output_event(user), Action::End(SessionEnd::UserClosed)));
         let server = RdpOutputEvent::Terminated(Ok(R::ServerInitiated));

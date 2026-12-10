@@ -22,7 +22,7 @@ fn millis(d: Duration) -> u64 {
 impl Metrics {
     pub fn record(&mut self, event: &SessionEvent, elapsed_since_start: Duration) {
         match event {
-            SessionEvent::Connecting { .. } | SessionEvent::InputReset => {}
+            SessionEvent::Connecting { .. } | SessionEvent::InputReset | SessionEvent::Pointer(_) => {}
             SessionEvent::Connected => {
                 self.connects += 1;
                 if self.first_connect_ms.is_none() {

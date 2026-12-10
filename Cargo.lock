@@ -5098,6 +5098,7 @@ dependencies = [
  "fastrand",
  "ironrdp-client",
  "ironrdp-connector",
+ "ironrdp-graphics",
  "ironrdp-input",
  "ironrdp-pdu",
  "ironrdp-server",

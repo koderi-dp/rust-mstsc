@@ -7,6 +7,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::engine::{Engine, EngineEvent, offer_frame};
 use crate::input::{InputSource, SessionInput, input_channel};
+use crate::pointer::PointerEvent;
 
 /// IronRDP adds its own fixed one-second delay after we answer a reconnect prompt.
 const IRONRDP_OWN_DELAY: Duration = Duration::from_secs(1);
@@ -29,6 +30,8 @@ pub enum SessionEvent {
     /// The framebuffer changed; read it with `SharedFramebuffer::take_dirty`. Notifications are
     /// dropped when the consumer is slow, which loses nothing.
     FrameReady,
+    /// The server changed or moved the pointer. Shape changes are never dropped; positions may be.
+    Pointer(PointerEvent),
     Stopped(StopReason),
 }
 
@@ -106,6 +109,13 @@ impl<E: Engine> Supervisor<E> {
                         drop(out.send(SessionEvent::InputReset).await);
                         drop(out.send(SessionEvent::Connected).await);
                         connected = true;
+                    }
+                    Some(EngineEvent::Pointer(pointer)) => {
+                        if pointer.is_droppable() {
+                            offer_frame(out, SessionEvent::Pointer(pointer));
+                        } else {
+                            drop(out.send(SessionEvent::Pointer(pointer)).await);
+                        }
                     }
                     Some(EngineEvent::FrameReady) => {
                         // Droppable: never let a slow consumer delay control events.
