@@ -49,7 +49,7 @@ pub struct Args {
     /// Start fullscreen; the session gets the monitor's resolution instead of --width/--height.
     #[arg(long)]
     fullscreen: bool,
-    /// Trust the server certificate with this SHA-256 fingerprint (see the README).
+    /// Trust the server certificate with this SHA-256 fingerprint (see docs/reference.md).
     #[arg(long, value_name = "HEX", value_parser = rmstsc_session::parse_sha256_hex, conflicts_with = "insecure_accept_any_certificate")]
     cert_sha256: Option<[u8; 32]>,
     /// Do NOT validate the server certificate. Exposes the password to a man-in-the-middle.
@@ -58,7 +58,7 @@ pub struct Args {
     /// Also offer plain TLS security (no NLA).
     #[arg(long)]
     allow_tls_only: bool,
-    /// Log the graphics pipeline at debug level (see the README).
+    /// Log the graphics pipeline at debug level (see docs/reference.md).
     #[arg(long)]
     log_graphics: bool,
     /// Do not play the session's audio here (it is played here by default, as in mstsc).
@@ -86,7 +86,7 @@ impl From<Scale> for ScaleMode {
     }
 }
 
-/// Same exit codes as the headless client (README).
+/// Same exit codes as the headless client (docs/reference.md).
 fn exit_code(reason: StopReason) -> u8 {
     match reason {
         StopReason::UserClosed => 0,

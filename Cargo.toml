@@ -4,10 +4,10 @@ members = ["crates/*"]
 
 [workspace.package]
 edition = "2024"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 
 [workspace.dependencies]
-# rustls backend (aws-lc-rs): ARM64 Windows builds need clang-cl on PATH (see README Prerequisites).
+# rustls backend (aws-lc-rs): ARM64 Windows builds need clang-cl on PATH (see docs/reference.md).
 ironrdp-client = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "a552b067fb1174aafaac532402e3eefe25801019", features = ["rustls", "clipboard", "sound"] }
 ironrdp-input = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "a552b067fb1174aafaac532402e3eefe25801019" }
 ironrdp-connector = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "a552b067fb1174aafaac532402e3eefe25801019" }

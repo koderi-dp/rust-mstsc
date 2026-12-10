@@ -13,7 +13,8 @@ decode: see "Platforms" in `docs/05-roadmap.md`.
 
 - `docs/05-roadmap.md`: the eight plans and why we build on IronRDP. Read first.
 - `docs/superpowers/plans/2026-12-09-resilient-client-core.md`: plan 1, task level.
-- `README.md`: prerequisites, build, run, flags, exit codes, manual host check.
+- `README.md`: the short introduction; keep it short. `docs/reference.md`:
+  prerequisites, build, run, flags, exit codes, manual host check.
 - `docs/verification.md`: what has been run where, with results, and the
   hardware inventory of the machines tested.
 - Background, only when needed: `docs/01-mstsc-reverse-engineering.md`,

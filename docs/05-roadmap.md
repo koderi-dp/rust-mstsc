@@ -119,7 +119,7 @@ Direction for plan 7, to be decided when the plan is written:
 
 Constraints: Parsec's protocol is closed, so only its ideas can be used. Sunshine, Moonlight
 (moonlight-qt, moonlight-android) and moonlight-common-c are GPL-3.0 (checked on GitHub
-2026-12-10); this project is MIT/Apache, so their code may be studied but not copied or linked.
+2026-12-10); this project is MIT, so their code may be studied but not copied or linked.
 GameStream itself is documented only by that code; speaking it to a Sunshine host would be a
 separate client mode without RDP's sessions, clipboard and drives, and is not planned.
 
