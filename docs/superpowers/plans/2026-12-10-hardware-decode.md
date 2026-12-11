@@ -442,9 +442,18 @@ waves).
   - threshold 14: the blocks in flat areas are still removed and most texture is kept: 64 % of
     pixels changed, mean change 1.5.
   Judged by the agent from still pictures, not in motion and not by the user yet.
-- [ ] Open: a threshold option and its default; the user's look in motion; text while
-  scrolling (the "waves"), not looked at yet; the host-side analysis of when the encoder
-  refines (the user is running it on an x64 machine).
+- [x] `--smooth-threshold N` (default 36). `--remote-keys` (scripted key input to the remote
+  session, for unattended runs) works against the VM: the client opened a Wikipedia page in the
+  VM's browser and scrolled it up and down by itself.
+- [x] Text while scrolling (2026-12-11, same VM): the mask covers the text that has just
+  scrolled in (2 to 5 million pixels) and empties when scrolling stops. Same frame with and
+  without the filter (rule applied offline to an unfiltered dump taken mid-scroll): letters are
+  not blurred at either threshold (their contrast is far above it); the filter only removes the
+  faint noise around letters. Threshold 36 changes 31 % of pixels by 1.2 of 255 on average,
+  threshold 14 changes 20 % by 0.4. Judged by the agent from still pictures.
+- [ ] Open: the default threshold (36 blurs video texture, 14 looked better on one frame); the
+  user's look in motion; whether the option becomes default with `--gpu-compose`; the host-side
+  analysis of when the encoder refines (the user is running it on an x64 machine).
 
 ## Task 6: Fallbacks and device loss
 
