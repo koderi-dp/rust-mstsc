@@ -1,0 +1,99 @@
+//! `rmstsc-server`: shares this session's desktop over RDP (for now a moving test pattern).
+//!
+//! There is deliberately no option that takes a password, and no general log-level option (the
+//! debug output of the authentication crates is not audited for secrets).
+
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+
+use anyhow::Context as _;
+use clap::Parser as _;
+use rmstsc_server::{AddressPolicy, DEFAULT_PORT, Server, ServerConfig};
+use tracing_subscriber::filter::{LevelFilter, Targets};
+use tracing_subscriber::prelude::*;
+
+/// Share this session over RDP. Only the Windows account this program runs as can log on, with
+/// its Windows password; clients must use NLA (CredSSP).
+#[derive(clap::Parser, Debug)]
+#[command(version)]
+struct Args {
+    /// Address to listen on; repeat for several. Default: all IPv4 and all IPv6 addresses.
+    #[arg(long = "address", value_name = "IP")]
+    addresses: Vec<IpAddr>,
+    /// Port to listen on (3389 belongs to Windows' own Remote Desktop service).
+    #[arg(long, default_value_t = DEFAULT_PORT)]
+    port: u16,
+    /// Accept clients from any address. By default only loopback, private (10/8, 172.16/12,
+    /// 192.168/16), link-local and IPv6 unique-local and link-local addresses may connect.
+    #[arg(long)]
+    allow_any_address: bool,
+    /// Where the server's certificate is kept. Default: %LOCALAPPDATA%\rmstsc-server.
+    #[arg(long, value_name = "DIR")]
+    data_dir: Option<PathBuf>,
+    /// Width of the test pattern.
+    #[arg(long, default_value_t = 1280, value_parser = clap::value_parser!(u16).range(200..=8192))]
+    width: u16,
+    /// Height of the test pattern.
+    #[arg(long, default_value_t = 720, value_parser = clap::value_parser!(u16).range(200..=8192))]
+    height: u16,
+}
+
+fn main() -> anyhow::Result<()> {
+    let args = Args::parse();
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer())
+        .with(Targets::new().with_default(LevelFilter::INFO))
+        .init();
+
+    let data_dir = match args.data_dir {
+        Some(dir) => dir,
+        None => rmstsc_server::default_data_dir().context("no data directory: pass --data-dir")?,
+    };
+    let mut config = ServerConfig::new(args.port, data_dir);
+    if !args.addresses.is_empty() {
+        config.listen = args.addresses.iter().map(|ip| SocketAddr::new(*ip, args.port)).collect();
+    }
+    if args.allow_any_address {
+        config.address_policy = AddressPolicy::Any;
+    }
+    config.desktop_width = args.width;
+    config.desktop_height = args.height;
+
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    runtime.block_on(async move {
+        let server = Server::bind(config).await?;
+        let fingerprint = rmstsc_server::format_sha256(&server.certificate_sha256());
+        let made = if server.certificate_created() { "made now" } else { "kept from an earlier run" };
+        println!("Certificate ({made}): {}", server.certificate_path().display());
+        println!("Certificate SHA-256: {fingerprint}");
+        println!("  Compare it with the fingerprint the client shows before you accept the certificate.");
+        for addr in server.local_addrs() {
+            println!("Listening on {addr}");
+        }
+        if args.allow_any_address {
+            println!("Clients from any address may connect.");
+        } else {
+            println!("Only clients on this machine and private networks may connect (see --allow-any-address).");
+        }
+        println!("Only this Windows account can log on: {}", current_account());
+        tokio::select! {
+            result = server.run() => result,
+            result = tokio::signal::ctrl_c() => {
+                result.context("Ctrl+C")?;
+                println!("Stopped.");
+                Ok(())
+            }
+        }
+    })
+}
+
+/// The account this program runs as, for the start message only (the logon check compares
+/// security identifiers, not names).
+fn current_account() -> String {
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    match std::env::var("USERDOMAIN") {
+        Ok(domain) if !domain.is_empty() && !user.is_empty() => format!("{domain}\\{user}"),
+        _ if !user.is_empty() => user,
+        _ => "(unknown)".to_owned(),
+    }
+}

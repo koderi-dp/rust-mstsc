@@ -1,0 +1,34 @@
+//! Counters of what the server did, for the log and for tests. They hold no content: no key codes,
+//! no text, no user names.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[derive(Debug, Default)]
+pub struct ServerStats {
+    /// Connections closed because their address is not allowed.
+    pub connections_refused_by_address: AtomicU64,
+    /// Connections held back because their address had too many failed logons.
+    pub logons_delayed: AtomicU64,
+    /// Connections closed because their address had too many failed logons and enough waiting.
+    pub connections_dropped_while_throttled: AtomicU64,
+    /// CredSSP exchanges that ended without a logon (wrong password, refused account, aborted).
+    pub logons_failed: AtomicU64,
+    /// Sessions that started.
+    pub sessions_started: AtomicU64,
+    /// Sessions that started from the reconnect cookie the server had issued.
+    pub sessions_resumed_with_cookie: AtomicU64,
+    /// Keyboard events received (any kind).
+    pub keyboard_events: AtomicU64,
+    /// Mouse events received (any kind).
+    pub mouse_events: AtomicU64,
+}
+
+impl ServerStats {
+    pub(crate) fn bump(counter: &AtomicU64) {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn get(counter: &AtomicU64) -> u64 {
+        counter.load(Ordering::Relaxed)
+    }
+}

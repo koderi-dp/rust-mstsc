@@ -70,15 +70,15 @@ Other facts that shape the plan:
 
 **New crate:** `crates/rmstsc-server` (library plus binary).
 
-- [ ] `rmstsc-server` on `ironrdp-server`: TLS with CredSSP, a self-signed certificate created on
+- [x] `rmstsc-server` on `ironrdp-server`: TLS with CredSSP, a self-signed certificate created on
   first run and kept (its fingerprint printed, so the client's prompt can be checked against it),
   the listening address and port from options, credentials as decided (decision 2).
-- [ ] The display is a moving test pattern sent as bitmap updates; input is logged without its
+- [x] The display is a moving test pattern sent as bitmap updates; input is logged without its
   content.
-- [ ] End-to-end test: our supervisor connects to it, receives frames, and reconnects with the
+- [x] End-to-end test: our supervisor connects to it, receives frames, and reconnects with the
   cookie after the test proxy (`rmstsc-chaos`) cuts the link. A wrong password is refused and not
   retried.
-- [ ] Failed logons are rate-limited (a growing delay per source address); test.
+- [x] Failed logons are rate-limited (a growing delay per source address); test.
 - [ ] Hand check: `rmstsc-gui` and mstsc both connect and show the pattern.
 
 ## Task 2: Screen capture and input

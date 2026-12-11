@@ -12,6 +12,7 @@ mod system_keys;
 mod fallback;
 mod gpu_share;
 mod link;
+pub mod logon;
 mod ui_font;
 #[cfg(target_os = "linux")]
 mod linux;
