@@ -123,6 +123,10 @@ The purpose is to get the pipeline glue right with an encoder that already exist
   bitrate and quality set per frame.
 - [ ] The captured texture goes to the encoder on the GPU (colour conversion to NV12 with the
   video processor); nothing is read back to memory on this path.
+- [ ] Gradual refresh instead of large key frames (intra refresh), where the encoder offers it
+  (`CODECAPI_AVEncVideoIntraRefreshMode` or the vendor's equivalent): a key frame then goes out
+  only at the start and on a request. Checked per encoder; without it, key frames stay on request
+  only. Measured: the largest frame and the stall it causes, with and without.
 - [ ] Rate control from the client's acknowledgements and the measured bandwidth and round trip.
 - [ ] AVC444 for exact colour in text: decided from measurements (decision 4). The Windows host
   sent AVC444 to our client in every measurement of plan 3.
