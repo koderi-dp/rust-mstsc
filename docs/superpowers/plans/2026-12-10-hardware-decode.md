@@ -472,6 +472,21 @@ waves).
 - [x] `--smooth-coarse` stays as an experimental option, off by default (the user,
   2026-12-11): it removes blocks in video at the cost of texture and does nothing useful for
   dark flat areas.
+- [x] The user compared with mstsc at 60 frames per second against the same host
+  (2026-12-11): the blocks are not there. mstsc connects with the UDP transport; we use TCP
+  unless `--udp` is given. Same Settings scroll, `--h264 --gpu-compose`, 26 s each:
+
+  | | TCP | `--udp` |
+  |---|---|---|
+  | Quality of the luma rectangles: 44 / 72 / 86 / 100 | 94.6 % / 2.6 % / 0 % / 2.8 % | 30.0 % / 27.2 % / 26.1 % / 16.8 % |
+  | Mean QP | 37.3 | 30.0 |
+  | Frames per second received | 46.6 | 28.3 |
+  | Flat dark background mid-scroll | block patches | clean in the three dumps looked at |
+
+  So the transport decides how coarse the host's first pass is: over TCP it almost never
+  leaves quality 44 while the content moves. The cost seen here is the frame rate, 28 against
+  47 frames per second; whether that is the host sending fewer, larger frames or our UDP path
+  being slow is not known yet. One run each.
 - [ ] Open: whether `--h264` should stay off by
   default for desktop work; whether the host can be made to start at a higher quality (image
   quality policy on the host, or what the client reports for bandwidth; the host-side analysis
