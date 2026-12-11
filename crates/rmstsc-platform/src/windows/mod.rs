@@ -1,11 +1,13 @@
 //! Windows implementations.
 
 pub mod accent;
+pub mod capture;
 pub mod certificates;
 pub mod clipboard;
 pub mod console;
 pub mod credentials;
 pub mod gpu_share;
+pub mod inject;
 pub mod keyboard_hook;
 pub mod link;
 pub mod lock_keys;

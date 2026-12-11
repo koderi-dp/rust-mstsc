@@ -79,21 +79,23 @@ Other facts that shape the plan:
   cookie after the test proxy (`rmstsc-chaos`) cuts the link. A wrong password is refused and not
   retried.
 - [x] Failed logons are rate-limited (a growing delay per source address); test.
-- [ ] Hand check: `rmstsc-gui` and mstsc both connect and show the pattern.
+- [ ] Hand check: `rmstsc-gui` connects and shows the pattern (done 2026-12-11, with the first
+  logon by a real Windows account). mstsc logs on and then ends with protocol error 0xd06 right
+  after the first picture: open.
 
 ## Task 2: Screen capture and input
 
 **Files:** `crates/rmstsc-platform/src/capture.rs` and `windows/capture.rs`,
 `inject.rs` and `windows/inject.rs`; `crates/rmstsc-server`.
 
-- [ ] DXGI Desktop Duplication: frames as D3D11 textures with their dirty and move rectangles and
+- [x] DXGI Desktop Duplication: frames as D3D11 textures with their dirty and move rectangles and
   the pointer shape and position. Recovers from `DXGI_ERROR_ACCESS_LOST` (mode change, lock
   screen, secure desktop) by duplicating again.
-- [ ] First use: copy changed rectangles to memory and send them as bitmap updates, so the server
+- [x] First use: copy changed rectangles to memory and send them as bitmap updates, so the server
   is usable before H.264 exists. Pointer shapes go as pointer updates, not in the picture.
-- [ ] Input with `SendInput`: scancodes with the extended flag, Unicode, mouse moves in absolute
+- [x] Input with `SendInput`: scancodes with the extended flag, Unicode, mouse moves in absolute
   coordinates, buttons and wheel. Keys held when the client disconnects are released.
-- [ ] Tests: the capture test duplicates the test machine's screen where one exists and is skipped
+- [x] Tests: the capture test duplicates the test machine's screen where one exists and is skipped
   where none does; injection is tested against a window the test owns, never system-wide (see
   `CLAUDE.md`: no Escape, no keys to whatever is in front).
 - [ ] Hand check: control the test VM from the laptop.

@@ -1,5 +1,7 @@
 //! End to end: our own client (the supervisor from `rmstsc-session`) against `rmstsc-server`, with
-//! fixed test accounts (Windows accounts cannot be exercised by an automated test).
+//! fixed test accounts (Windows accounts cannot be exercised by an automated test). The test
+//! pattern stands in for the screen, except in the one test of the real screen, which injects no
+//! input.
 #![allow(clippy::unwrap_used)]
 
 use std::net::SocketAddr;
@@ -9,7 +11,9 @@ use std::time::{Duration, Instant};
 
 use rmstsc_chaos::ChaosProxy;
 use rmstsc_resilience::{Backoff, Limits, ReconnectController, StopReason};
-use rmstsc_server::{AddressPolicy, Authentication, Credentials, Server, ServerConfig, ServerStats, ThrottlePolicy, pattern};
+use rmstsc_server::{
+    AddressPolicy, Authentication, CaptureError, Credentials, DisplaySource, Server, ServerConfig, ServerStats, ThrottlePolicy, pattern,
+};
 use rmstsc_session::{IronRdpEngine, Secret, SessionEvent, SharedFramebuffer, Supervisor, Target};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -41,7 +45,12 @@ fn account(user: &str, password: &str) -> Credentials {
 
 /// The server on 127.0.0.1 (a port of its own), with "user"/"pass", which may log on, and
 /// "other"/"pass2", whose password is right but who may not, as under the Windows account rule.
+/// It shows the test pattern unless `tweak` chooses otherwise.
 async fn spawn_server(tweak: impl FnOnce(&mut ServerConfig) + Send + 'static) -> TestServer {
+    try_spawn_server(tweak).await.unwrap()
+}
+
+async fn try_spawn_server(tweak: impl FnOnce(&mut ServerConfig) + Send + 'static) -> anyhow::Result<TestServer> {
     let dir = std::env::temp_dir().join(format!(
         "rmstsc-server-e2e-{}-{}",
         std::process::id(),
@@ -53,8 +62,7 @@ async fn spawn_server(tweak: impl FnOnce(&mut ServerConfig) + Send + 'static) ->
         accounts: vec![account("user", "pass"), account("other", "pass2")],
         allowed_user: Some("user".to_owned()),
     };
-    config.desktop_width = WIDTH;
-    config.desktop_height = HEIGHT;
+    config.display = DisplaySource::TestPattern { width: WIDTH, height: HEIGHT };
     tweak(&mut config);
 
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
@@ -65,8 +73,14 @@ async fn spawn_server(tweak: impl FnOnce(&mut ServerConfig) + Send + 'static) ->
         .spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
             rt.block_on(async move {
-                let server = Server::bind(config).await.unwrap();
-                let _ = ready_tx.send((server.local_addrs()[0], server.certificate_sha256(), server.stats()));
+                let server = match Server::bind(config).await {
+                    Ok(server) => server,
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(error));
+                        return;
+                    }
+                };
+                let _ = ready_tx.send(Ok((server.local_addrs()[0], server.certificate_sha256(), server.stats())));
                 tokio::select! {
                     r = server.run() => r.unwrap(),
                     _ = shutdown_rx => {}
@@ -74,8 +88,13 @@ async fn spawn_server(tweak: impl FnOnce(&mut ServerConfig) + Send + 'static) ->
             });
         })
         .unwrap();
-    let (addr, sha256, stats) = ready_rx.await.unwrap();
-    TestServer { addr, sha256, stats, dir, shutdown: Some(shutdown) }
+    match ready_rx.await.unwrap() {
+        Ok((addr, sha256, stats)) => Ok(TestServer { addr, sha256, stats, dir, shutdown: Some(shutdown) }),
+        Err(error) => {
+            drop(std::fs::remove_dir_all(&dir));
+            Err(error)
+        }
+    }
 }
 
 /// Our client, pinning the server's certificate by its fingerprint as a user would.
@@ -318,6 +337,62 @@ async fn failed_logons_from_one_address_are_slowed_down_until_one_succeeds() {
         // ... and a success clears the count: the next failure is not held back.
         failed_logon(&server).await;
         assert_eq!(ServerStats::get(&server.stats.logons_delayed), 2);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn our_client_sees_the_real_screen_at_the_displays_size() {
+    limit(async {
+        // The real screen, with input only counted: a test must never type or click on this
+        // machine (CLAUDE.md).
+        let server = match try_spawn_server(|c| {
+            c.display = DisplaySource::Screen;
+            c.inject_input = false;
+        })
+        .await
+        {
+            Ok(server) => server,
+            Err(error) => match error.downcast_ref::<CaptureError>() {
+                Some(capture) if capture.is_unavailable_here() || *capture == CaptureError::AccessDenied => {
+                    eprintln!("SKIPPED: the screen cannot be captured here: {capture}");
+                    return;
+                }
+                _ => panic!("the server did not start: {error:#}"),
+            },
+        };
+        let display = rmstsc_server::primary_display().expect("the display the server captures");
+        // The client asks for 800x600; the server keeps the display's resolution (decision 5).
+        let mut c = start_client(&target(server.addr, "user", "pass", server.sha256), Limits::default());
+        wait_for(&mut c.rx, |e| matches!(e, SessionEvent::Connected)).await;
+        let started = Instant::now();
+        // The whole picture arrives in many tiles; wait until what has come is not one colour.
+        loop {
+            wait_for(&mut c.rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+            let Some((width, height, varied)) = c.framebuffer.take_dirty(|s| {
+                let first = s.pixels[0];
+                (s.width, s.height, s.pixels.iter().any(|p| *p != first))
+            }) else {
+                continue;
+            };
+            assert_eq!(
+                (u32::from(width), u32::from(height)),
+                (display.width, display.height),
+                "the client's desktop is the display's size"
+            );
+            if varied {
+                println!("a {width}x{height} picture with content after {:?}", started.elapsed());
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(30), "the picture stayed a single colour");
+        }
+        // The picture keeps coming: wait for one more frame (the clock, the cursor's blink, this
+        // terminal) for a while, but do not require one: a still screen sends nothing.
+        let more = timeout(Duration::from_secs(3), wait_for(&mut c.rx, |e| matches!(e, SessionEvent::FrameReady))).await.is_ok();
+        println!("another frame within 3 s: {more}");
+        assert_eq!(ServerStats::get(&server.stats.sessions_started), 1);
+        c.close.cancel();
+        assert_eq!(c.task.await.unwrap(), StopReason::UserClosed);
     })
     .await;
 }

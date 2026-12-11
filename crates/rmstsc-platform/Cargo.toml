@@ -41,6 +41,15 @@ windows = { workspace = true, features = [
     "Win32_System_Console",
     "Win32_Storage_FileSystem",
     "Win32_Security",
+    # Screen capture (`capture`): DXGI Desktop Duplication on a Direct3D 11 device, the session
+    # and window-station checks, and per-monitor DPI awareness.
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_HiDpi",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_StationsAndDesktops",
 ] }
 
 [target.'cfg(windows)'.dev-dependencies]

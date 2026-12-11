@@ -1,13 +1,11 @@
-//! The server's connection hooks (logon outcomes, session start and end) and its input handler.
+//! The server's connection hooks: logon outcomes, session start and end.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ironrdp_server::{
-    ConnectionHandler, ConnectionInfo, KeyboardEvent, MouseEvent, PostConnectionAction, RdpServerInputHandler,
-    ServerError,
-};
+use ironrdp_server::{ConnectionHandler, ConnectionInfo, PostConnectionAction, ServerError};
+use rmstsc_platform::inject::Injector;
 use tracing::info;
 
 use crate::stats::ServerStats;
@@ -16,6 +14,8 @@ use crate::throttle::LogonThrottle;
 pub(crate) struct Hooks {
     pub throttle: Arc<Mutex<LogonThrottle>>,
     pub stats: Arc<ServerStats>,
+    /// Keys and buttons a client held are released when it goes or another takes its place.
+    pub injector: Option<Arc<Mutex<Injector>>>,
 }
 
 impl ConnectionHandler for Hooks {
@@ -39,6 +39,8 @@ impl ConnectionHandler for Hooks {
             throttle.succeeded(peer.ip());
         }
         info!(peer = ?info.peer_addr, resumed = info.auto_reconnect, "session started");
+        // A client that replaced another starts with nothing held.
+        crate::input::release_all(self.injector.as_ref());
     }
 
     fn on_disconnected(&mut self, peer: SocketAddr, duration: Duration, _error: Option<&ServerError>) -> PostConnectionAction {
@@ -49,21 +51,7 @@ impl ConnectionHandler for Hooks {
             mouse_events = ServerStats::get(&self.stats.mouse_events),
             "connection ended"
         );
+        crate::input::release_all(self.injector.as_ref());
         PostConnectionAction::Continue
-    }
-}
-
-/// Counts input; never looks at what was typed or where the pointer went (task 2 injects it).
-pub(crate) struct InputCounter {
-    pub stats: Arc<ServerStats>,
-}
-
-impl RdpServerInputHandler for InputCounter {
-    fn keyboard(&mut self, _event: KeyboardEvent) {
-        ServerStats::bump(&self.stats.keyboard_events);
-    }
-
-    fn mouse(&mut self, _event: MouseEvent) {
-        ServerStats::bump(&self.stats.mouse_events);
     }
 }

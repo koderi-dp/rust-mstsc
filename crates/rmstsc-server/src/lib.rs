@@ -1,6 +1,8 @@
-//! A standalone RDP server built on `ironrdp-server` (plan 5). Task 1: TLS with CredSSP, a kept
+//! A standalone RDP server built on `ironrdp-server` (plan 5): TLS with CredSSP, a kept
 //! self-signed certificate, the logon rule, the address filter, slowed-down failed logons and the
-//! reconnect cookie, with a moving test pattern in place of the screen.
+//! reconnect cookie (task 1); the primary screen sent as bitmap updates, the pointer as pointer
+//! updates, and the client's input injected (task 2). A moving test pattern can stand in for the
+//! screen.
 //!
 //! [`Server`] is not `Send` (IronRDP's server is not): run it on a current-thread runtime.
 
@@ -8,8 +10,11 @@ pub mod address;
 mod auth;
 mod certificate;
 mod hooks;
+pub mod input;
 mod listen;
 pub mod pattern;
+pub mod pointer;
+pub mod screen;
 mod stats;
 pub mod throttle;
 
@@ -25,11 +30,21 @@ pub use address::AddressPolicy;
 pub use auth::Authentication;
 pub use certificate::{default_data_dir, format_sha256};
 pub use ironrdp_server::Credentials;
+pub use rmstsc_platform::capture::{CaptureError, OutputInfo, primary_output as primary_display};
 pub use stats::ServerStats;
 pub use throttle::ThrottlePolicy;
 
 /// The port the server listens on by default: 3389 belongs to Windows' own Remote Desktop service.
 pub const DEFAULT_PORT: u16 = 3390;
+
+/// What the server shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisplaySource {
+    /// The primary display of the session the server runs in.
+    Screen,
+    /// A moving test pattern of this size; input is counted, never injected.
+    TestPattern { width: u16, height: u16 },
+}
 
 /// Everything the server is started with.
 #[derive(Clone, Debug)]
@@ -41,16 +56,18 @@ pub struct ServerConfig {
     /// Where the certificate is kept.
     pub data_dir: PathBuf,
     pub authentication: Authentication,
-    /// The test pattern's size.
-    pub desktop_width: u16,
-    pub desktop_height: u16,
+    /// The screen, or the test pattern.
+    pub display: DisplaySource,
+    /// With [`DisplaySource::Screen`]: put the client's keys and mouse into this machine's input.
+    /// Off, input is only counted (for tests).
+    pub inject_input: bool,
     /// How repeated failed logons from one address are slowed down.
     pub throttle: ThrottlePolicy,
 }
 
 impl ServerConfig {
     /// Both wildcard addresses (IPv4 and IPv6) on `port`, private networks only, Windows accounts
-    /// restricted to the current user, a 1280x720 pattern.
+    /// restricted to the current user, the screen with input injected.
     pub fn new(port: u16, data_dir: PathBuf) -> Self {
         Self {
             listen: vec![
@@ -60,9 +77,49 @@ impl ServerConfig {
             address_policy: AddressPolicy::PrivateNetworks,
             data_dir,
             authentication: Authentication::WindowsCurrentUser,
-            desktop_width: 1280,
-            desktop_height: 720,
+            display: DisplaySource::Screen,
+            inject_input: true,
             throttle: ThrottlePolicy::default(),
+        }
+    }
+}
+
+/// The display the configuration chose (the builder takes one concrete type).
+enum AnyDisplay {
+    Screen(screen::ScreenDisplay),
+    Pattern(pattern::PatternDisplay),
+}
+
+#[async_trait::async_trait]
+impl ironrdp_server::RdpServerDisplay for AnyDisplay {
+    async fn size(&mut self) -> ironrdp_server::DesktopSize {
+        match self {
+            Self::Screen(d) => d.size().await,
+            Self::Pattern(d) => d.size().await,
+        }
+    }
+
+    async fn updates(
+        &mut self,
+        ctx: ironrdp_server::DisplayContext,
+    ) -> ironrdp_server::ServerResult<Box<dyn ironrdp_server::RdpServerDisplayUpdates>> {
+        match self {
+            Self::Screen(d) => d.updates(ctx).await,
+            Self::Pattern(d) => d.updates(ctx).await,
+        }
+    }
+
+    fn request_redraw(&mut self, area: ironrdp_pdu::geometry::InclusiveRectangle) {
+        match self {
+            Self::Screen(d) => d.request_redraw(area),
+            Self::Pattern(d) => d.request_redraw(area),
+        }
+    }
+
+    async fn offers_display_control(&mut self) -> bool {
+        match self {
+            Self::Screen(d) => d.offers_display_control().await,
+            Self::Pattern(d) => d.offers_display_control().await,
         }
     }
 }
@@ -87,6 +144,14 @@ impl Server {
             anyhow::bail!("checking Windows accounts is possible on Windows only; this server cannot run here");
         }
         anyhow::ensure!(!config.listen.is_empty(), "no address to listen on");
+
+        // Fail at once, with the reason, if the screen cannot be captured here; this capture is
+        // dropped at once (each session starts its own).
+        if config.display == DisplaySource::Screen {
+            let probe = rmstsc_platform::capture::Duplication::open()
+                .map_err(|e| anyhow::Error::new(e).context("cannot capture the screen"))?;
+            drop(probe);
+        }
 
         let identity = certificate::load_or_create(&config.data_dir)?;
 
@@ -121,14 +186,34 @@ impl Server {
             }
         };
 
+        let echo = Arc::new(Mutex::new(input::PointerEcho::default()));
+        let injector = match config.display {
+            DisplaySource::Screen if config.inject_input => {
+                let output = rmstsc_platform::capture::primary_output().context("cannot find the display")?;
+                let injector = rmstsc_platform::inject::Injector::new(rmstsc_platform::inject::ScreenMap::from_output(&output))
+                    .context("cannot inject input")?;
+                Some(Arc::new(Mutex::new(injector)))
+            }
+            DisplaySource::Screen | DisplaySource::TestPattern { .. } => None,
+        };
+        let display = match config.display {
+            DisplaySource::Screen => AnyDisplay::Screen(screen::ScreenDisplay::new(Arc::new(screen::ScreenShared {
+                redraw: std::sync::atomic::AtomicBool::new(false),
+                echo: echo.clone(),
+                injector: injector.clone(),
+                last_size: Mutex::new(ironrdp_server::DesktopSize { width: 1024, height: 768 }),
+            }))),
+            DisplaySource::TestPattern { width, height } => AnyDisplay::Pattern(pattern::PatternDisplay::new(width, height)),
+        };
+
         let mut rdp = RdpServer::builder()
             .with_addr(local_addrs[0])
             .with_hybrid(identity.acceptor, identity.public_key)
-            .with_input_handler(hooks::InputCounter { stats: stats.clone() })
-            .with_display_handler(pattern::PatternDisplay::new(config.desktop_width, config.desktop_height))
+            .with_input_handler(input::InputHandler { stats: stats.clone(), injector: injector.clone(), echo, failing: false })
+            .with_display_handler(display)
             .with_cliprdr_factory(None)
             .with_sound_factory(None)
-            .with_connection_handler(Some(Box::new(hooks::Hooks { throttle: throttle.clone(), stats: stats.clone() })))
+            .with_connection_handler(Some(Box::new(hooks::Hooks { throttle: throttle.clone(), stats: stats.clone(), injector })))
             // One session at a time. A client that authenticates while a session is live replaces
             // it: since only the allowed user can authenticate, that is the same user coming back
             // (typically reconnecting after a dropped link that the old session has not noticed

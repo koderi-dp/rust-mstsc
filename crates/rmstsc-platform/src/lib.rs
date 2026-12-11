@@ -4,6 +4,7 @@
 //! window never calls an OS API itself.
 
 mod accent;
+pub mod capture;
 mod certificates;
 mod clipboard;
 pub mod console;
@@ -11,6 +12,7 @@ mod credentials;
 mod system_keys;
 mod fallback;
 mod gpu_share;
+pub mod inject;
 mod link;
 pub mod logon;
 mod ui_font;

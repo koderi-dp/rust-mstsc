@@ -1,4 +1,5 @@
-//! `rmstsc-server`: shares this session's desktop over RDP (for now a moving test pattern).
+//! `rmstsc-server`: shares this session's desktop over RDP: the primary screen, with the client's
+//! keys and mouse put into this machine's input. `--test-pattern` shows a moving pattern instead.
 //!
 //! There is deliberately no option that takes a password, and no general log-level option (the
 //! debug output of the authentication crates is not audited for secrets).
@@ -8,7 +9,7 @@ use std::path::PathBuf;
 
 use anyhow::Context as _;
 use clap::Parser as _;
-use rmstsc_server::{AddressPolicy, DEFAULT_PORT, Server, ServerConfig};
+use rmstsc_server::{AddressPolicy, CaptureError, DEFAULT_PORT, DisplaySource, Server, ServerConfig};
 use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::prelude::*;
 
@@ -30,11 +31,14 @@ struct Args {
     /// Where the server's certificate is kept. Default: %LOCALAPPDATA%\rmstsc-server.
     #[arg(long, value_name = "DIR")]
     data_dir: Option<PathBuf>,
+    /// Show a moving test pattern instead of the screen; input is then counted, not injected.
+    #[arg(long)]
+    test_pattern: bool,
     /// Width of the test pattern.
-    #[arg(long, default_value_t = 1280, value_parser = clap::value_parser!(u16).range(200..=8192))]
+    #[arg(long, default_value_t = 1280, requires = "test_pattern", value_parser = clap::value_parser!(u16).range(200..=8192))]
     width: u16,
     /// Height of the test pattern.
-    #[arg(long, default_value_t = 720, value_parser = clap::value_parser!(u16).range(200..=8192))]
+    #[arg(long, default_value_t = 720, requires = "test_pattern", value_parser = clap::value_parser!(u16).range(200..=8192))]
     height: u16,
 }
 
@@ -56,12 +60,22 @@ fn main() -> anyhow::Result<()> {
     if args.allow_any_address {
         config.address_policy = AddressPolicy::Any;
     }
-    config.desktop_width = args.width;
-    config.desktop_height = args.height;
+    if args.test_pattern {
+        config.display = DisplaySource::TestPattern { width: args.width, height: args.height };
+    }
 
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     runtime.block_on(async move {
-        let server = Server::bind(config).await?;
+        let server = match Server::bind(config).await {
+            Ok(server) => server,
+            Err(error) => {
+                if let Some(capture) = error.downcast_ref::<CaptureError>() {
+                    eprintln!("The screen cannot be shared: {capture}.");
+                    eprintln!("(--test-pattern starts the server with a test pattern instead.)");
+                }
+                return Err(error);
+            }
+        };
         let fingerprint = rmstsc_server::format_sha256(&server.certificate_sha256());
         let made = if server.certificate_created() { "made now" } else { "kept from an earlier run" };
         println!("Certificate ({made}): {}", server.certificate_path().display());
@@ -76,6 +90,11 @@ fn main() -> anyhow::Result<()> {
             println!("Only clients on this machine and private networks may connect (see --allow-any-address).");
         }
         println!("Only this Windows account can log on: {}", current_account());
+        if args.test_pattern {
+            println!("Showing a test pattern; input from the client is not used.");
+        } else {
+            println!("Sharing the primary screen; the client's keys and mouse act on this machine.");
+        }
         tokio::select! {
             result = server.run() => result,
             result = tokio::signal::ctrl_c() => {
