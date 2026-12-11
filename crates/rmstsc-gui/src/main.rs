@@ -87,6 +87,13 @@ pub struct Args {
     /// Experimental.
     #[arg(long)]
     gpu_compose: bool,
+    /// Experimental: smooth areas the host has sent only in coarse quality, until the final
+    /// picture arrives
+    #[arg(long, requires = "gpu_compose")]
+    smooth_coarse: bool,
+    /// Diagnostic: tint the areas --smooth-coarse smooths
+    #[arg(long, requires = "smooth_coarse")]
+    smooth_debug: bool,
     /// Diagnostic: write the picture being shown to PNG files in DIR at the times given by
     /// --dump-at, then exit
     #[arg(long, value_name = "DIR")]
@@ -120,6 +127,11 @@ impl From<Scale> for ScaleMode {
             Scale::Native => ScaleMode::Native,
         }
     }
+}
+
+/// The compositor's smoothing for `--smooth-coarse` and `--smooth-debug`.
+fn smoothing(args: &Args) -> Option<rmstsc_render::compositor::Smoothing> {
+    args.smooth_coarse.then(|| rmstsc_render::compositor::Smoothing { debug: args.smooth_debug, ..Default::default() })
 }
 
 /// Same exit codes as the headless client (docs/reference.md).
@@ -157,6 +169,7 @@ fn main() -> ExitCode {
     // low-level keyboard hooks reliably, so the system-key capture would miss the Windows key and
     // Alt+Tab. mstsc registers raw input for the mouse only.
     event_loop.listen_device_events(winit::event_loop::DeviceEvents::Never);
+    let smoothing = smoothing(&args);
     let settings = app::Settings {
         host: args.host,
         port: args.port,
@@ -174,6 +187,7 @@ fn main() -> ExitCode {
         h264: args.h264,
         decode: if args.gpu_decode { rmstsc_session::H264Decode::Gpu } else { rmstsc_session::H264Decode::Cpu },
         gpu_compose: args.gpu_compose,
+        smoothing,
         env_password,
         dump: args.dump_frames.map(|dir| dump::DumpPlan::new(dir, &args.dump_at)),
         remote_keys: args.remote_keys.map(remote_keys::RemoteKeys::new),
@@ -245,6 +259,32 @@ mod tests {
         assert!(!args.h264 && !args.gpu_decode);
         let all = Args::try_parse_from(["rmstsc-gui", "--gpu-compose", "--h264", "--gpu-decode"]).unwrap();
         assert!(all.gpu_compose && all.h264 && all.gpu_decode);
+    }
+
+    #[test]
+    fn smooth_coarse_is_off_by_default_and_needs_gpu_compose() {
+        use rmstsc_render::compositor::Smoothing;
+
+        let args = Args::try_parse_from(["rmstsc-gui"]).unwrap();
+        assert!(!args.smooth_coarse && !args.smooth_debug);
+        assert_eq!(super::smoothing(&args), None);
+        let error = Args::try_parse_from(["rmstsc-gui", "--smooth-coarse"]).unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+        assert!(error.to_string().contains("--gpu-compose"), "{error}");
+        let args = Args::try_parse_from(["rmstsc-gui", "--gpu-compose", "--smooth-coarse"]).unwrap();
+        assert!(args.smooth_coarse && !args.smooth_debug);
+        assert_eq!(super::smoothing(&args), Some(Smoothing { threshold: 36, debug: false }));
+    }
+
+    #[test]
+    fn smooth_debug_needs_smooth_coarse() {
+        use rmstsc_render::compositor::Smoothing;
+
+        let error = Args::try_parse_from(["rmstsc-gui", "--gpu-compose", "--smooth-debug"]).unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+        assert!(error.to_string().contains("--smooth-coarse"), "{error}");
+        let args = Args::try_parse_from(["rmstsc-gui", "--gpu-compose", "--smooth-coarse", "--smooth-debug"]).unwrap();
+        assert_eq!(super::smoothing(&args), Some(Smoothing { threshold: 36, debug: true }));
     }
 
     #[test]

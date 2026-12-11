@@ -254,3 +254,77 @@ fn fs_present(in: VertexOut) -> @location(0) vec4<f32> {
     let source_at = at * in.info.zw / in.params.zw;
     return textureLoad(source_texture, source_at, 0);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Smoothing of coarse areas (`Compositor::set_smoothing`), applied on the way into the output; the
+// surfaces keep their pixels. Two passes: horizontal from the surface into the surface's
+// `filtered` texture, then vertical from that into the output through the mapping. Both bind the
+// pass's input as `source_texture` and the surface's coarse mask (R8, 1 where the latest picture
+// was coarse) as `mask_texture`.
+//
+// A pixel is filtered in a pass when the mask is set at it and at the four pixels on either side
+// along the pass, all inside the surface: so its eight taps (-4 to +3) never leave the masked area,
+// and a masked area keeps a four-pixel border unfiltered in each direction. Each colour channel of
+// a filtered pixel becomes the mean of the eight taps, rounded ((sum + 4) >> 3), when their range
+// (largest minus smallest) is below SMOOTH_THRESHOLD, and keeps its value otherwise; alpha keeps
+// its value. All in integers on the 8-bit values, so every GPU gives the same bytes.
+
+override SMOOTH_THRESHOLD: i32 = 36;
+override SMOOTH_DEBUG: bool = false;
+
+@group(0) @binding(4) var mask_texture: texture_2d<f32>;
+
+fn masked(at: vec2<i32>) -> bool {
+    return textureLoad(mask_texture, at, 0).r > 0.5;
+}
+
+/// The pass along `step` at `at`, reading `source_texture` and `mask_texture` within `size`.
+fn smoothed(at: vec2<i32>, step: vec2<i32>, size: vec2<i32>) -> vec4<f32> {
+    let centre = textureLoad(source_texture, at, 0);
+    let first = at - 4 * step;
+    let last = at + 4 * step;
+    if any(first < vec2<i32>(0)) || any(last >= size) {
+        return centre;
+    }
+    for (var k = -4; k <= 4; k++) {
+        if !masked(at + k * step) {
+            return centre;
+        }
+    }
+    var low = vec3<i32>(255);
+    var high = vec3<i32>(0);
+    var sum = vec3<i32>(0);
+    for (var i = -4; i <= 3; i++) {
+        let tap = textureLoad(source_texture, at + i * step, 0);
+        let value = vec3<i32>(byte(tap.r), byte(tap.g), byte(tap.b));
+        low = min(low, value);
+        high = max(high, value);
+        sum += value;
+    }
+    let mean = (sum + vec3<i32>(4)) >> vec3<u32>(3u);
+    let kept = vec3<i32>(byte(centre.r), byte(centre.g), byte(centre.b));
+    let out = select(kept, mean, high - low < vec3<i32>(SMOOTH_THRESHOLD));
+    return vec4<f32>(to_unorm(out.x), to_unorm(out.y), to_unorm(out.z), centre.a);
+}
+
+// Horizontal pass, in surface pixels: info.zw is the surface's size.
+@fragment
+fn fs_smooth_first(in: VertexOut) -> @location(0) vec4<f32> {
+    return smoothed(vec2<i32>(pixel(in.position)), vec2<i32>(1, 0), vec2<i32>(in.info.zw));
+}
+
+// Vertical pass into the output, with the mapping of `fs_present`. With SMOOTH_DEBUG masked
+// pixels are tinted: red halfway to full, green and blue halved.
+@fragment
+fn fs_smooth_second(in: VertexOut) -> @location(0) vec4<f32> {
+    let at = pixel(in.position) - in.params.xy;
+    let source_at = vec2<i32>(at * in.info.zw / in.params.zw);
+    let colour = smoothed(source_at, vec2<i32>(0, 1), vec2<i32>(in.info.zw));
+    if SMOOTH_DEBUG && masked(source_at) {
+        let r = (byte(colour.r) + 256) >> 1u;
+        let g = byte(colour.g) >> 1u;
+        let b = byte(colour.b) >> 1u;
+        return vec4<f32>(to_unorm(r), to_unorm(g), to_unorm(b), colour.a);
+    }
+    return colour;
+}

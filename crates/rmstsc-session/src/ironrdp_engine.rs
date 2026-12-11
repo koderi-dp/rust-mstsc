@@ -1079,7 +1079,7 @@ mod tests {
         fn surface_to_cache(&mut self, _: u16, _: crate::graphics::Rect, _: u16) {}
         fn cache_to_surface(&mut self, _: u16, _: u16, _: &[crate::graphics::Point]) {}
         fn evict(&mut self, _: u16) {}
-        fn avc420(&mut self, _: u16, _: crate::graphics::Picture<'_>, _: &[crate::graphics::Rect]) {}
+        fn avc420(&mut self, _: u16, _: crate::graphics::Picture<'_>, _: &[crate::graphics::Region]) {}
         fn avc420_at(&mut self, _: u16, _: crate::graphics::Picture<'_>, _: crate::graphics::Rect) {}
         fn avc444(&mut self, _: u16, _: crate::graphics::Avc444Variant, _: Option<crate::graphics::Avc444View<'_>>, _: Option<crate::graphics::Avc444View<'_>>) {}
         fn start_frame(&mut self) {}

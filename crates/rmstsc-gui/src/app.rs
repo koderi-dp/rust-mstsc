@@ -59,6 +59,8 @@ pub struct Settings {
     pub decode: rmstsc_session::H264Decode,
     /// Compose the desktop on the GPU (off by default; experimental).
     pub gpu_compose: bool,
+    /// With `gpu_compose`: smooth coarse H.264 areas until their final picture (`--smooth-coarse`).
+    pub smoothing: Option<rmstsc_render::compositor::Smoothing>,
     pub env_password: Option<Secret>,
     /// `--dump-frames`: write the shown picture to files at these times, then close and exit.
     pub dump: Option<crate::dump::DumpPlan>,
@@ -304,7 +306,7 @@ impl App {
         let composed = s.gpu_compose.then(crate::compose::ComposedOutput::default);
         let graphics = composed.as_ref().zip(self.gpu.as_ref()).map(|(output, gpu)| {
             let (device, queue) = gpu.device_and_queue();
-            crate::compose::sink_factory(device, queue, output.clone(), gpu.gpu_pictures())
+            crate::compose::sink_factory(device, queue, output.clone(), gpu.gpu_pictures(), s.smoothing)
         });
         let composed = composed.filter(|_| graphics.is_some());
         self.composed_shown = crate::compose::Shown::default();

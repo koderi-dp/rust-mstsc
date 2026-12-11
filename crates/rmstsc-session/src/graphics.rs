@@ -32,6 +32,25 @@ pub struct Rect {
     pub bottom: u16,
 }
 
+/// The quantization and quality the host gave an H.264 region (`quantQualityVals`, MS-RDPEGFX
+/// 2.2.4.4.2). A host refining an area sends it first at a lower quality and later at 100.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Quality {
+    /// The quantization parameter, 0 to 51.
+    pub qp: u8,
+    pub progressive: bool,
+    /// 0 to 100; 100 is the final picture.
+    pub quality: u8,
+}
+
+/// A region rectangle of an H.264 view as the server sent it, with its quality; `None` when the
+/// server sent fewer quality values than rectangles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Region {
+    pub rect: Rect,
+    pub quality: Option<Quality>,
+}
+
 /// A pixel position.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Point {
@@ -183,11 +202,12 @@ impl Picture<'_> {
     }
 }
 
-/// One view of an AVC444 update: its picture and its region rectangles as the server sent them.
+/// One view of an AVC444 update: its picture and its region rectangles as the server sent them,
+/// with their qualities.
 #[derive(Clone, Copy, Debug)]
 pub struct Avc444View<'a> {
     pub picture: Picture<'a>,
-    pub regions: &'a [Rect],
+    pub regions: &'a [Region],
 }
 
 /// Composes the graphics pipeline's surfaces into the desktop picture.
@@ -256,8 +276,9 @@ pub trait GraphicsSink: Send {
 
     /// An AVC420 update with region rectangles: each region, clipped to the surface and to the
     /// picture (an empty one is skipped), converted to RGB from the same coordinates of the picture
-    /// with the BT.709 full-range transform of MS-RDPEGFX 3.3.8.3.1.
-    fn avc420(&mut self, surface: u16, picture: Picture<'_>, regions: &[Rect]);
+    /// with the BT.709 full-range transform of MS-RDPEGFX 3.3.8.3.1. Each region comes with its
+    /// quality, which IronRDP's compositor does not use.
+    fn avc420(&mut self, surface: u16, picture: Picture<'_>, regions: &[Region]);
 
     /// An AVC420 update without region rectangles: `dest`, clipped to the surface, converted from
     /// the picture's top left corner (surface pixel (x, y) from picture pixel (x - dest.left,

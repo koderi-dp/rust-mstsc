@@ -388,6 +388,11 @@ fn assert_same(got: &[u8], want: &[u8], width: usize, context: &str) {
 
 /// Runs a random session of `seed` through both pipelines, comparing after every frame.
 fn check_equal(gpu: &Gpu, seed: u64) {
+    check_equal_with(gpu, seed, None);
+}
+
+/// [`check_equal`] with the sink's smoothing set; the random sessions send only final qualities.
+fn check_equal_with(gpu: &Gpu, seed: u64, smoothing: Option<rmstsc_render::compositor::Smoothing>) {
     let mut rng = Rng::new(seed);
     let mut reference = Reference {
         client: GraphicsPipelineClient::new(Box::new(Nothing), Some(Box::new(PlanesDecoder))),
@@ -395,7 +400,8 @@ fn check_equal(gpu: &Gpu, seed: u64) {
         pixels: Vec::new(),
     };
     let output = ComposedOutput::default();
-    let sink = GpuSink::new(&gpu.device, &gpu.queue, output.clone(), false);
+    let mut sink = GpuSink::new(&gpu.device, &gpu.queue, output.clone(), false);
+    sink.set_smoothing(smoothing);
     let mut composed = GraphicsPipelineClient::new(rmstsc_session::test_support::graphics_handler(Box::new(sink)), Some(Box::new(PlanesDecoder)))
         .with_external_composition();
     reference.client.start(0).unwrap();
@@ -454,6 +460,79 @@ fn the_gpu_composes_exactly_what_ironrdps_compositor_composes() {
     let Some((_turn, gpu)) = gpu("the_gpu_composes_exactly_what_ironrdps_compositor_composes") else { return };
     for seed in 1..=6 {
         check_equal(gpu, seed);
+    }
+}
+
+#[test]
+fn with_smoothing_on_final_pictures_compose_exactly_as_ironrdp() {
+    let Some((_turn, gpu)) = gpu("with_smoothing_on_final_pictures_compose_exactly_as_ironrdp") else { return };
+    for seed in 7..=8 {
+        check_equal_with(gpu, seed, Some(rmstsc_render::compositor::Smoothing::default()));
+    }
+}
+
+/// Coarse AVC420 regions through IronRDP's pipeline and the adapter: with smoothing the output
+/// differs from IronRDP's where the picture is coarse, and equals it once the final picture came.
+#[test]
+fn coarse_regions_are_smoothed_until_the_final_picture() {
+    let Some((_turn, gpu)) = gpu("coarse_regions_are_smoothed_until_the_final_picture") else { return };
+    let (w, h) = (64u16, 48u16);
+    let mut reference = Reference {
+        client: GraphicsPipelineClient::new(Box::new(Nothing), Some(Box::new(SmoothDecoder))),
+        width: 0,
+        pixels: Vec::new(),
+    };
+    let output = ComposedOutput::default();
+    let mut sink = GpuSink::new(&gpu.device, &gpu.queue, output.clone(), false);
+    sink.set_smoothing(Some(rmstsc_render::compositor::Smoothing::default()));
+    let mut composed = GraphicsPipelineClient::new(rmstsc_session::test_support::graphics_handler(Box::new(sink)), Some(Box::new(SmoothDecoder)))
+        .with_external_composition();
+    reference.client.start(0).unwrap();
+    composed.start(0).unwrap();
+    let setup = [confirm(), reset(w, h), create(1, w, h), map(1, 0, 0)];
+    reference.send(&setup);
+    send(&mut composed, &setup);
+    let mut shown = Shown::default();
+    let mut texture = None;
+    for (id, quality) in [(1u32, 44u8), (2, 86), (3, 100)] {
+        let region = Avc420Region { left: 0, top: 0, right: w, bottom: h, quantization_parameter: 22, quality };
+        let pdu = wire(1, Codec1Type::Avc420, r(0, 0, w, h), encode_avc420_bitmap_stream(&[region], &h264_data(9, w, h)));
+        let pdus = frame(id, vec![pdu]);
+        reference.send(&pdus);
+        send(&mut composed, &pdus);
+        if let Some(new) = output.take_news(&mut shown).show {
+            texture = Some(new);
+        }
+        let got = read_texture(gpu, texture.as_ref().unwrap());
+        let differing = got.as_chunks::<4>().0.iter().zip(reference.pixels.as_chunks::<4>().0).filter(|(a, b)| a[..3] != b[..3]).count();
+        if quality < 100 {
+            assert!(differing > 100, "quality {quality}: smoothed ({differing} pixels differ)");
+        } else {
+            assert_eq!(differing, 0, "the final picture is shown as IronRDP shows it");
+        }
+    }
+}
+
+/// A decoder returning gentle gradients with a little noise (the content smoothing averages).
+struct SmoothDecoder;
+
+impl H264Decoder for SmoothDecoder {
+    fn decode(&mut self, data: &[u8]) -> DecoderResult<DecodedFrame> {
+        Ok(H264Decoder::decode_yuv420(self, data)?.to_rgba())
+    }
+    fn decode_yuv420(&mut self, data: &[u8]) -> DecoderResult<Yuv420Frame> {
+        let [seed, w0, w1, h0, h1] = data else { return Err(DecoderError::msg("not test data")) };
+        let (width, height) = (u16::from_le_bytes([*w0, *w1]), u16::from_le_bytes([*h0, *h1]));
+        let mut rng = Rng::new(u64::from(*seed));
+        let (w, h) = (usize::from(width), usize::from(height));
+        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        let y = (0..w * h).map(|i| (60 + (i % w) + (i / w) + rng.below(6) as usize) as u8).collect();
+        let chroma = |rng: &mut Rng| -> Vec<u8> { (0..cw * ch).map(|_| 126 + rng.below(5) as u8).collect() };
+        let (u, v) = (chroma(&mut rng), chroma(&mut rng));
+        Yuv420Frame::new(width, height, y, w, u, v, cw)
+    }
+    fn supports_yuv420(&self) -> bool {
+        true
     }
 }
 

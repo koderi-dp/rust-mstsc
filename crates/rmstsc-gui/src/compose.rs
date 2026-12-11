@@ -28,6 +28,13 @@
 //! (`on_submitted_work_done`), since the decoder writes the next picture into a texture as soon as
 //! nothing holds it.
 //!
+//! # Smoothing of coarse areas
+//!
+//! With `--smooth-coarse` the compositor smooths the areas whose latest H.264 picture had a
+//! quality below 100 ([`gpu::Smoothing`]); a region without a quality value counts as final. With
+//! `--log-graphics` the sink logs once a second under `rmstsc_frames` how many pixels are masked,
+//! how many coarse pixels arrived and how many output pixels went through the filter.
+//!
 //! # Failures
 //!
 //! A command the compositor refuses (unknown surface, short data) changes nothing and is logged at
@@ -38,10 +45,12 @@
 //! connection starts again with a new compositor.
 
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
 use rmstsc_platform::{ImportedNv12, Nv12Importer};
-use rmstsc_render::compositor::{self as gpu, Compositor, CompositorError, YuvPlanes};
-use rmstsc_session::graphics::{AdapterLuid, Avc444Variant, Avc444View, Color, GpuPicture, GraphicsSink, Picture, Point, Rect, YuvPicture};
+use rmstsc_render::compositor::{self as gpu, Compositor, CompositorError, SmoothingStats, YuvPlanes};
+use rmstsc_session::frame_stats::{EverySecond, FRAMES_TARGET};
+use rmstsc_session::graphics::{AdapterLuid, Avc444Variant, Avc444View, Color, GpuPicture, GraphicsSink, Picture, Point, Rect, Region, YuvPicture};
 use rmstsc_session::GraphicsSinkFactory;
 
 #[derive(Default)]
@@ -115,10 +124,20 @@ impl ComposedOutput {
 
 /// A factory for the session: each connection gets a sink with a new compositor on `device`. With
 /// `gpu_pictures`, the adapter of a device that can import them, the sinks take pictures that stay
-/// on the GPU.
-pub fn sink_factory(device: wgpu::Device, queue: wgpu::Queue, output: ComposedOutput, gpu_pictures: Option<AdapterLuid>) -> GraphicsSinkFactory {
+/// on the GPU. With `smoothing`, the compositors smooth coarse areas.
+pub fn sink_factory(
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    output: ComposedOutput,
+    gpu_pictures: Option<AdapterLuid>,
+    smoothing: Option<gpu::Smoothing>,
+) -> GraphicsSinkFactory {
     let imports = gpu_pictures.is_some();
-    let factory = GraphicsSinkFactory::new(move || Box::new(GpuSink::new(&device, &queue, output.clone(), imports)));
+    let factory = GraphicsSinkFactory::new(move || {
+        let mut sink = GpuSink::new(&device, &queue, output.clone(), imports);
+        sink.set_smoothing(smoothing);
+        Box::new(sink)
+    });
     match gpu_pictures {
         Some(adapter) => factory.with_gpu_pictures(adapter),
         None => factory,
@@ -161,6 +180,11 @@ fn rect(r: Rect) -> gpu::Rect {
 
 fn rects(rs: &[Rect]) -> Vec<gpu::Rect> {
     rs.iter().copied().map(rect).collect()
+}
+
+/// A region for the compositor; without a quality value, as final.
+fn regions(rs: &[Region]) -> Vec<gpu::Region> {
+    rs.iter().map(|r| gpu::Region { rect: rect(r.rect), quality: r.quality.map_or(gpu::FINAL_QUALITY, |q| q.quality) }).collect()
 }
 
 fn points(ps: &[Point]) -> Vec<gpu::Point> {
@@ -230,6 +254,23 @@ pub struct GpuSink {
     main: Planes,
     aux: Planes,
     gpu: GpuPictures,
+    /// With smoothing on: the summary logged once a second (frames counted), and the statistics
+    /// at the last summary.
+    smoothing_log: Option<(EverySecond<u64>, SmoothingStats)>,
+}
+
+/// The smoothing summary of `window`: the counts since `last`.
+fn log_smoothing(now: &SmoothingStats, last: &SmoothingStats, frames: u64, window: std::time::Duration) {
+    tracing::debug!(
+        target: FRAMES_TARGET,
+        window_ms = window.as_millis(),
+        frames,
+        masked_pixels = now.masked_pixels,
+        coarse_pixels = now.coarse_pixels - last.coarse_pixels,
+        smoothed_pixels = now.smoothed_pixels - last.smoothed_pixels,
+        smooth_cpu_us = (now.cpu_time - last.cpu_time).as_micros(),
+        "Smoothing"
+    );
 }
 
 impl GpuSink {
@@ -246,7 +287,14 @@ impl GpuSink {
             main: Planes::default(),
             aux: Planes::default(),
             gpu: GpuPictures::new(device, queue, imports),
+            smoothing_log: None,
         }
+    }
+
+    /// Smoothing of coarse areas, on with settings or off (the default).
+    pub fn set_smoothing(&mut self, smoothing: Option<gpu::Smoothing>) {
+        self.compositor.set_smoothing(smoothing);
+        self.smoothing_log = smoothing.map(|_| (EverySecond::new(), self.compositor.smoothing_stats()));
     }
 
     /// Runs `command` inside wgpu error scopes; a refused command is logged, a GPU error stops
@@ -343,11 +391,11 @@ impl GraphicsSink for GpuSink {
         });
     }
 
-    fn avc420(&mut self, surface: u16, picture: Picture<'_>, regions: &[Rect]) {
+    fn avc420(&mut self, surface: u16, picture: Picture<'_>, rs: &[Region]) {
         self.run("AVC420", |s| {
             let mut opened = None;
             let picture = s.gpu.picture(&picture, &mut s.main, &mut opened)?;
-            s.compositor.avc420(surface, &picture, &rects(regions))
+            s.compositor.avc420(surface, &picture, &regions(rs))
         });
     }
 
@@ -364,8 +412,8 @@ impl GraphicsSink for GpuSink {
             Avc444Variant::V1 => gpu::Avc444Variant::V1,
             Avc444Variant::V2 => gpu::Avc444Variant::V2,
         };
-        let main_regions = main.map(|v| rects(v.regions));
-        let aux_regions = aux.map(|v| rects(v.regions));
+        let main_regions = main.map(|v| regions(v.regions));
+        let aux_regions = aux.map(|v| regions(v.regions));
         self.run("AVC444", |s| {
             let (mut main_opened, mut aux_opened) = (None, None);
             let main = match main.zip(main_regions.as_deref()) {
@@ -403,6 +451,17 @@ impl GraphicsSink for GpuSink {
             }
             let texture = std::mem::take(&mut s.reset_pending).then(|| s.compositor.output_texture().cloned()).flatten();
             s.output.frame_done(texture);
+            if let Some((every, last)) = &mut s.smoothing_log
+                && tracing::enabled!(target: FRAMES_TARGET, tracing::Level::DEBUG)
+            {
+                let now = Instant::now();
+                every.record(now, |frames| *frames += 1);
+                if let Some((frames, window)) = every.take_due(now) {
+                    let stats = s.compositor.smoothing_stats();
+                    log_smoothing(&stats, last, frames, window);
+                    *last = stats;
+                }
+            }
             Ok(())
         });
     }
