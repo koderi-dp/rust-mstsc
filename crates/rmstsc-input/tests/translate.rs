@@ -144,6 +144,20 @@ fn no_mouse_input_without_a_desktop() {
 }
 
 #[test]
+fn a_move_in_session_pixels_is_sent_as_it_is_and_shared_with_the_window_pointer() {
+    // A scripted move: no window, viewport or desktop size needed, no mapping, no clamp.
+    let mut t = InputTranslator::new();
+    assert_eq!(positions(&t.mouse_move_to_desktop(1234, 567)), [(1234, 567)]);
+    assert!(t.mouse_move_to_desktop(1234, 567).is_empty(), "no event when the pointer is already there");
+    // The same pointer as the window's: a button press lands at the last position of either.
+    let mut t = translator();
+    t.mouse_move_to_desktop(30, 40);
+    assert_eq!(positions(&t.mouse_button(MouseButton::Left, true)), [(30, 40)]);
+    t.mouse_move(PhysicalPosition::new(5.0, 6.0));
+    assert_eq!(positions(&t.mouse_button(MouseButton::Left, false)), [(5, 6)]);
+}
+
+#[test]
 fn wheel_lines_and_pixels_become_rotations() {
     let mut t = translator();
     let vertical = |events: &[FastPathInputEvent]| -> Vec<i16> {
@@ -220,4 +234,41 @@ fn mouse_position_is_mapped_through_a_cropped_source() {
     );
     assert_eq!(positions(&t.mouse_move(PhysicalPosition::new(10.0, 20.0))), [(410, 320)]);
     assert_eq!(positions(&t.mouse_move(PhysicalPosition::new(399.0, 299.0))), [(799, 599)]);
+}
+
+#[test]
+fn unicode_characters_are_sent_as_unicode_key_events_independent_of_the_layout() {
+    let mut t = translator();
+    assert_eq!(t.unicode('a', true).as_slice(), [FastPathInputEvent::UnicodeKeyboardEvent(KeyboardFlags::empty(), 0x61)]);
+    assert_eq!(t.unicode('a', false).as_slice(), [FastPathInputEvent::UnicodeKeyboardEvent(KeyboardFlags::RELEASE, 0x61)]);
+    assert_eq!(t.unicode('é', true).as_slice(), [FastPathInputEvent::UnicodeKeyboardEvent(KeyboardFlags::empty(), 0xE9)]);
+    assert_eq!(t.unicode('é', false).as_slice(), [FastPathInputEvent::UnicodeKeyboardEvent(KeyboardFlags::RELEASE, 0xE9)]);
+    // Outside the Basic Multilingual Plane: one event per UTF-16 code unit (a surrogate pair).
+    assert_eq!(
+        t.unicode('\u{1F600}', true).as_slice(),
+        [
+            FastPathInputEvent::UnicodeKeyboardEvent(KeyboardFlags::empty(), 0xD83D),
+            FastPathInputEvent::UnicodeKeyboardEvent(KeyboardFlags::empty(), 0xDE00),
+        ]
+    );
+    assert_eq!(
+        t.unicode('\u{1F600}', false).as_slice(),
+        [
+            FastPathInputEvent::UnicodeKeyboardEvent(KeyboardFlags::RELEASE, 0xD83D),
+            FastPathInputEvent::UnicodeKeyboardEvent(KeyboardFlags::RELEASE, 0xDE00),
+        ]
+    );
+    // A release of a character that is not held sends nothing.
+    assert!(t.unicode('b', false).is_empty());
+}
+
+#[test]
+fn held_unicode_characters_are_released_on_focus_loss_and_forgotten_on_reset() {
+    let mut t = translator();
+    t.unicode('x', true);
+    assert_eq!(t.focus_lost().as_slice(), [FastPathInputEvent::UnicodeKeyboardEvent(KeyboardFlags::RELEASE, 0x78)]);
+    assert!(t.focus_lost().is_empty());
+    t.unicode('x', true);
+    t.reset(LockKeys::default());
+    assert!(t.unicode('x', false).is_empty());
 }

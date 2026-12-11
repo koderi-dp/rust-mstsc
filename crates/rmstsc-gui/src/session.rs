@@ -4,7 +4,7 @@ use std::thread::JoinHandle;
 
 use rmstsc_resilience::{Backoff, Limits, ReconnectController};
 use rmstsc_session::{
-    InputHandle, IronRdpEngine, NetworkChanges, RetryNow, SessionEvent, SharedFramebuffer, SharedLink, Supervisor, Target, input_channel, watch_route,
+    DisplayReset, InputHandle, IronRdpEngine, NetworkChanges, RetryNow, SessionEvent, SharedFramebuffer, SharedLink, Supervisor, Target, input_channel, watch_route,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -16,6 +16,8 @@ pub enum UserEvent {
     Session(SessionEvent),
     /// A system key (Windows key, Alt+Tab, ...) captured in full screen, for the session.
     SystemKey(winit::keyboard::KeyCode, bool),
+    /// The window's graphics device number `device` was lost, for this reason (wgpu's).
+    DeviceLost { device: u64, reason: String },
 }
 
 /// Carries the clipboard backend's messages straight into the running session's input queue.
@@ -54,6 +56,8 @@ pub struct SessionHandle {
     pub link: SharedLink,
     /// Ends the wait before the next reconnect attempt (the reconnect card's "Try now").
     pub retry_now: RetryNow,
+    /// Resumes the connection after the window lost its graphics device (GPU composition).
+    pub display_reset: DisplayReset,
     close: CancellationToken,
     thread: Option<JoinHandle<()>>,
 }
@@ -95,6 +99,7 @@ pub fn start(
         .with_input(source)
         .with_network_changes(network.clone());
     let retry_now = supervisor.retry_now();
+    let display_reset = supervisor.display_reset();
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     let run_close = close.clone();
     let thread = std::thread::Builder::new().name("rmstsc-session".into()).spawn(move || {
@@ -112,5 +117,5 @@ pub fn start(
             drop(supervisor.await);
         });
     })?;
-    Ok(SessionHandle { input, framebuffer, composed, link, retry_now, close, thread: Some(thread) })
+    Ok(SessionHandle { input, framebuffer, composed, link, retry_now, display_reset, close, thread: Some(thread) })
 }

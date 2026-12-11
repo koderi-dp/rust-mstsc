@@ -20,7 +20,8 @@ use ironrdp_client::config::{
 };
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::graphics::{Avc444Variant, Avc444View, Color, GpuPicture, GraphicsSink, Picture, Point, Rect, YuvPicture};
+use crate::graphics::{Avc444Variant, Avc444View, Color, GpuPicture, GraphicsSink, Picture, Point, Quality, Rect, Region, YuvPicture};
+use crate::quant_stats::{QuantStats, RectQuant};
 
 /// One graphics frame the sink completed, for the session's frame notifications and statistics.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -165,11 +166,13 @@ pub(crate) struct SinkAdapter {
     frame: GraphicsFrame,
     /// An opaque (GPU) picture of an unknown kind was reported once already.
     warned_opaque: bool,
+    /// The H.264 pictures' quantization and quality values, collected only while they are logged.
+    quant: QuantStats,
 }
 
 impl SinkAdapter {
     pub(crate) fn new(sink: Box<dyn GraphicsSink>, frames: Option<UnboundedSender<GraphicsFrame>>) -> Self {
-        Self { sink, frames, surfaces: std::collections::BTreeMap::new(), frame: GraphicsFrame::default(), warned_opaque: false }
+        Self { sink, frames, surfaces: std::collections::BTreeMap::new(), frame: GraphicsFrame::default(), warned_opaque: false, quant: QuantStats::default() }
     }
 
     /// Calls the sink and adds the time it took to the frame's composition time.
@@ -336,6 +339,9 @@ impl GraphicsPipelineHandler for SinkAdapter {
     fn on_avc420_picture(&mut self, update: &Avc420Update<'_>) {
         let surface = update.surface_id;
         let view = &update.view;
+        if QuantStats::enabled() {
+            self.quant.avc420(Instant::now(), rect_quants(view));
+        }
         let picture = match (view.picture, passed(view.picture)) {
             (_, Ok(picture)) => picture,
             (DecodedPicture::Rgba(frame), _) => {
@@ -349,13 +355,16 @@ impl GraphicsPipelineHandler for SinkAdapter {
             let dest = rect(update.destination_rectangle);
             self.timed(|sink| sink.avc420_at(surface, picture.picture(), dest));
         } else {
-            let regions = rects(view.region_rectangles);
+            let regions = regions(view);
             self.timed(|sink| sink.avc420(surface, picture.picture(), &regions));
         }
     }
 
     fn on_avc444_picture(&mut self, update: &Avc444Update<'_>) {
         let surface = update.surface_id;
+        if QuantStats::enabled() {
+            self.quant.avc444(Instant::now(), update.main.as_ref().map(rect_quants), update.auxiliary.as_ref().map(rect_quants));
+        }
         let variant = match update.layout {
             Avc444Layout::V1 => Avc444Variant::V1,
             Avc444Layout::V2 => Avc444Variant::V2,
@@ -389,6 +398,9 @@ impl GraphicsPipelineHandler for SinkAdapter {
     fn on_frame_complete(&mut self, _frame_id: u32) {
         self.timed(|sink| sink.end_frame());
         let frame = std::mem::take(&mut self.frame);
+        if QuantStats::enabled() {
+            self.quant.end_frame_and_log(Instant::now());
+        }
         if let Some(frames) = &self.frames {
             // The session loop may have ended; the frame then has nobody to tell.
             let _ = frames.send(frame);
@@ -405,10 +417,28 @@ impl GraphicsPipelineHandler for SinkAdapter {
     }
 }
 
+/// A view's region rectangles with their quantization and quality values, paired in order.
+fn rect_quants<'a>(view: &H264View<'a>) -> impl Iterator<Item = RectQuant> + 'a {
+    view.region_rectangles.iter().zip(view.quant_quality).map(|(r, q)| RectQuant {
+        width: r.right.saturating_sub(r.left),
+        height: r.bottom.saturating_sub(r.top),
+        qp: q.quantization_parameter,
+        progressive: q.progressive,
+        quality: q.quality,
+    })
+}
+
+/// A view's region rectangles with their quantization and quality values, paired in order; a
+/// rectangle without a value (the server sent fewer) gets `None`.
+fn regions(view: &H264View<'_>) -> Vec<Region> {
+    let quality = |q: &ironrdp_client::config::QuantQuality| Quality { qp: q.quantization_parameter, progressive: q.progressive, quality: q.quality };
+    view.region_rectangles.iter().enumerate().map(|(i, r)| Region { rect: rect(r), quality: view.quant_quality.get(i).map(quality) }).collect()
+}
+
 /// An AVC444 view's picture and regions, if it is present.
-fn view_picture<'a>(view: Option<&H264View<'a>>) -> Result<Option<(Passed<'a>, Vec<Rect>)>, NotPassed> {
+fn view_picture<'a>(view: Option<&H264View<'a>>) -> Result<Option<(Passed<'a>, Vec<Region>)>, NotPassed> {
     let Some(view) = view else { return Ok(None) };
-    Ok(Some((passed(view.picture)?, rects(view.region_rectangles))))
+    Ok(Some((passed(view.picture)?, regions(view))))
 }
 
 fn pdu_name(pdu: &GfxPdu) -> &'static str {
@@ -484,9 +514,9 @@ mod tests {
         SurfaceToCache(u16, Rect, u16),
         CacheToSurface(u16, u16, Vec<Point>),
         Evict(u16),
-        Avc420(u16, Pic, Vec<Rect>),
+        Avc420(u16, Pic, Vec<Region>),
         Avc420At(u16, Pic, Rect),
-        Avc444(u16, Avc444Variant, Option<(Pic, Vec<Rect>)>, Option<(Pic, Vec<Rect>)>),
+        Avc444(u16, Avc444Variant, Option<(Pic, Vec<Region>)>, Option<(Pic, Vec<Region>)>),
         Start,
         End,
     }
@@ -503,7 +533,7 @@ mod tests {
         }
     }
 
-    fn view(v: Option<Avc444View<'_>>) -> Option<(Pic, Vec<Rect>)> {
+    fn view(v: Option<Avc444View<'_>>) -> Option<(Pic, Vec<Region>)> {
         v.map(|v| (pic(&v.picture), v.regions.to_vec()))
     }
 
@@ -550,7 +580,7 @@ mod tests {
         fn evict(&mut self, slot: u16) {
             self.push(Call::Evict(slot));
         }
-        fn avc420(&mut self, surface: u16, picture: Picture<'_>, regions: &[Rect]) {
+        fn avc420(&mut self, surface: u16, picture: Picture<'_>, regions: &[Region]) {
             self.push(Call::Avc420(surface, pic(&picture), regions.to_vec()));
         }
         fn avc420_at(&mut self, surface: u16, picture: Picture<'_>, dest: Rect) {
@@ -639,6 +669,11 @@ mod tests {
 
     fn rr(left: u16, top: u16, right: u16, bottom: u16) -> Rect {
         Rect { left, top, right, bottom }
+    }
+
+    /// Regions with the quality the test PDUs give unless they say otherwise: QP 22, quality 100.
+    fn finals(rects: &[Rect]) -> Vec<Region> {
+        rects.iter().map(|&rect| Region { rect, quality: Some(Quality { qp: 22, progressive: false, quality: 100 }) }).collect()
     }
 
     fn start(id: u32) -> GfxPdu {
@@ -801,7 +836,7 @@ mod tests {
             recording.take(),
             vec![
                 Call::Start,
-                Call::Avc420(SURFACE, Pic::Yuv(PICTURE_W, PICTURE_H, 41), vec![rr(2, 2, 10, 6), rr(30, 20, 50, 40)]),
+                Call::Avc420(SURFACE, Pic::Yuv(PICTURE_W, PICTURE_H, 41), finals(&[rr(2, 2, 10, 6), rr(30, 20, 50, 40)])),
                 Call::Avc420At(SURFACE, Pic::Yuv(PICTURE_W, PICTURE_H, 42), rr(8, 4, 24, 20)),
                 Call::End,
             ]
@@ -825,14 +860,54 @@ mod tests {
             ],
         );
         let p = |tag| Pic::Yuv(PICTURE_W, PICTURE_H, tag);
-        let main_rects = vec![rr(0, 0, 16, 16)];
-        let aux_rects = vec![rr(8, 8, 40, 30), rr(0, 0, 2, 2)];
+        let main_rects = finals(&[rr(0, 0, 16, 16)]);
+        let aux_rects = finals(&[rr(8, 8, 40, 30), rr(0, 0, 2, 2)]);
         assert_eq!(
             recording.take(),
             vec![
                 Call::Avc444(SURFACE, Avc444Variant::V1, Some((p(50), main_rects.clone())), Some((p(51), aux_rects.clone()))),
                 Call::Avc444(SURFACE, Avc444Variant::V2, Some((p(52), main_rects)), None),
                 Call::Avc444(SURFACE, Avc444Variant::V2, None, Some((p(53), aux_rects))),
+            ]
+        );
+    }
+
+    #[test]
+    fn each_region_reaches_the_sink_with_its_own_quality() {
+        let (mut client, recording, _rx, _) = pipeline(Some(Box::new(YuvDecoder)));
+        let quality = |qp, progressive, quality| Quality { qp, progressive, quality };
+        let region = |rect: ExclusiveRectangle, q: Quality| Region { rect: super::rect(&rect), quality: Some(q) };
+        // AVC420: the host's three steps of refinement in one picture.
+        let avc420_regions = [(r(0, 0, 8, 8), 38, 44), (r(8, 0, 16, 8), 30, 72), (r(16, 0, 24, 8), 22, 100)];
+        let encoded: Vec<_> = avc420_regions
+            .iter()
+            .map(|(rect, qp, quality)| Avc420Region { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom, quantization_parameter: *qp, quality: *quality })
+            .collect();
+        let avc420_pdu = wire(Codec1Type::Avc420, r(0, 0, SURFACE_W, SURFACE_H), encode_avc420_bitmap_stream(&encoded, &[60]));
+        // AVC444v2 with both views, and the auxiliary view alone (its stream is the first one).
+        let main = [(r(0, 0, 16, 16), quality(38, true, 44)), (r(16, 0, 32, 16), quality(22, false, 100))];
+        let aux = [(r(0, 16, 40, 30), quality(26, true, 86))];
+        let stream = |views: &[(ExclusiveRectangle, Quality)], data| Avc420BitmapStream {
+            rectangles: views.iter().map(|v| v.0.clone()).collect(),
+            quant_qual_vals: views
+                .iter()
+                .map(|v| QuantQuality { quantization_parameter: v.1.qp, progressive: v.1.progressive, quality: v.1.quality })
+                .collect(),
+            data,
+        };
+        let both = Avc444BitmapStream { encoding: Encoding::LUMA_AND_CHROMA, stream1: stream(&main, &[61]), stream2: Some(stream(&aux, &[62])) };
+        let chroma = Avc444BitmapStream { encoding: Encoding::CHROMA, stream1: stream(&aux, &[63]), stream2: None };
+        let avc444_pdu = |s: &Avc444BitmapStream<'_>| wire(Codec1Type::Avc444v2, r(0, 0, SURFACE_W, SURFACE_H), encode_vec(s).unwrap());
+        send(&mut client, &[avc420_pdu, avc444_pdu(&both), avc444_pdu(&chroma)]);
+        let p = |tag| Pic::Yuv(PICTURE_W, PICTURE_H, tag);
+        let regions = |views: &[(ExclusiveRectangle, Quality)]| -> Vec<Region> { views.iter().map(|v| region(v.0.clone(), v.1)).collect() };
+        let avc420_want: Vec<_> = avc420_regions.iter().map(|(rect, qp, q)| region(rect.clone(), quality(*qp, false, *q))).collect();
+        assert_eq!(
+            recording.take(),
+            vec![
+                Call::Avc420(SURFACE, p(60), avc420_want),
+                Call::Avc444(SURFACE, Avc444Variant::V2, Some((p(61), regions(&main))), Some((p(62), regions(&aux)))),
+                Call::Avc444(SURFACE, Avc444Variant::V2, None, Some((p(63), regions(&aux)))),
             ]
         );
     }
@@ -1095,7 +1170,7 @@ mod tests {
             fn surface_to_cache(&mut self, s: u16, r: Rect, slot: u16) { self.0.surface_to_cache(s, r, slot) }
             fn cache_to_surface(&mut self, slot: u16, s: u16, p: &[Point]) { self.0.cache_to_surface(slot, s, p) }
             fn evict(&mut self, slot: u16) { self.0.evict(slot) }
-            fn avc420(&mut self, s: u16, p: Picture<'_>, r: &[Rect]) {
+            fn avc420(&mut self, s: u16, p: Picture<'_>, r: &[Region]) {
                 self.keep(&p);
                 self.0.avc420(s, p, r)
             }
@@ -1160,9 +1235,9 @@ mod tests {
                 calls,
                 vec![
                     Call::Start,
-                    Call::Avc420(SURFACE, seen[0], vec![rr(0, 0, 16, 16)]),
+                    Call::Avc420(SURFACE, seen[0], finals(&[rr(0, 0, 16, 16)])),
                     Call::Avc420At(SURFACE, seen[1], rr(2, 2, 18, 18)),
-                    Call::Avc444(SURFACE, Avc444Variant::V2, Some((seen[2], vec![rr(0, 0, 16, 16)])), Some((seen[3], vec![rr(8, 8, 40, 30)]))),
+                    Call::Avc444(SURFACE, Avc444Variant::V2, Some((seen[2], finals(&[rr(0, 0, 16, 16)]))), Some((seen[3], finals(&[rr(8, 8, 40, 30)])))),
                     Call::End,
                 ]
             );

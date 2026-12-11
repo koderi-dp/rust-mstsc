@@ -30,10 +30,25 @@
 //! orders submissions, and a frame's changes are submitted as one, so a submission that samples
 //! the output sees whole frames.
 //!
+//! # Smoothing of coarse areas
+//!
+//! Off unless [`Compositor::set_smoothing`] turns it on; off, nothing of it exists (no textures,
+//! no passes). A host refining an area sends it first at a coarse quality and later again at
+//! quality 100 ([`Region::quality`]). On, each surface gets a coarse mask, one byte per pixel on
+//! the GPU (R8) and mirrored on the CPU, created with the surface's first coarse picture: an H.264
+//! region (AVC420, or an AVC444 main view) sets it where its quality is below 100 and clears it
+//! where it is 100; every other change of the pixels (uploads, fills, cache pastes, AVC420 without
+//! regions) clears it, and surface-to-surface copies carry it with the pixels. AVC444 auxiliary
+//! (chroma) views and alpha leave it as it is. The surfaces keep their pixels: the filter runs only
+//! on the way into the output (rule in `compositor.wgsl`), over each changed rectangle widened by
+//! the filter's reach of four pixels. Surfaces without a set mask pixel are presented as without
+//! smoothing.
+//!
 //! [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::time::{Duration, Instant};
 
 /// Largest surface edge, as in IronRDP's compositor.
 const MAX_SURFACE_DIM: u16 = 16384;
@@ -119,11 +134,58 @@ impl Picture<'_> {
     }
 }
 
-/// One view of an AVC444 update: its picture and the rectangles it updates.
+/// The quality of a final picture; lower qualities are coarse pictures sent ahead of it.
+pub const FINAL_QUALITY: u8 = 100;
+
+/// A region rectangle of an H.264 picture, with the quality the host gave it (the `qualityVal`
+/// of MS-RDPEGFX 2.2.4.4.2). A plain [`Rect`] is a region of [`FINAL_QUALITY`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Region {
+    pub rect: Rect,
+    pub quality: u8,
+}
+
+impl From<Rect> for Region {
+    fn from(rect: Rect) -> Self {
+        Self { rect, quality: FINAL_QUALITY }
+    }
+}
+
+/// One view of an AVC444 update: its picture and the rectangles it updates, as [`Rect`]s or
+/// [`Region`]s.
 #[derive(Clone, Copy, Debug)]
-pub struct View<'a> {
+pub struct View<'a, R = Rect> {
     pub picture: Picture<'a>,
-    pub regions: &'a [Rect],
+    pub regions: &'a [R],
+}
+
+/// Smoothing of coarse areas; see the module's documentation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Smoothing {
+    /// A channel is averaged when the range of its eight taps is below this, in 8-bit steps.
+    pub threshold: u8,
+    /// Tint the masked pixels in the output, to see where the filter applies.
+    pub debug: bool,
+}
+
+impl Default for Smoothing {
+    /// mstsc's threshold: 18 * 2 / 255 in normalised values, a range of at most 35 steps.
+    fn default() -> Self {
+        Self { threshold: 36, debug: false }
+    }
+}
+
+/// What smoothing has done; the counts and the time add up from [`Compositor::new`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SmoothingStats {
+    /// Pixels whose latest picture was coarse, over all surfaces, now.
+    pub masked_pixels: u64,
+    /// Pixels painted by coarse regions.
+    pub coarse_pixels: u64,
+    /// Output pixels drawn through the filter.
+    pub smoothed_pixels: u64,
+    /// Time on the CPU keeping the masks and recording the filter's passes.
+    pub cpu_time: Duration,
 }
 
 /// How an AVC444 auxiliary view packs its chroma.
@@ -196,6 +258,175 @@ struct Surface {
     /// Whether the alpha codec has written to it; before that its pixels are made opaque.
     has_alpha: bool,
     yuv: Option<YuvState>,
+    /// With smoothing on, from the surface's first coarse picture.
+    smooth: Option<Box<SmoothState>>,
+}
+
+/// A surface's coarse mask and the textures of the filter's passes.
+struct SmoothState {
+    /// R8: 255 where the latest picture was coarse.
+    mask: wgpu::Texture,
+    mask_view: wgpu::TextureView,
+    /// The horizontal pass's result, in surface pixels; valid only where a frame just wrote it.
+    filtered_view: wgpu::TextureView,
+    /// The surface and the mask, for the horizontal pass.
+    first: wgpu::BindGroup,
+    /// `filtered` and the mask, for the vertical pass.
+    second: wgpu::BindGroup,
+    /// The mask on the CPU: 1 where coarse, row by row.
+    bits: Vec<u8>,
+    width: usize,
+    /// Set pixels in `bits`.
+    count: u64,
+    /// The mask changed in the current frame.
+    changed: bool,
+}
+
+impl SmoothState {
+    fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, surface_view: &wgpu::TextureView, (width, height): (u16, u16)) -> Self {
+        let size = (u32::from(width), u32::from(height));
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST;
+        let mask = texture(device, "rmstsc compositor coarse mask", size, wgpu::TextureFormat::R8Unorm, usage);
+        let mask_view = mask.create_view(&wgpu::TextureViewDescriptor::default());
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        let filtered = texture(device, "rmstsc compositor smoothed rows", size, SURFACE_FORMAT, usage);
+        let filtered_view = filtered.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind = |source: &wgpu::TextureView| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("rmstsc compositor smoothing"),
+                layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(source) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&mask_view) },
+                ],
+            })
+        };
+        let (first, second) = (bind(surface_view), bind(&filtered_view));
+        let pixels = usize::from(width) * usize::from(height);
+        Self { mask, mask_view, filtered_view, first, second, bits: vec![0; pixels], width: usize::from(width), count: 0, changed: false }
+    }
+
+    /// Set pixels within `[left, top, right, bottom]`.
+    fn ones(&self, [l, t, r, b]: [u32; 4]) -> u64 {
+        (t as usize..b as usize).map(|y| self.row(y, l, r).iter().filter(|&&v| v != 0).count() as u64).sum()
+    }
+
+    fn row(&self, y: usize, l: u32, r: u32) -> &[u8] {
+        &self.bits[y * self.width + l as usize..y * self.width + r as usize]
+    }
+
+    /// Sets the mask within the rectangle to `value` (0 or 1); whether anything changed.
+    fn write(&mut self, rect: [u32; 4], value: u8) -> bool {
+        let [l, t, r, b] = rect;
+        let old = self.ones(rect);
+        let new = if value == 0 { 0 } else { u64::from(r - l) * u64::from(b - t) };
+        if old == new {
+            return false;
+        }
+        for y in t as usize..b as usize {
+            self.bits[y * self.width + l as usize..y * self.width + r as usize].fill(value);
+        }
+        self.count = self.count - old + new;
+        true
+    }
+
+    /// The mask within the rectangle, row by row.
+    fn read(&self, [l, t, r, b]: [u32; 4]) -> Vec<u8> {
+        (t as usize..b as usize).flat_map(|y| self.row(y, l, r).iter().copied()).collect()
+    }
+
+    /// `cols` x `rows` of `tile` (rows `stride` apart) at (`x`, `y`).
+    fn put(&mut self, (x, y): (u32, u32), (cols, rows): (u32, u32), tile: &[u8], stride: usize) {
+        let rect = [x, y, x + cols, y + rows];
+        let old = self.ones(rect);
+        let mut new = 0;
+        for row in 0..rows as usize {
+            let source = &tile[row * stride..row * stride + cols as usize];
+            new += source.iter().filter(|&&v| v != 0).count() as u64;
+            let start = (y as usize + row) * self.width + x as usize;
+            self.bits[start..start + cols as usize].copy_from_slice(source);
+        }
+        self.count = self.count - old + new;
+    }
+}
+
+/// The smoothing in use and its pipelines.
+struct SmoothPipelines {
+    settings: Smoothing,
+    layout: wgpu::BindGroupLayout,
+    /// Writes the mask: `fs_fill` into R8.
+    mask: wgpu::RenderPipeline,
+    first: wgpu::RenderPipeline,
+    second: wgpu::RenderPipeline,
+}
+
+impl SmoothPipelines {
+    fn new(device: &wgpu::Device, module: &wgpu::ShaderModule, settings: Smoothing) -> Self {
+        let entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("rmstsc compositor smoothing"),
+            entries: &[entry(3), entry(4)],
+        });
+        let pipeline_layout = |group: Option<&wgpu::BindGroupLayout>| {
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("rmstsc compositor smoothing"),
+                bind_group_layouts: &[group],
+                immediate_size: 0,
+            })
+        };
+        let constants = [("SMOOTH_THRESHOLD", f64::from(settings.threshold)), ("SMOOTH_DEBUG", if settings.debug { 1.0 } else { 0.0 })];
+        let mask = render_pipeline(device, module, &pipeline_layout(None), "fs_fill", wgpu::TextureFormat::R8Unorm, &[]);
+        let smoothing = pipeline_layout(Some(&layout));
+        let first = render_pipeline(device, module, &smoothing, "fs_smooth_first", SURFACE_FORMAT, &constants);
+        let second = render_pipeline(device, module, &smoothing, "fs_smooth_second", SURFACE_FORMAT, &constants);
+        Self { settings, layout, mask, first, second }
+    }
+}
+
+/// A pipeline drawing `Instance` quads with fragment `entry` into all channels of `format`.
+fn render_pipeline(
+    device: &wgpu::Device,
+    module: &wgpu::ShaderModule,
+    layout: &wgpu::PipelineLayout,
+    entry: &str,
+    format: wgpu::TextureFormat,
+    constants: &[(&str, f64)],
+) -> wgpu::RenderPipeline {
+    let attributes = wgpu::vertex_attr_array![0 => Uint32x4, 1 => Uint32x4, 2 => Uint32x4];
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(entry),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some("vs_rect"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: size_of::<Instance>() as u64,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &attributes,
+            })],
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some(entry),
+            compilation_options: wgpu::PipelineCompilationOptions { constants, ..Default::default() },
+            targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
 }
 
 struct CacheEntry {
@@ -228,6 +459,7 @@ struct Output {
 }
 
 struct Pipelines {
+    module: wgpu::ShaderModule,
     picture_layout: wgpu::BindGroupLayout,
     source_layout: wgpu::BindGroupLayout,
     fill: wgpu::RenderPipeline,
@@ -319,6 +551,7 @@ impl Pipelines {
             present: pipeline(&source, "fs_present", all),
             picture_layout,
             source_layout,
+            module,
         }
     }
 }
@@ -566,6 +799,11 @@ pub struct Compositor {
     alpha_scratch: Option<wgpu::Texture>,
     /// Surface rectangles changed in this frame, in order.
     dirty: Vec<(u16, Rect)>,
+    /// Smoothing of coarse areas, when on.
+    smoothing: Option<SmoothPipelines>,
+    /// For mask copies within one surface.
+    mask_scratch: Option<wgpu::Texture>,
+    stats: SmoothingStats,
 }
 
 impl Compositor {
@@ -585,7 +823,109 @@ impl Compositor {
             scratch: None,
             alpha_scratch: None,
             dirty: Vec::new(),
+            smoothing: None,
+            mask_scratch: None,
+            stats: SmoothingStats::default(),
         }
+    }
+
+    /// Turns smoothing of coarse areas on (with these settings) or off; see the module's
+    /// documentation. Off by default. A change forgets every mask (the next coarse pictures set
+    /// them again) and draws the surfaces that had one into the output again at the next
+    /// [`Self::end_frame`].
+    pub fn set_smoothing(&mut self, smoothing: Option<Smoothing>) {
+        if self.smoothing.as_ref().map(|s| s.settings) == smoothing {
+            return;
+        }
+        let mut redraw = Vec::new();
+        for (&id, s) in &mut self.surfaces {
+            if s.smooth.take().is_some_and(|state| state.count > 0) {
+                redraw.push((id, s.width, s.height));
+            }
+        }
+        for (id, w, h) in redraw {
+            self.record_dirty(id, 0, 0, w, h);
+        }
+        self.smoothing = smoothing.map(|settings| SmoothPipelines::new(&self.recorder.device, &self.pipelines.module, settings));
+        if self.smoothing.is_none() {
+            self.mask_scratch = None;
+        }
+    }
+
+    /// What smoothing has done so far.
+    pub fn smoothing_stats(&self) -> SmoothingStats {
+        let masked_pixels = self.surfaces.values().filter_map(|s| s.smooth.as_ref()).map(|state| state.count).sum();
+        SmoothingStats { masked_pixels, ..self.stats }
+    }
+
+    /// Sets (coarse) or clears the mask of `surface` over rectangles within it, in order. Does
+    /// nothing with smoothing off, or for clears of a surface without a mask.
+    fn mark(&mut self, surface: u16, rects: &[([u32; 4], bool)]) {
+        let Some(smoothing) = &self.smoothing else { return };
+        let Some(s) = self.surfaces.get_mut(&surface) else { return };
+        if s.smooth.is_none() && !rects.iter().any(|(_, coarse)| *coarse) {
+            return;
+        }
+        let started = Instant::now();
+        let size = (s.width, s.height);
+        let state = s.smooth.get_or_insert_with(|| Box::new(SmoothState::new(&self.recorder.device, &smoothing.layout, &s.view, size)));
+        let target = (u32::from(size.0), u32::from(size.1));
+        let mut quads = Vec::new();
+        for &(rect @ [l, t, r, b], coarse) in rects {
+            if coarse {
+                self.stats.coarse_pixels += u64::from(r - l) * u64::from(b - t);
+            }
+            if state.write(rect, u8::from(coarse)) {
+                quads.push(instance(rect, target, [0, 0], [if coarse { 255 } else { 0 }, 0, 0, 0]));
+            }
+        }
+        if !quads.is_empty() {
+            state.changed = true;
+            self.recorder.draw(&state.mask_view, None, &smoothing.mask, None, &quads);
+        }
+        self.stats.cpu_time += started.elapsed();
+    }
+
+    /// Clears the mask over `rects` (x, y, columns, rows, within the surface).
+    fn clear_mask(&mut self, surface: u16, rects: &[(u32, u32, u32, u32)]) {
+        if self.smoothing.is_some() {
+            let rects: Vec<_> = rects.iter().map(|&(x, y, cols, rows)| ([x, y, x + cols, y + rows], false)).collect();
+            self.mark(surface, &rects);
+        }
+    }
+
+    /// The mask of `src` within `from` (clipped to the source) copied with the pixels to each of
+    /// `to` (x, y, columns, rows, clipped to the destination), all read before any is written.
+    fn copy_mask(&mut self, src: u16, from: [u32; 4], dst: u16, to: &[(u32, u32, u32, u32)]) {
+        if self.smoothing.is_none() || to.is_empty() {
+            return;
+        }
+        let source = self.surfaces.get(&src).and_then(|s| s.smooth.as_ref()).filter(|state| state.ones(from) > 0);
+        let Some(source) = source else {
+            return self.clear_mask(dst, to);
+        };
+        let started = Instant::now();
+        let [l, t, r, b] = from;
+        let (w, h) = (r - l, b - t);
+        let tile = source.read(from);
+        let mask = source.mask.clone();
+        let (texture, origin) = if src == dst {
+            let scratch = grown(&mut self.mask_scratch, &self.recorder.device, (w, h), wgpu::TextureFormat::R8Unorm, wgpu::TextureUsages::COPY_SRC);
+            self.recorder.copy(&mask, (l, t), &scratch, (0, 0), (w, h));
+            (scratch, (0, 0))
+        } else {
+            (mask, (l, t))
+        };
+        // Coarse pixels arrive: the destination needs a mask if it has none.
+        let (Some(smoothing), Some(s)) = (&self.smoothing, self.surfaces.get_mut(&dst)) else { return };
+        let size = (s.width, s.height);
+        let state = s.smooth.get_or_insert_with(|| Box::new(SmoothState::new(&self.recorder.device, &smoothing.layout, &s.view, size)));
+        for &(x, y, cols, rows) in to {
+            self.recorder.copy(&texture, origin, &state.mask, (x, y), (cols, rows));
+            state.put((x, y), (cols, rows), &tile, w as usize);
+        }
+        state.changed = true;
+        self.stats.cpu_time += started.elapsed();
     }
 
     /// `ResetGraphics`: a new, black output of `width` x `height` pixels (limited to 32766 and
@@ -638,7 +978,7 @@ impl Compositor {
         let texture = texture(&self.recorder.device, "rmstsc compositor surface", size, SURFACE_FORMAT, usage);
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let source = source_bind_group(&self.recorder.device, &self.pipelines.source_layout, &view);
-        self.surfaces.insert(id, Surface { width, height, texture, view, source, mapping: None, has_alpha: false, yuv: None });
+        self.surfaces.insert(id, Surface { width, height, texture, view, source, mapping: None, has_alpha: false, yuv: None, smooth: None });
         Ok(())
     }
 
@@ -683,6 +1023,7 @@ impl Compositor {
         if let Some((x, y, cols, rows)) = clip(dest.left, dest.top, w, h, s.width, s.height) {
             let staged = self.recorder.stage_rows(rgba, usize::from(w) * 4, cols as usize * 4, rows as usize);
             self.recorder.copy_staged(staged, &s.texture, (x, y), (cols, rows));
+            self.clear_mask(surface, &[(x, y, cols, rows)]);
         }
         self.record_dirty(surface, dest.left, dest.top, w, h);
         Ok(())
@@ -722,15 +1063,16 @@ impl Compositor {
         let s = self.surfaces.get(&surface).ok_or(CompositorError::UnknownSurface(surface))?;
         let target = (u32::from(s.width), u32::from(s.height));
         let params = [u32::from(color.r), u32::from(color.g), u32::from(color.b), 0];
-        let quads: Vec<_> = rects
+        let clipped: Vec<_> = rects
             .iter()
             .filter_map(|r| {
                 let (w, h) = size_of_rect(r);
-                let (x, y, cols, rows) = clip(r.left, r.top, w, h, s.width, s.height)?;
-                Some(instance([x, y, x + cols, y + rows], target, [0, 0], params))
+                clip(r.left, r.top, w, h, s.width, s.height)
             })
             .collect();
+        let quads: Vec<_> = clipped.iter().map(|&(x, y, cols, rows)| instance([x, y, x + cols, y + rows], target, [0, 0], params)).collect();
         self.recorder.draw(&s.view, None, &self.pipelines.fill, None, &quads);
+        self.clear_mask(surface, &clipped);
         for r in rects {
             let (w, h) = size_of_rect(r);
             self.record_dirty(surface, r.left, r.top, w, h);
@@ -754,11 +1096,15 @@ impl Compositor {
             } else {
                 (from.texture.clone(), (u32::from(src_rect.left), u32::from(src_rect.top)))
             };
+            let mut pasted = Vec::new();
             for p in points {
                 if let Some((x, y, cols, rows)) = clip(p.x, p.y, w, h, to.width, to.height) {
                     self.recorder.copy(&source, origin, &to.texture, (x, y), (cols, rows));
+                    pasted.push((x, y, cols, rows));
                 }
             }
+            let from = [u32::from(src_rect.left), u32::from(src_rect.top), u32::from(src_rect.left + w), u32::from(src_rect.top + h)];
+            self.copy_mask(src, from, dst, &pasted);
         }
         for p in points {
             self.record_dirty(dst, p.x, p.y, w, h);
@@ -792,11 +1138,14 @@ impl Compositor {
             return Ok(());
         };
         let (w, h) = (entry.width, entry.height);
+        let mut pasted = Vec::new();
         for p in points {
             if let Some((x, y, cols, rows)) = clip(p.x, p.y, w, h, s.width, s.height) {
                 self.recorder.copy(&entry.texture, (0, 0), &s.texture, (x, y), (cols, rows));
+                pasted.push((x, y, cols, rows));
             }
         }
+        self.clear_mask(surface, &pasted);
         for p in points {
             self.record_dirty(surface, p.x, p.y, w, h);
         }
@@ -835,23 +1184,29 @@ impl Compositor {
     }
 
     /// An AVC420 update: each region (clipped to the surface and the picture) converted to RGB
-    /// into the surface, as `Yuv420Frame::region_to_rgba`.
-    pub fn avc420(&mut self, surface: u16, picture: &Picture<'_>, regions: &[Rect]) -> Result<(), CompositorError> {
+    /// into the surface, as `Yuv420Frame::region_to_rgba`. With smoothing on, each region sets the
+    /// coarse mask by its quality.
+    pub fn avc420<R: Copy + Into<Region>>(&mut self, surface: u16, picture: &Picture<'_>, regions: &[R]) -> Result<(), CompositorError> {
         let (sw, sh) = self.surface_size(surface)?;
         let (bind_group, v_channel) = self.bind_picture(picture)?;
         let (pw, ph) = picture.size();
         let mut painted = Vec::new();
-        for r in regions {
+        let mut marks = Vec::new();
+        for region in regions.iter().map(|&r| r.into()) {
+            let r = region.rect;
             let right = r.right.min(sw).min(pw);
             let bottom = r.bottom.min(sh).min(ph);
             if r.left < right && r.top < bottom {
-                painted.push(Rect { left: r.left, top: r.top, right, bottom });
+                let clipped = Rect { left: r.left, top: r.top, right, bottom };
+                painted.push(clipped);
+                marks.push((rect_u32(&clipped), region.quality < FINAL_QUALITY));
             }
         }
         let s = &self.surfaces[&surface];
         let target = (u32::from(sw), u32::from(sh));
         let quads: Vec<_> = painted.iter().map(|r| instance(rect_u32(r), target, [v_channel, 0], [0; 4])).collect();
         self.recorder.draw(&s.view, None, &self.pipelines.avc420, Some(&bind_group), &quads);
+        self.mark(surface, &marks);
         for r in painted {
             let (w, h) = size_of_rect(&r);
             self.record_dirty(surface, r.left, r.top, w, h);
@@ -876,6 +1231,8 @@ impl Compositor {
             let origin = [u32::from(dest.left), u32::from(dest.top), 0, 0];
             let quad = instance(rect_u32(&painted), target, [v_channel, 0], origin);
             self.recorder.draw(&s.view, None, &self.pipelines.avc420, Some(&bind_group), &[quad]);
+            // No regions, no quality: as final.
+            self.mark(surface, &[(rect_u32(&painted), false)]);
             let (w, h) = size_of_rect(&painted);
             self.record_dirty(surface, painted.left, painted.top, w, h);
         }
@@ -907,14 +1264,36 @@ impl Compositor {
     /// surface's picture within their regions (main view first), and every region of both views,
     /// clipped to the surface, is converted into the surface, as IronRDP's `decode_avc444` does
     /// with `Yuv444Frame`. The picture lives until the surface is created again, deleted, or the
-    /// output reset.
-    pub fn avc444(
+    /// output reset. With smoothing on, each region of the main view sets the coarse mask by its
+    /// quality; the auxiliary view, which carries only chroma, leaves the mask as it is.
+    pub fn avc444<R: Copy + Into<Region>>(
         &mut self,
         surface: u16,
         variant: Avc444Variant,
-        main: Option<View<'_>>,
-        aux: Option<View<'_>>,
+        main: Option<View<'_, R>>,
+        aux: Option<View<'_, R>>,
     ) -> Result<(), CompositorError> {
+        let regions = |view: &View<'_, R>| -> Vec<Region> { view.regions.iter().map(|&r| r.into()).collect() };
+        let main_regions = main.as_ref().map(regions).unwrap_or_default();
+        let main_rects: Vec<Rect> = main_regions.iter().map(|r| r.rect).collect();
+        let aux_rects: Vec<Rect> = aux.as_ref().map(regions).unwrap_or_default().iter().map(|r| r.rect).collect();
+        let main = main.map(|view| View { picture: view.picture, regions: &main_rects[..] });
+        let aux = aux.map(|view| View { picture: view.picture, regions: &aux_rects[..] });
+        self.avc444_views(surface, variant, main, aux)?;
+        if self.smoothing.is_some() {
+            let (sw, sh) = self.surface_size(surface)?;
+            let marks: Vec<_> = main_regions
+                .iter()
+                .map(|r| (Rect { right: r.rect.right.min(sw), bottom: r.rect.bottom.min(sh), ..r.rect }, r.quality < FINAL_QUALITY))
+                .filter(|(r, _)| r.left < r.right && r.top < r.bottom)
+                .map(|(r, coarse)| (rect_u32(&r), coarse))
+                .collect();
+            self.mark(surface, &marks);
+        }
+        Ok(())
+    }
+
+    fn avc444_views(&mut self, surface: u16, variant: Avc444Variant, main: Option<View<'_>>, aux: Option<View<'_>>) -> Result<(), CompositorError> {
         let (sw, sh) = self.surface_size(surface)?;
         if let (Some(m), Some(a)) = (&main, &aux)
             && m.picture.size() != a.picture.size()
@@ -1013,12 +1392,23 @@ impl Compositor {
     /// `EndFrame`: draws the regions changed since the last call into the output, through the
     /// surfaces' current mappings, and submits the frame's work. Returns the output rectangles
     /// drawn, in order.
+    ///
+    /// With smoothing on, a surface with coarse pixels is drawn through the filter, and its
+    /// changed regions are widened by the filter's reach (four pixels) so that their neighbours
+    /// follow; so are those of a surface whose mask changed in this frame.
     pub fn end_frame(&mut self) -> Vec<Rect> {
         let mut changed = Vec::new();
         let dirty = std::mem::take(&mut self.dirty);
         if let Some(output) = &self.output {
-            // Consecutive regions of one surface go into one draw.
-            let mut batches: Vec<(u16, Vec<Instance>)> = Vec::new();
+            // Consecutive regions of one surface go into one draw: the output's quads, and with the
+            // filter the horizontal pass's quads in surface pixels.
+            struct Batch {
+                id: u16,
+                smoothed: bool,
+                quads: Vec<Instance>,
+                rows: Vec<Instance>,
+            }
+            let mut batches: Vec<Batch> = Vec::new();
             let target = (u32::from(output.width), u32::from(output.height));
             for (id, d) in dirty {
                 let Some(s) = self.surfaces.get(&id) else { continue };
@@ -1026,6 +1416,9 @@ impl Compositor {
                 if m.width == 0 || m.height == 0 {
                     continue;
                 }
+                let state = s.smooth.as_ref().filter(|_| self.smoothing.is_some());
+                let smoothed = state.is_some_and(|state| state.count > 0);
+                let d = if state.is_some_and(|state| state.count > 0 || state.changed) { widened(d, REACH, s.width, s.height) } else { d };
                 let at = |origin: u32, edge, length, scaled_to, limit: u16| {
                     (u64::from(origin) + scaled_edge(edge, length, scaled_to)).min(u64::from(limit)) as u32
                 };
@@ -1038,15 +1431,38 @@ impl Compositor {
                 }
                 let size = [u32::from(s.width), u32::from(s.height)];
                 let quad = instance([left, top, right, bottom], target, size, [m.x, m.y, m.width, m.height]);
-                match batches.last_mut() {
-                    Some((last, quads)) if *last == id => quads.push(quad),
-                    _ => batches.push((id, vec![quad])),
+                let batch = match batches.last_mut() {
+                    Some(batch) if batch.id == id && batch.smoothed == smoothed => batch,
+                    _ => {
+                        batches.push(Batch { id, smoothed, quads: Vec::new(), rows: Vec::new() });
+                        batches.last_mut().expect("just pushed")
+                    }
+                };
+                batch.quads.push(quad);
+                if smoothed {
+                    // The vertical pass reads the horizontal one four rows above and below.
+                    let rows = [u32::from(d.left), u32::from(d.top.saturating_sub(REACH)), u32::from(d.right), u32::from(d.bottom.saturating_add(REACH).min(s.height))];
+                    batch.rows.push(instance(rows, (size[0], size[1]), size, [0; 4]));
+                    self.stats.smoothed_pixels += u64::from(right - left) * u64::from(bottom - top);
                 }
                 changed.push(Rect { left: left as u16, top: top as u16, right: right as u16, bottom: bottom as u16 });
             }
-            for (id, quads) in batches {
-                let source = &self.surfaces[&id].source;
-                self.recorder.draw(&output.view, None, &self.pipelines.present, Some(source), &quads);
+            for batch in batches {
+                let s = &self.surfaces[&batch.id];
+                match (&self.smoothing, &s.smooth) {
+                    (Some(smoothing), Some(state)) if batch.smoothed => {
+                        let started = Instant::now();
+                        self.recorder.draw(&state.filtered_view, None, &smoothing.first, Some(&state.first), &batch.rows);
+                        self.recorder.draw(&output.view, None, &smoothing.second, Some(&state.second), &batch.quads);
+                        self.stats.cpu_time += started.elapsed();
+                    }
+                    _ => self.recorder.draw(&output.view, None, &self.pipelines.present, Some(&s.source), &batch.quads),
+                }
+            }
+        }
+        if self.smoothing.is_some() {
+            for state in self.surfaces.values_mut().filter_map(|s| s.smooth.as_mut()) {
+                state.changed = false;
             }
         }
         self.recorder.submit();
@@ -1179,6 +1595,20 @@ impl Compositor {
             }
         }
         index
+    }
+}
+
+/// How far the filter reaches: a pixel's result depends on the pixels and the mask up to four
+/// pixels away along each pass.
+const REACH: u16 = 4;
+
+/// `r` grown by `by` pixels on every side, within a `width` x `height` surface.
+fn widened(r: Rect, by: u16, width: u16, height: u16) -> Rect {
+    Rect {
+        left: r.left.saturating_sub(by),
+        top: r.top.saturating_sub(by),
+        right: r.right.saturating_add(by).min(width),
+        bottom: r.bottom.saturating_add(by).min(height),
     }
 }
 

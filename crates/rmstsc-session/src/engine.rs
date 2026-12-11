@@ -34,6 +34,11 @@ pub trait Engine: Send + Sync + 'static {
         input: mpsc::Receiver<SessionInput>,
         close: CancellationToken,
     ) -> JoinHandle<()>;
+
+    /// Ends the current connection as a dropped link would, so the engine resumes it as after a
+    /// network failure (a `ReconnectPrompt` when it holds a reconnect cookie). Does nothing when no
+    /// connection is up. The default does nothing at all.
+    fn break_connection(&self) {}
 }
 
 /// Slots kept free in a channel so control events always fit even when frames flood it.

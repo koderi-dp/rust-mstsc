@@ -72,6 +72,15 @@ impl InputTranslator {
         self.db.apply([operation])
     }
 
+    /// A character typed as a Unicode key event (fast-path `TS_FP_UNICODE_KEYBOARD_EVENT`), which
+    /// the server turns into that character whatever its keyboard layout. Characters outside the
+    /// Basic Multilingual Plane are sent as a surrogate pair, one event per UTF-16 code unit.
+    pub fn unicode(&mut self, character: char, pressed: bool) -> Events {
+        let operation =
+            if pressed { Operation::UnicodeKeyPressed(character) } else { Operation::UnicodeKeyReleased(character) };
+        self.db.apply([operation])
+    }
+
     /// A mouse button went down or up. Buttons other than left, right, middle, back and forward
     /// produce nothing.
     pub fn mouse_button(&mut self, button: MouseButton, pressed: bool) -> Events {
@@ -105,6 +114,14 @@ impl InputTranslator {
         };
         let x = to_desktop(position.x, view.x, view.width, source.x, source.width, width);
         let y = to_desktop(position.y, view.y, view.height, source.y, source.height, height);
+        self.db.apply([Operation::MouseMove(MousePosition { x, y })])
+    }
+
+    /// The pointer moved to a desktop (session) pixel, given directly rather than as a window
+    /// position: for scripted input. Not mapped through the viewport and not clamped; nothing is
+    /// sent when the pointer is already there. The position is the same one window moves set, so a
+    /// later button or wheel event happens at whichever of the two moved last.
+    pub fn mouse_move_to_desktop(&mut self, x: u16, y: u16) -> Events {
         self.db.apply([Operation::MouseMove(MousePosition { x, y })])
     }
 

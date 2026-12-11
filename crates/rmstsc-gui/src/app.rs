@@ -19,7 +19,9 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{CursorIcon, CustomCursor, Fullscreen, Window, WindowId};
 
+use crate::compose::DisplaySlot;
 use crate::dialog::{ConnectRequest, ConnectionForm, DisplayChoice};
+use crate::display::{DisplayLadder, LossAction, Mode, REPEAT_LIMIT};
 use crate::frame_log::{FrameLog, Redraw};
 use crate::gpu::{Gpu, UiFrame};
 use crate::remember;
@@ -33,6 +35,9 @@ use crate::ui::{self, InfoPanel, Link, Overlay, PinBar, Scrollbars, UiAction};
 
 /// How dark the frozen picture is drawn behind the reconnect card.
 const RECONNECT_DIM: f32 = 0.45;
+/// How long after asking the session to resume the connection (a lost device with GPU
+/// composition) the window asks again, while the connection still draws on the dead device.
+const RESET_RETRY: Duration = Duration::from_secs(2);
 
 /// What the command line set; the dialog starts from it.
 pub struct Settings {
@@ -59,9 +64,15 @@ pub struct Settings {
     pub decode: rmstsc_session::H264Decode,
     /// Compose the desktop on the GPU (off by default; experimental).
     pub gpu_compose: bool,
+    /// With `gpu_compose`: smooth coarse H.264 areas until their final picture (`--smooth-coarse`).
+    pub smoothing: Option<rmstsc_render::compositor::Smoothing>,
     pub env_password: Option<Secret>,
     /// `--dump-frames`: write the shown picture to files at these times, then close and exit.
     pub dump: Option<crate::dump::DumpPlan>,
+    /// `--remote-keys`: key events to send to the session, timed from the first connection.
+    pub remote_keys: Option<crate::remote_keys::RemoteKeys>,
+    /// `--debug-lose-device-at`: destroy the window's graphics device at these times.
+    pub lose_device_at: Option<crate::dump::Schedule>,
 }
 
 impl Settings {
@@ -69,6 +80,39 @@ impl Settings {
     pub fn wants_gpu_pictures(&self) -> bool {
         self.gpu_compose && self.decode == rmstsc_session::H264Decode::Gpu
     }
+
+    /// The display the command line asks for.
+    pub fn display_mode(&self) -> Mode {
+        Mode { gpu_pictures: cfg!(windows) && self.wants_gpu_pictures(), gpu_compose: self.gpu_compose, software: false }
+    }
+}
+
+/// A lost device being replaced, while the session composes on the GPU: done once a connection
+/// composing on the new device is up (the server then sends the whole picture again).
+struct Recovering {
+    /// When the loss was noticed.
+    since: Instant,
+    /// The stale sink the window last asked the session to replace, and when.
+    asked: Option<(u64, Instant)>,
+}
+
+/// The egui context and its winit glue for `window`, with the style installed. Also whether the
+/// system icon font was found.
+fn new_egui(window: &Window, max_texture_side: usize) -> (Egui, bool) {
+    let ctx = egui::Context::default();
+    let dark = window.theme() != Some(winit::window::Theme::Light);
+    let icons = rmstsc_platform::icon_font();
+    let has_icons = icons.is_some();
+    crate::style::install(&ctx, rmstsc_platform::ui_font(), icons, rmstsc_platform::accent_colours(), dark);
+    let state = egui_winit::State::new(
+        ctx.clone(),
+        egui::ViewportId::ROOT,
+        window,
+        Some(window.scale_factor() as f32),
+        None,
+        Some(max_texture_side),
+    );
+    (Egui { ctx, state }, has_icons)
 }
 
 /// The egui context and its winit glue.
@@ -106,6 +150,16 @@ pub struct App {
     proxy: EventLoopProxy<UserEvent>,
     window: Option<Arc<Window>>,
     gpu: Option<Gpu>,
+    /// What to rebuild after a lost graphics device, and when to step down.
+    ladder: DisplayLadder,
+    /// The window's device as the session's GPU composition finds it; replaced on every rebuild.
+    display: Option<DisplaySlot>,
+    /// Counts the devices built, so news of an earlier device's loss is ignored.
+    device_number: u64,
+    /// A lost device was replaced and the session's GPU-composed picture is not back yet.
+    recovering: Option<Recovering>,
+    /// `--debug-lose-device-at`, taken from the settings.
+    lose_device: Option<crate::dump::Schedule>,
     egui: Option<Egui>,
     /// The dialog's fields while it is open.
     form: Option<ConnectionForm>,
@@ -141,6 +195,8 @@ pub struct App {
     closing: bool,
     /// `--dump-frames`, taken from the settings.
     dump: Option<crate::dump::DumpPlan>,
+    /// `--remote-keys`, taken from the settings.
+    remote_keys: Option<crate::remote_keys::RemoteKeys>,
     /// Why the last session stopped; decides the exit code.
     pub stopped: Option<StopReason>,
     /// A failure before anything could be shown (window, graphics).
@@ -151,6 +207,9 @@ impl App {
     pub fn new(mut settings: Settings, proxy: EventLoopProxy<UserEvent>) -> Self {
         let scale = settings.scale;
         let dump = settings.dump.take();
+        let remote_keys = settings.remote_keys.take();
+        let lose_device = settings.lose_device_at.take();
+        let ladder = DisplayLadder::new(settings.display_mode());
         let key_proxy = proxy.clone();
         let sink: rmstsc_platform::KeySink = Box::new(move |key, pressed| {
             // Never blocks: the hook must answer Windows quickly.
@@ -178,6 +237,11 @@ impl App {
             proxy,
             window: None,
             gpu: None,
+            ladder,
+            display: None,
+            device_number: 0,
+            recovering: None,
+            lose_device,
             egui: None,
             form: None,
             session: None,
@@ -200,6 +264,7 @@ impl App {
             wake_at: None,
             closing: false,
             dump,
+            remote_keys,
             stopped: None,
             failed: None,
         }
@@ -296,12 +361,12 @@ impl App {
         let s = &self.settings;
         // GPU composition needs the window's device; without one the framebuffer composes.
         let composed = s.gpu_compose.then(crate::compose::ComposedOutput::default);
-        let graphics = composed.as_ref().zip(self.gpu.as_ref()).map(|(output, gpu)| {
-            let (device, queue) = gpu.device_and_queue();
-            crate::compose::sink_factory(device, queue, output.clone(), gpu.gpu_pictures())
+        let graphics = composed.as_ref().zip(self.display.as_ref()).map(|(output, display)| {
+            crate::compose::sink_factory(display.clone(), output.clone(), s.smoothing, s.wants_gpu_pictures())
         });
         let composed = composed.filter(|_| graphics.is_some());
         self.composed_shown = crate::compose::Shown::default();
+        self.recovering = None;
         let target = Target {
             host: request.host.clone(),
             port: request.port,
@@ -364,7 +429,7 @@ impl App {
     }
 
     fn send(&self, events: Events) {
-        if events.is_empty() || !self.status.accepts_input() {
+        if events.is_empty() || !self.status.accepts_input() || self.recovering.is_some() {
             return;
         }
         if let Some(session) = &self.session {
@@ -482,6 +547,12 @@ impl App {
                 if let Some(dump) = &mut self.dump {
                     dump.connected(Instant::now());
                 }
+                if let Some(keys) = &mut self.remote_keys {
+                    keys.connected(Instant::now());
+                }
+                if let Some(lose) = &mut self.lose_device {
+                    lose.connected(Instant::now());
+                }
                 if let Some(current) = &mut self.current {
                     // The login worked: now it is safe to save the password, if asked to.
                     if let Some(password) = current.remember.take() {
@@ -513,6 +584,7 @@ impl App {
                 self.stopped = Some(reason);
                 self.clipboard_target.set(None);
                 self.session = None;
+                self.recovering = None;
                 if let Some(current) = self.current.take()
                     && reason == StopReason::AuthFailed
                     && current.from_store
@@ -737,6 +809,186 @@ impl App {
         }
     }
 
+    /// `--remote-keys`: sends every scripted key and mouse event now due to the session, through
+    /// the same translator and input queue as the keyboard and mouse. Events that fall due while
+    /// the session is not connected (a reconnect) are dropped, with a warning.
+    fn remote_keys_due(&mut self) {
+        let Some(keys) = self.remote_keys.as_mut() else { return };
+        let due = keys.take_due(Instant::now());
+        if due.is_empty() {
+            return;
+        }
+        for item in due {
+            match item {
+                crate::remote_keys::Due::Step(index) => {
+                    let Some(keys) = &self.remote_keys else { return };
+                    let Some(step) = keys.script.0.get(index) else { continue };
+                    tracing::info!(step = index + 1, of = keys.script.0.len(), "remote keys: {}", step.describe());
+                    if let crate::remote_keys::Step::Text(text) = step {
+                        tracing::debug!(text = %text, "remote keys: typing");
+                    }
+                }
+                crate::remote_keys::Due::Input(input) => {
+                    let events = input.events(&mut self.translator);
+                    if !self.status.accepts_input() || self.session.is_none() {
+                        tracing::warn!("remote keys: the session is not connected; a key or mouse event was dropped");
+                    }
+                    self.send(events);
+                }
+            }
+        }
+        if self.remote_keys.as_ref().is_some_and(crate::remote_keys::RemoteKeys::finished) {
+            tracing::info!("remote keys: script done");
+        }
+    }
+
+    /// A device for the window in the ladder's mode, on the first adapter that works (`previous`:
+    /// the backend of a device that was lost). The ladder follows what was built.
+    fn build_gpu(&mut self, window: Arc<Window>, previous: Option<wgpu::Backend>) -> anyhow::Result<Gpu> {
+        self.device_number += 1;
+        let number = self.device_number;
+        let proxy = self.proxy.clone();
+        let gpu = Gpu::new(window, self.ladder.mode(), previous, move |reason| {
+            // Never blocks: wgpu may call this from inside any of its calls.
+            let _ = proxy.send_event(UserEvent::DeviceLost { device: number, reason: reason.to_owned() });
+        })?;
+        if self.ladder.mode().gpu_pictures && gpu.display_device().gpu_pictures.is_none() {
+            self.ladder.without_gpu_pictures();
+        }
+        if gpu.is_software() {
+            self.ladder.on_software();
+        }
+        match &self.display {
+            Some(display) => display.set(gpu.display_device()),
+            None => self.display = Some(DisplaySlot::new(gpu.display_device())),
+        }
+        Ok(gpu)
+    }
+
+    /// The window's device `number` was lost (or its surface): build a new one, one rung lower when
+    /// it keeps being lost, or give up. The session stays connected: the framebuffer is uploaded
+    /// again; with GPU composition the connection is resumed, since its picture state was on the
+    /// lost device.
+    fn device_lost(&mut self, event_loop: &ActiveEventLoop, number: u64, reason: &str) {
+        let (Some(window), Some(old)) = (self.window.clone(), self.gpu.as_ref()) else { return };
+        if number != self.device_number {
+            tracing::debug!(number, %reason, "an earlier graphics device was lost; already replaced");
+            return;
+        }
+        let since = Instant::now();
+        // A sink on this device then stops, and the window asks for its connection to be resumed.
+        old.mark_lost(reason);
+        let (backend, adapter) = old.adapter();
+        tracing::warn!(%reason, ?backend, adapter, "the graphics device was lost; rebuilding the display");
+        let step = match self.ladder.on_loss(since) {
+            LossAction::GiveUp => {
+                let error = anyhow::anyhow!(
+                    "the graphics device was lost {REPEAT_LIMIT} times within a minute even on the software adapter ({reason})"
+                );
+                return self.give_up(event_loop, error);
+            }
+            LossAction::Rebuild { step, .. } => step,
+        };
+        if let Some(step) = step {
+            tracing::warn!("{}", step.describe());
+        }
+        // Everything on the dead device goes first: the overlay's renderer and textures with it.
+        self.gpu = None;
+        self.egui = None;
+        let gpu = match self.build_gpu(window.clone(), Some(backend)) {
+            Ok(gpu) => gpu,
+            Err(error) => return self.give_up(event_loop, error.context("cannot rebuild the display after the graphics device was lost")),
+        };
+        let (egui, has_icons) = new_egui(&window, gpu.max_texture_side());
+        self.egui = Some(egui);
+        self.has_icons = has_icons;
+        let (backend, adapter) = gpu.adapter();
+        let mode = self.ladder.mode();
+        tracing::info!(
+            elapsed_ms = since.elapsed().as_millis(),
+            ?backend,
+            adapter,
+            gpu_pictures = gpu.display_device().gpu_pictures.is_some(),
+            software = mode.software,
+            "display rebuilt after the graphics device was lost"
+        );
+        self.gpu = Some(gpu);
+        if let Some(session) = &self.session {
+            match &session.composed {
+                Some(composed) => {
+                    // Never show a texture of the dead device; the connection is resumed and its
+                    // server sends everything again.
+                    composed.display_lost();
+                    self.recovering = Some(Recovering { since, asked: None });
+                }
+                // The framebuffer has every pixel: the new texture gets all of them.
+                None => session.framebuffer.invalidate(),
+            }
+        }
+        self.request_redraw();
+    }
+
+    /// Nothing can draw the window any more: close the session and exit with `error`.
+    fn give_up(&mut self, event_loop: &ActiveEventLoop, error: anyhow::Error) {
+        tracing::error!(error = %format!("{error:#}"), "no display left; closing");
+        self.failed = Some(error);
+        self.closing = true;
+        self.gpu = None;
+        self.egui = None;
+        self.recovering = None;
+        match &self.session {
+            Some(session) => session.close(),
+            None => event_loop.exit(),
+        }
+    }
+
+    /// While a lost device is being replaced with GPU composition: asks the session to resume the
+    /// connection as long as it still draws on the dead device, again after `RESET_RETRY` (a
+    /// request while the session is busy is not remembered). Only while connected: a connection
+    /// made from now on gets the new device anyway. Done once a connection on the new device is up.
+    fn resume_stale_connection(&mut self, now: Instant) {
+        let Some(recovering) = &mut self.recovering else { return };
+        let Some(session) = &self.session else { return };
+        if self.status != Status::Connected {
+            return;
+        }
+        let Some(sink) = session.composed.as_ref().and_then(crate::compose::ComposedOutput::stale_sink) else {
+            let (backend, adapter) = self.gpu.as_ref().map_or((None, String::new()), |g| (Some(g.adapter().0), g.adapter().1.to_owned()));
+            tracing::info!(
+                elapsed_ms = now.saturating_duration_since(recovering.since).as_millis(),
+                ?backend,
+                adapter,
+                "display recovered: the session composes on the new graphics device"
+            );
+            self.recovering = None;
+            self.request_redraw();
+            return;
+        };
+        if recovering.asked.is_some_and(|(asked, at)| asked == sink && now.saturating_duration_since(at) < RESET_RETRY) {
+            return;
+        }
+        tracing::info!(sink, "asking the session to resume the connection on the new graphics device");
+        session.display_reset.request();
+        recovering.asked = Some((sink, now));
+    }
+
+    /// `--debug-lose-device-at`: destroys the window's device at every time now due.
+    fn lose_device_due(&mut self) {
+        let Some(plan) = self.lose_device.as_mut() else { return };
+        let due = plan.take_due(Instant::now());
+        if due.is_empty() {
+            return;
+        }
+        for seconds in due {
+            if let Some(gpu) = &self.gpu {
+                tracing::warn!(seconds, "--debug-lose-device-at: destroying the graphics device");
+                gpu.destroy_device();
+            }
+        }
+        // The next frame finds the device dead, should wgpu not have reported it yet.
+        self.request_redraw();
+    }
+
     /// The exit code must report a failure: a dump failed or did not happen.
     pub fn dump_failed(&self) -> bool {
         self.dump.as_ref().is_some_and(|d| d.failed || !d.finished())
@@ -779,7 +1031,11 @@ impl App {
                 desktop: (f32::from(dw), f32::from(dh)),
                 pan: self.pan,
             });
-        let card = self.status.text(Instant::now());
+        let card = self.status.text(Instant::now()).or_else(|| {
+            self.recovering
+                .as_ref()
+                .map(|_| ("Reconnecting…".to_owned(), "The graphics device was reset · restoring the remote desktop".to_owned()))
+        });
         let dim = if card.is_some() { RECONNECT_DIM } else { 0.0 };
         let can_remember = self.store.is_available();
         let pinned = self.pin_bar_pinned;
@@ -817,6 +1073,10 @@ impl App {
         let paint_jobs = egui.ctx.tessellate(output.shapes, output.pixels_per_point);
         let frame = UiFrame { paint_jobs, textures: output.textures_delta, pixels_per_point: output.pixels_per_point };
         let present = self.gpu.as_mut().and_then(|gpu| gpu.draw(layout, dim, frame));
+        if let Some(failure) = self.gpu.as_mut().and_then(Gpu::take_failure) {
+            let number = self.device_number;
+            self.device_lost(event_loop, number, failure);
+        }
         if self.session.is_some() {
             self.frame_log.redraw(Instant::now(), Redraw { uploaded_pixels, composed_frames, upload, present });
         }
@@ -832,7 +1092,7 @@ impl App {
             window.set_resizable(false);
         }
         let repaint_delay = output.viewport_output.values().map(|v| v.repaint_delay).min().unwrap_or(Duration::MAX);
-        let tick = if matches!(self.status, Status::Reconnecting { .. }) {
+        let tick = if matches!(self.status, Status::Reconnecting { .. }) || self.recovering.is_some() {
             Some(CARD_TICK)
         } else if show_pin_bar && self.info_open {
             Some(INFO_TICK)
@@ -859,27 +1119,19 @@ impl ApplicationHandler<UserEvent> for App {
             .with_window_icon(crate::icon::window_icon())
             .with_inner_size(winit::dpi::LogicalSize::new(480.0, 420.0))
             .with_resizable(false);
-        let started = event_loop.create_window(attributes).map_err(anyhow::Error::from).and_then(|w| {
-            let window = Arc::new(w);
-            let gpu = Gpu::new(window.clone(), self.settings.wants_gpu_pictures())?;
-            Ok((window, gpu))
-        });
-        match started {
-            Ok((window, gpu)) => {
-                let ctx = egui::Context::default();
-                let dark = window.theme() != Some(winit::window::Theme::Light);
-                let icons = rmstsc_platform::icon_font();
-                self.has_icons = icons.is_some();
-                crate::style::install(&ctx, rmstsc_platform::ui_font(), icons, rmstsc_platform::accent_colours(), dark);
-                let state = egui_winit::State::new(
-                    ctx.clone(),
-                    egui::ViewportId::ROOT,
-                    &window,
-                    Some(window.scale_factor() as f32),
-                    None,
-                    Some(gpu.max_texture_side()),
-                );
-                self.egui = Some(Egui { ctx, state });
+        let window = match event_loop.create_window(attributes) {
+            Ok(window) => Arc::new(window),
+            Err(e) => {
+                self.failed = Some(e.into());
+                event_loop.exit();
+                return;
+            }
+        };
+        match self.build_gpu(window.clone(), None) {
+            Ok(gpu) => {
+                let (egui, has_icons) = new_egui(&window, gpu.max_texture_side());
+                self.has_icons = has_icons;
+                self.egui = Some(egui);
                 self.window = Some(window);
                 self.gpu = Some(gpu);
                 self.start_or_ask();
@@ -894,6 +1146,7 @@ impl ApplicationHandler<UserEvent> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::Session(event) => self.session_event(event_loop, event),
+            UserEvent::DeviceLost { device, reason } => self.device_lost(event_loop, device, &reason),
             UserEvent::SystemKey(key, pressed) => {
                 tracing::debug!(?key, pressed, "captured system key");
                 // A release always goes through, so nothing stays held on the remote side.
@@ -974,15 +1227,20 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.lose_device_due();
+        self.resume_stale_connection(Instant::now());
+        self.remote_keys_due();
         self.dump_due();
         // Sleep until the next timed redraw (egui timers, the reconnect countdown), the next
-        // `--dump-frames` time, or the next event.
+        // `--dump-frames` time, the next `--remote-keys` event, or the next event.
         if self.wake_at.is_some_and(|at| at <= Instant::now()) {
             self.wake_at = None;
             self.request_redraw();
         }
         let next_dump = self.dump.as_ref().and_then(crate::dump::DumpPlan::next_due);
-        match self.wake_at.into_iter().chain(next_dump).min() {
+        let next_key = self.remote_keys.as_ref().and_then(crate::remote_keys::RemoteKeys::next_due);
+        let next_loss = self.lose_device.as_ref().and_then(crate::dump::Schedule::next_due);
+        match self.wake_at.into_iter().chain(next_dump).chain(next_key).chain(next_loss).min() {
             Some(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),
             None => event_loop.set_control_flow(ControlFlow::Wait),
         }

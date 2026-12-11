@@ -390,14 +390,131 @@ Steps:
 
 ## Task 5: AVC444 merge in a shader, and mstsc's deblock filter
 
-Doc 03, 2.2 and 2.3. The deblock filter is wanted, not optional (the user, 2026-12-10, after
-seeing the refinement waves). It needs the per-region QP values from the AVC420 metablock, which
-IronRDP parses but does not hand on. Until then AVC444 stays on the CPU path or is not advertised.
+The deblock filter is wanted, not optional (the user, 2026-12-10, after seeing the refinement
+waves).
+
+- [x] AVC444 merge in a shader: done in task 4 (the compositor), exact against IronRDP's CPU
+  implementation.
+- [x] What mstsc's filter is (static analysis of `mstscax.dll` 10.0.28000.3779 ARM64,
+  SHA-256 `d18411ff…e969b8`, 2026-12-11; shaders read in full, native code read as ARM64
+  disassembly, no decompiler). This corrects doc 03, sections 2.3 and 5:
+  - The threshold is fixed: `InputQpScale` is the constant 18.0 in an immutable buffer, so a
+    channel is smoothed when the range of its 8 taps is below 36/255. It is not derived from QP.
+  - Two passes on the BGRA picture after colour conversion and the AVC444 merge: horizontal
+    (taps x-4..x+3) into an intermediate texture, then vertical (y-4..y+3). Per channel: mean of
+    the 8 taps if `max - min < threshold`, else the centre tap; alpha untouched. A 4-pixel
+    border of the rectangle is passed through.
+  - What switches it on: the first rectangle of the frame whose luma-stream `qualityVal` has
+    bit 0 set and whose QP is 30 or more. Only that rectangle is filtered, all of it, not only
+    block edges. Under 16 x 16 mstsc fails the frame. Nothing is kept between frames.
+  - Only in the AVC444 hardware-decode path. No registry or policy switch, no CPU equivalent,
+    no other post-processing shader.
+- [x] What the host sends (2026-12-11, test VM, testufo full screen 2880 x 1800, 23 s, 1983
+  AVC444v2 pictures, 13,299 luma rectangles; `rmstsc_frames` line `Quant quality`, new):
+  QP 22 to 38, 93 % of rectangles at 30 or more; `qualityVal` only 44, 72, 86 and 100, never
+  odd; the progressive bit on 13 % of rectangles. **Rectangles meeting mstsc's condition: 0.**
+  So a faithful copy of mstsc's filter would never run on this content.
+  With a YouTube video playing in the page (not full screen; the user started it; 22 s, 1282
+  pictures, 159,714 rectangles, 55 frames per second): the same, QP 22 to 38, `qualityVal`
+  44, 72 and 100 only, **0 rectangles meeting the condition**. Not tried: video in full screen. Open in the measurement: the line reported
+  no auxiliary-stream rectangles at all, which needs checking against how AVC444v2 PDUs with
+  only a chroma stream are counted.
+- What the values do show: the refinement itself. A changed area arrives at quality 44 (QP 38)
+  and is re-sent at 72 and then 100 (QP 22), which is the "wave". A filter of our own could use
+  exactly that: smooth a rectangle while its quality is below 100, stop when it reaches 100.
+- [x] Decision (the user, 2026-12-11): build our own filter keyed on quality below 100, as an
+  option. No ready-made open-source filter fits (FFmpeg's are CPU and mostly GPL; mpv's and
+  libplacebo's are GLSL for another pipeline and know nothing of RDP's rectangles).
+- [x] `--smooth-coarse` (with `--gpu-compose`; `--smooth-debug` tints where it is active). A
+  per-surface mask marks pixels whose latest H.264 luma picture had quality below 100; their
+  output goes through mstsc's two-pass 8-tap rule in integer arithmetic (average when the range
+  of a channel is below the threshold, default 36; 4-pixel border unfiltered). The stored
+  surface is not changed; uploads, fills and final-quality pictures clear the mask, copies
+  carry it. Exact against a CPU reference in tests. Cost on the Adreno X2-90: about 1.5 ms of
+  GPU time for a fully masked 2880 x 1800 surface, nothing when off.
+- [x] First look against the test VM (2026-12-11, YouTube video in the page, 2880 x 1800):
+  the mask covers the video area and nothing else (about 2 million pixels masked, 60 to 90
+  million pixels filtered per second), no warnings, frame times unchanged. Same frame with and
+  without the filter (the rule applied offline to an unfiltered dump, 640 x 360 crop):
+  - threshold 36 (mstsc's): blocks in flat areas (a car window, a wall) are gone, strong edges
+    and subtitles stay sharp, but fine texture is visibly blurred (masonry joints, a face):
+    81 % of pixels changed, mean change 3.1 of 255;
+  - threshold 14: the blocks in flat areas are still removed and most texture is kept: 64 % of
+    pixels changed, mean change 1.5.
+  Judged by the agent from still pictures, not in motion and not by the user yet.
+- [x] `--smooth-threshold N` (default 36). `--remote-keys` (scripted key input to the remote
+  session, for unattended runs) works against the VM: the client opened a Wikipedia page in the
+  VM's browser and scrolled it up and down by itself.
+- [x] Text while scrolling (2026-12-11, same VM): the mask covers the text that has just
+  scrolled in (2 to 5 million pixels) and empties when scrolling stops. Same frame with and
+  without the filter (rule applied offline to an unfiltered dump taken mid-scroll): letters are
+  not blurred at either threshold (their contrast is far above it); the filter only removes the
+  faint noise around letters. Threshold 36 changes 31 % of pixels by 1.2 of 255 on average,
+  threshold 14 changes 20 % by 0.4. Judged by the agent from still pictures.
+- [x] The user's look in motion (2026-12-11): no visible difference with the filter at either
+  threshold; the artefacts are most visible when scrolling Settings in dark mode.
+- [x] That case reproduced unattended (`--remote-keys` now also takes `move:`, `click` and
+  `wheel:`; Settings > Installed apps on the VM, wheel up and down, dumps mid-scroll):
+  - With `--h264` the flat dark background arrives as patches of 16-pixel blocks that differ by
+    1 to 3 levels of 255 (quality 44, QP 38), plus ringing around text. The mask covers the
+    whole scrolling area, so the filter does run, but an 8-tap average only turns each step into
+    a short ramp; the patches stay. A wider flat-area filter (deband style, radius 4 to 16,
+    tried offline) reduces them a little and does not remove them.
+  - Without `--h264` (the default: Progressive and ClearCodec) the same background is clean
+    mid-scroll; there the coarse stage shows as blurred text that sharpens, not as blocks.
+  - The same scroll with `--gpu-decode` (DirectX 12, all pictures from the GPU decoder) shows
+    the same kind of block patches mid-scroll as CPU decode; they are in the stream, not made
+    by either decoder. (Different moments of the scroll, so compared by kind, not pixel by
+    pixel.)
+  So the blocks are the H.264 encoder's coarse first pass on the host, and a client-side
+  filter does not hide them. mstsc always takes H.264 from this host, which fits the user
+  having seen the same waves there.
+- [x] `--smooth-coarse` stays as an experimental option, off by default (the user,
+  2026-12-11): it removes blocks in video at the cost of texture and does nothing useful for
+  dark flat areas.
+- [ ] Open: whether `--h264` should stay off by
+  default for desktop work; whether the host can be made to start at a higher quality (image
+  quality policy on the host, or what the client reports for bandwidth; the host-side analysis
+  is with the user).
 
 ## Task 6: Fallbacks and device loss
 
-Hardware decode with shader conversion, else software decode. Recreate the device after
-`DXGI_ERROR_DEVICE_REMOVED` without dropping the session.
+- [x] Device loss (2026-12-11). Before, the window only logged it and then showed nothing or
+  panicked. Now:
+  - Default mode: device, surface, renderer and egui are rebuilt and the framebuffer uploaded
+    again; the session is not touched.
+  - `--gpu-compose`: the picture existed only on the lost device, so the window rebuilds the
+    device and asks the supervisor for a display reset: the connection is broken on purpose and
+    resumed with the reconnect cookie (the same path as a network drop; the server resends
+    everything). That resume is answered at once and does not use an attempt or a backoff; if
+    it fails, the real error decides, and a wrong password is still never retried (tests). The
+    reconnect card shows "The graphics device was reset" meanwhile. A lighter way without a
+    reconnect does not exist at the pinned IronRDP (no refresh request, and cache slots and
+    surfaces would stay lost).
+  - `--gpu-compose --gpu-decode`: the decoder is created per connection against the current
+    device, so the resumed connection shares textures with the new one; if it cannot, H.264 is
+    decoded on the CPU and uploaded as planes, with one warning (this also replaces the old
+    start-up fallback of GPU decode with read-back).
+  - Ladder on every build: the backend in use, the platform's other backends, the software
+    adapter, else exit with an error. Three losses within 60 s step down: GPU pictures off,
+    then software adapter only, then exit.
+  - wgpu's default uncaptured-error handler (a panic) is replaced; egui's buffer upload is
+    guarded.
+- [x] Tried against the test VM with `--debug-lose-device-at 6` (destroys the device 6 s after
+  connecting), full screen 2880 x 1800, `--h264`, dumps before and 14 s after:
+
+  | Mode | Display rebuilt in | Session | Picture after |
+  |---|---|---|---|
+  | Default | 140 ms (Vulkan) | stayed connected | identical to before in the still part |
+  | `--gpu-compose` | 125 ms, composing again after 361 ms | resumed once, no prompt | correct desktop |
+  | `--gpu-compose --gpu-decode` | 73 ms (DirectX 12), composing again after 327 ms | resumed once, no prompt | correct desktop, GPU pictures again |
+
+  No panic, exit code 0 in all three.
+- Not tested: a real driver reset or `DXGI_ERROR_DEVICE_REMOVED` (only `device.destroy()`),
+  docking, a changed adapter, the decoder's own D3D11 device dying, repeated loss against a
+  host (the step-down is unit-tested), `--gpu-decode` without `--gpu-compose` (no special
+  handling). A session already running with `--gpu-compose` cannot fall back to IronRDP's CPU
+  compositor without a new login; its last rung is our compositor on the software adapter.
 
 ## Task 7: Verification and docs
 

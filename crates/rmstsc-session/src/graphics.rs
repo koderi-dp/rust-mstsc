@@ -32,6 +32,25 @@ pub struct Rect {
     pub bottom: u16,
 }
 
+/// The quantization and quality the host gave an H.264 region (`quantQualityVals`, MS-RDPEGFX
+/// 2.2.4.4.2). A host refining an area sends it first at a lower quality and later at 100.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Quality {
+    /// The quantization parameter, 0 to 51.
+    pub qp: u8,
+    pub progressive: bool,
+    /// 0 to 100; 100 is the final picture.
+    pub quality: u8,
+}
+
+/// A region rectangle of an H.264 view as the server sent it, with its quality; `None` when the
+/// server sent fewer quality values than rectangles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Region {
+    pub rect: Rect,
+    pub quality: Option<Quality>,
+}
+
 /// A pixel position.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Point {
@@ -183,11 +202,12 @@ impl Picture<'_> {
     }
 }
 
-/// One view of an AVC444 update: its picture and its region rectangles as the server sent them.
+/// One view of an AVC444 update: its picture and its region rectangles as the server sent them,
+/// with their qualities.
 #[derive(Clone, Copy, Debug)]
 pub struct Avc444View<'a> {
     pub picture: Picture<'a>,
-    pub regions: &'a [Rect],
+    pub regions: &'a [Region],
 }
 
 /// Composes the graphics pipeline's surfaces into the desktop picture.
@@ -256,8 +276,9 @@ pub trait GraphicsSink: Send {
 
     /// An AVC420 update with region rectangles: each region, clipped to the surface and to the
     /// picture (an empty one is skipped), converted to RGB from the same coordinates of the picture
-    /// with the BT.709 full-range transform of MS-RDPEGFX 3.3.8.3.1.
-    fn avc420(&mut self, surface: u16, picture: Picture<'_>, regions: &[Rect]);
+    /// with the BT.709 full-range transform of MS-RDPEGFX 3.3.8.3.1. Each region comes with its
+    /// quality, which IronRDP's compositor does not use.
+    fn avc420(&mut self, surface: u16, picture: Picture<'_>, regions: &[Region]);
 
     /// An AVC420 update without region rectangles: `dest`, clipped to the surface, converted from
     /// the picture's top left corner (surface pixel (x, y) from picture pixel (x - dest.left,
@@ -283,26 +304,57 @@ pub trait GraphicsSink: Send {
 #[derive(Clone)]
 pub struct GraphicsSinkFactory {
     create: Arc<dyn Fn() -> Box<dyn GraphicsSink> + Send + Sync>,
-    gpu_pictures: Option<AdapterLuid>,
+    gpu_pictures: GpuPictures,
+}
+
+/// Which GPU pictures a factory's sinks take.
+#[derive(Clone)]
+enum GpuPictures {
+    None,
+    Fixed(AdapterLuid),
+    /// Asked when each connection starts.
+    Current(Arc<dyn Fn() -> Option<AdapterLuid> + Send + Sync>),
 }
 
 impl GraphicsSinkFactory {
     /// Sinks that take pictures as planes only.
     pub fn new(create: impl Fn() -> Box<dyn GraphicsSink> + Send + Sync + 'static) -> Self {
-        Self { create: Arc::new(create), gpu_pictures: None }
+        Self { create: Arc::new(create), gpu_pictures: GpuPictures::None }
     }
 
     /// The sinks also take [`Picture::Gpu`] pictures whose texture is on `adapter`. With H.264
     /// decoded on the GPU ([`crate::H264Decode::Gpu`]), the session then has the decoder keep its
     /// pictures on the GPU, on that adapter.
     pub fn with_gpu_pictures(mut self, adapter: AdapterLuid) -> Self {
-        self.gpu_pictures = Some(adapter);
+        self.gpu_pictures = GpuPictures::Fixed(adapter);
         self
     }
 
-    /// The adapter on which the sinks take GPU pictures, if they do.
+    /// Like [`Self::with_gpu_pictures`], for sinks whose device may be replaced during the session
+    /// (the window's graphics device was lost): `current` names the adapter on which the sinks
+    /// made from now on take GPU pictures, and is asked when each connection's decoder is made.
+    /// `None` means they take planes only; with [`crate::H264Decode::Gpu`] the decoder then
+    /// decodes on the CPU, since GPU decode read back to memory is slower than CPU decode
+    /// (measured 2026-12-10).
+    pub fn with_current_gpu_pictures(mut self, current: impl Fn() -> Option<AdapterLuid> + Send + Sync + 'static) -> Self {
+        self.gpu_pictures = GpuPictures::Current(Arc::new(current));
+        self
+    }
+
+    /// The adapter on which the sinks take GPU pictures, if they do (now).
     pub fn gpu_pictures(&self) -> Option<AdapterLuid> {
-        self.gpu_pictures
+        match &self.gpu_pictures {
+            GpuPictures::None => None,
+            GpuPictures::Fixed(adapter) => Some(*adapter),
+            GpuPictures::Current(current) => current(),
+        }
+    }
+
+    /// Whether [`Self::gpu_pictures`] follows a device that may change
+    /// ([`Self::with_current_gpu_pictures`]). Only the Windows decoder asks.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn follows_display(&self) -> bool {
+        matches!(self.gpu_pictures, GpuPictures::Current(_))
     }
 
     pub fn create(&self) -> Box<dyn GraphicsSink> {

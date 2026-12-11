@@ -190,17 +190,26 @@ pub enum H264Decode {
     Cpu,
 }
 
-/// The settings of the Windows decoder (Media Foundation) for the target: on the GPU with
-/// `Gpu`, and then with pictures that stay on the GPU when a graphics sink takes them, on the
-/// sink's adapter. Otherwise pictures are copied to memory.
+/// The settings of the Windows decoder (Media Foundation) for the target, as its first connection
+/// would get them (see [`decoder_options`]).
 #[cfg(windows)]
 fn media_foundation_options(target: &Target) -> ironrdp_client::h264::MediaFoundationOptions {
+    decoder_options(target.decode, target.graphics.as_ref())
+}
+
+/// The settings of the Windows decoder (Media Foundation) for a connection starting now: on the
+/// GPU with `Gpu`, and then with pictures that stay on the GPU when a graphics sink takes them, on
+/// the sink's adapter. Otherwise pictures are copied to memory, except for a sink factory that
+/// follows the window's display and can no longer take GPU pictures: then the CPU decodes.
+#[cfg(windows)]
+fn decoder_options(decode: H264Decode, graphics: Option<&GraphicsSinkFactory>) -> ironrdp_client::h264::MediaFoundationOptions {
     use ironrdp_client::h264::{AdapterLuid, HardwareDecode, MediaFoundationOptions, PictureOutput};
-    match target.decode {
+    match decode {
         H264Decode::Cpu => MediaFoundationOptions::default(),
-        H264Decode::Gpu => match target.graphics.as_ref().and_then(GraphicsSinkFactory::gpu_pictures) {
-            None => MediaFoundationOptions { hardware: HardwareDecode::Auto, ..Default::default() },
-            Some(luid) => MediaFoundationOptions {
+        H264Decode::Gpu => match graphics.map(|g| (g.gpu_pictures(), g.follows_display())) {
+            None | Some((None, false)) => MediaFoundationOptions { hardware: HardwareDecode::Auto, ..Default::default() },
+            Some((None, true)) => MediaFoundationOptions::default(),
+            Some((Some(luid), _)) => MediaFoundationOptions {
                 hardware: HardwareDecode::Auto,
                 output: PictureOutput::SharedTexture,
                 adapter: Some(AdapterLuid { low_part: luid.low_part, high_part: luid.high_part }),
@@ -344,9 +353,20 @@ impl IronRdpEngine {
             builder = builder.with_graphics_capabilities(Some(mstsc_graphics_capabilities()));
         }
         // On the GPU, Media Foundation falls back to the CPU by itself when the GPU cannot decode.
+        // A decoder is made for each connection; with a sink factory that follows the window's
+        // display, its settings are those of the display when the connection starts.
         #[cfg(windows)]
         {
-            let decoder = ironrdp_client::h264::H264DecoderFactory::media_foundation_with(media_foundation_options(target));
+            use ironrdp_client::h264::H264DecoderFactory;
+            let decoder = match target.graphics.clone().filter(GraphicsSinkFactory::follows_display) {
+                None => H264DecoderFactory::media_foundation_with(media_foundation_options(target)),
+                Some(graphics) => {
+                    let decode = target.decode;
+                    H264DecoderFactory::new(move || {
+                        H264DecoderFactory::media_foundation_with(decoder_options(decode, Some(&graphics))).create()
+                    })
+                }
+            };
             builder = builder.with_h264_decoder(Some(decoder));
         }
         if let Some(domain) = &target.domain {
@@ -519,6 +539,14 @@ pub(crate) fn classify_termination(result: &Result<GracefulDisconnectReason, imp
 }
 
 impl Engine for IronRdpEngine {
+    /// Shuts the session socket down: IronRDP sees a transport failure and, holding a reconnect
+    /// cookie, asks to resume (`ReconnectPrompt`), exactly as after a dropped link.
+    fn break_connection(&self) {
+        if !self.link.shutdown() {
+            tracing::debug!("no session socket to shut down");
+        }
+    }
+
     fn start(
         &self,
         events: mpsc::Sender<EngineEvent>,
@@ -1079,7 +1107,7 @@ mod tests {
         fn surface_to_cache(&mut self, _: u16, _: crate::graphics::Rect, _: u16) {}
         fn cache_to_surface(&mut self, _: u16, _: u16, _: &[crate::graphics::Point]) {}
         fn evict(&mut self, _: u16) {}
-        fn avc420(&mut self, _: u16, _: crate::graphics::Picture<'_>, _: &[crate::graphics::Rect]) {}
+        fn avc420(&mut self, _: u16, _: crate::graphics::Picture<'_>, _: &[crate::graphics::Region]) {}
         fn avc420_at(&mut self, _: u16, _: crate::graphics::Picture<'_>, _: crate::graphics::Rect) {}
         fn avc444(&mut self, _: u16, _: crate::graphics::Avc444Variant, _: Option<crate::graphics::Avc444View<'_>>, _: Option<crate::graphics::Avc444View<'_>>) {}
         fn start_frame(&mut self) {}
@@ -1137,6 +1165,32 @@ mod tests {
         assert_eq!(options(H264Decode::Cpu, Some(plain().with_gpu_pictures(luid))).output, PictureOutput::Memory);
         assert_eq!(options(H264Decode::Gpu, None), MediaFoundationOptions { hardware: HardwareDecode::Auto, ..Default::default() });
         assert_eq!(options(H264Decode::Gpu, Some(plain())), MediaFoundationOptions { hardware: HardwareDecode::Auto, ..Default::default() });
+    }
+    /// A factory that follows the window's display: each connection's decoder is set up for the
+    /// adapter named when the connection starts, and after the window lost the ability to take
+    /// pictures on the GPU (a new device that cannot import them) the decoder decodes on the CPU.
+    #[cfg(windows)]
+    #[test] fn the_decoder_follows_the_display_of_a_sink_factory_that_names_it_per_connection() {
+        use ironrdp_client::h264::{AdapterLuid as DecoderLuid, HardwareDecode, MediaFoundationOptions, PictureOutput};
+        let current = std::sync::Arc::new(std::sync::Mutex::new(Some(crate::graphics::AdapterLuid { low_part: 1, high_part: 0 })));
+        let source = current.clone();
+        let factory = crate::GraphicsSinkFactory::new(|| Box::new(NoSink)).with_current_gpu_pictures(move || *source.lock().unwrap());
+        let options = || decoder_options(H264Decode::Gpu, Some(&factory));
+        let shared = |low_part| MediaFoundationOptions {
+            hardware: HardwareDecode::Auto,
+            output: PictureOutput::SharedTexture,
+            adapter: Some(DecoderLuid { low_part, high_part: 0 }),
+        };
+        assert_eq!(options(), shared(1));
+        // A new device on another adapter (after a driver reset, say).
+        *current.lock().unwrap() = Some(crate::graphics::AdapterLuid { low_part: 2, high_part: 0 });
+        assert_eq!(options(), shared(2));
+        assert_eq!(factory.gpu_pictures(), Some(crate::graphics::AdapterLuid { low_part: 2, high_part: 0 }));
+        *current.lock().unwrap() = None;
+        assert_eq!(options(), MediaFoundationOptions::default(), "CPU decode, not GPU decode read back");
+        assert_eq!(factory.gpu_pictures(), None);
+        // CPU decode stays CPU decode.
+        assert_eq!(decoder_options(H264Decode::Cpu, Some(&factory)).hardware, HardwareDecode::Off);
     }
     #[test] fn the_frame_summary_counts_frames_with_gpu_pictures_and_with_planes() {
         let mut frames = EverySecond::<SessionFrames>::new();

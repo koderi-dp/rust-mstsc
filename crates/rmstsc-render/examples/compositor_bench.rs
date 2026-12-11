@@ -1,6 +1,8 @@
 //! Times the compositor's AVC444v2 path at 2880 x 1800 on each hardware backend that starts:
 //! uploading the two views' planes plus the GPU passes, measured to GPU completion, median of
-//! 100 frames. No pass or fail; for reading.
+//! 100 frames. Then the cost of smoothing coarse areas: the same updates with the whole surface
+//! coarse, and the whole surface drawn into the output again without any update, with smoothing
+//! off and with every pixel masked. No pass or fail; for reading.
 //!
 //! `cargo run --release -p rmstsc-render --example compositor_bench`
 
@@ -8,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use rmstsc_render::compositor::{Avc444Variant, Compositor, Picture, Rect, View, YuvPlanes};
+use rmstsc_render::compositor::{Avc444Variant, Compositor, Picture, Rect, Region, Smoothing, View, YuvPlanes};
 
 const WIDTH: u16 = 2880;
 const HEIGHT: u16 = 1800;
@@ -60,19 +62,41 @@ fn median(mut times: Vec<Duration>) -> Duration {
 }
 
 /// One frame: an AVC444v2 update with both views over `regions`, submitted, waited for.
-fn frame(device: &wgpu::Device, queue: &wgpu::Queue, compositor: &mut Compositor, main: &Planes, aux: &Planes, regions: &[Rect]) -> Duration {
+fn frame<R: Copy + Into<Region>>(device: &wgpu::Device, queue: &wgpu::Queue, compositor: &mut Compositor, main: &Planes, aux: &Planes, regions: &[R]) -> Duration {
     let start = Instant::now();
     compositor.start_frame();
     let main_view = View { picture: main.picture(), regions };
     let aux_view = View { picture: aux.picture(), regions };
     compositor.avc444(1, Avc444Variant::V2, Some(main_view), Some(aux_view)).expect("avc444");
     compositor.end_frame();
+    wait(device, queue);
+    start.elapsed()
+}
+
+/// One frame that only draws the whole surface into the output again.
+fn redraw(device: &wgpu::Device, queue: &wgpu::Queue, compositor: &mut Compositor) -> Duration {
+    let start = Instant::now();
+    compositor.start_frame();
+    compositor.invalidate(1, Rect { left: 0, top: 0, right: WIDTH, bottom: HEIGHT }).expect("invalidate");
+    compositor.end_frame();
+    wait(device, queue);
+    start.elapsed()
+}
+
+fn time(mut one: impl FnMut() -> Duration) -> f64 {
+    for _ in 0..10 {
+        one();
+    }
+    median((0..FRAMES).map(|_| one()).collect()).as_secs_f64() * 1000.0
+}
+
+/// Waits for the GPU to finish the work submitted so far.
+fn wait(device: &wgpu::Device, queue: &wgpu::Queue) {
     let done = Arc::new(AtomicBool::new(false));
     let flag = done.clone();
     queue.on_submitted_work_done(move || flag.store(true, Ordering::Release));
     device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
     assert!(done.load(Ordering::Acquire), "the frame's work is not done");
-    start.elapsed()
 }
 
 fn main() {
@@ -108,5 +132,26 @@ fn main() {
             let times: Vec<_> = (0..FRAMES).map(|_| frame(&device, &queue, &mut compositor, &main, &aux, regions)).collect();
             println!("  AVC444v2, both views, {name}: {:.2} ms", median(times).as_secs_f64() * 1000.0);
         }
+        println!("  whole surface drawn again, no smoothing: {:.2} ms", time(|| redraw(&device, &queue, &mut compositor)));
+
+        let mut smooth = Compositor::new(&device, &queue);
+        smooth.set_smoothing(Some(Smoothing::default()));
+        smooth.reset(WIDTH, HEIGHT);
+        smooth.create_surface(1, WIDTH, HEIGHT).expect("surface");
+        smooth.map_surface(1, 0, 0).expect("map");
+        let coarse = [Region { rect: full[0], quality: 44 }];
+        let ms = time(|| frame(&device, &queue, &mut smooth, &main, &aux, &coarse));
+        println!("  AVC444v2, both views, full surface coarse, smoothing on: {ms:.2} ms");
+        let stats = smooth.smoothing_stats();
+        assert_eq!(stats.masked_pixels, u64::from(WIDTH) * u64::from(HEIGHT), "every pixel masked");
+        let ms = time(|| redraw(&device, &queue, &mut smooth));
+        println!("  whole surface drawn again, every pixel masked, smoothing on: {ms:.2} ms");
+        let before = smooth.smoothing_stats().cpu_time;
+        let frames = 50;
+        for _ in 0..frames {
+            redraw(&device, &queue, &mut smooth);
+        }
+        let cpu = (smooth.smoothing_stats().cpu_time - before).as_secs_f64() * 1000.0 / f64::from(frames);
+        println!("  of which on the CPU recording the filter: {cpu:.3} ms");
     }
 }
