@@ -144,6 +144,20 @@ fn no_mouse_input_without_a_desktop() {
 }
 
 #[test]
+fn a_move_in_session_pixels_is_sent_as_it_is_and_shared_with_the_window_pointer() {
+    // A scripted move: no window, viewport or desktop size needed, no mapping, no clamp.
+    let mut t = InputTranslator::new();
+    assert_eq!(positions(&t.mouse_move_to_desktop(1234, 567)), [(1234, 567)]);
+    assert!(t.mouse_move_to_desktop(1234, 567).is_empty(), "no event when the pointer is already there");
+    // The same pointer as the window's: a button press lands at the last position of either.
+    let mut t = translator();
+    t.mouse_move_to_desktop(30, 40);
+    assert_eq!(positions(&t.mouse_button(MouseButton::Left, true)), [(30, 40)]);
+    t.mouse_move(PhysicalPosition::new(5.0, 6.0));
+    assert_eq!(positions(&t.mouse_button(MouseButton::Left, false)), [(5, 6)]);
+}
+
+#[test]
 fn wheel_lines_and_pixels_become_rotations() {
     let mut t = translator();
     let vertical = |events: &[FastPathInputEvent]| -> Vec<i16> {

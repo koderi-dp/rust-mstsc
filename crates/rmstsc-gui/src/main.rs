@@ -106,12 +106,15 @@ pub struct Args {
     /// frame-<SECONDS>.png), comma-separated, for example 5,10.5
     #[arg(long, value_name = "SECONDS,...", value_delimiter = ',', default_value = "5", requires = "dump_frames", value_parser = dump::parse_seconds)]
     dump_at: Vec<f64>,
-    /// Diagnostic: after connecting, send this scripted key sequence to the remote session
+    /// Diagnostic: after connecting, send this scripted sequence of keys and mouse actions to the
+    /// remote session
     ///
     /// Steps separated by ';', run once from the first connection: wait:<seconds>,
     /// text:<string> (typed as Unicode, '\;' and '\\' escape ';' and '\'), key:<combo> (for
-    /// example win+r, ctrl+l, alt+f4, enter, f11). Example: "key:win+r;wait:1;text:notepad;key:enter".
-    /// Nothing is pressed on this machine.
+    /// example win+r, ctrl+l, alt+f4, enter, f11), move:<x>,<y> (pointer to that session pixel),
+    /// click or click:right (at the last move), wheel:<notches> (at the last move; positive
+    /// scrolls up, negative down). Examples: "key:win+r;wait:1;text:notepad;key:enter",
+    /// "move:400,300;click;wheel:-3". Nothing is pressed or moved on this machine.
     #[arg(long, value_name = "SCRIPT", value_parser = remote_keys::parse_script)]
     remote_keys: Option<remote_keys::Script>,
 }
@@ -365,6 +368,15 @@ mod tests {
                 Step::Wait(1.0),
                 Step::Text("a;b".to_owned()),
                 Step::Key { name: "enter".to_owned(), keys: vec![KeyCode::Enter] },
+            ]
+        );
+        let args = Args::try_parse_from(["rmstsc-gui", "--remote-keys", "move:400,300;click;wheel:-3"]).unwrap();
+        assert_eq!(
+            args.remote_keys.unwrap().0,
+            [
+                Step::Move { x: 400, y: 300 },
+                Step::Click { button: winit::event::MouseButton::Left, x: 400, y: 300 },
+                Step::Wheel { notches: -3, x: 400, y: 300 },
             ]
         );
     }

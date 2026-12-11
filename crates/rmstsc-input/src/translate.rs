@@ -117,6 +117,14 @@ impl InputTranslator {
         self.db.apply([Operation::MouseMove(MousePosition { x, y })])
     }
 
+    /// The pointer moved to a desktop (session) pixel, given directly rather than as a window
+    /// position: for scripted input. Not mapped through the viewport and not clamped; nothing is
+    /// sent when the pointer is already there. The position is the same one window moves set, so a
+    /// later button or wheel event happens at whichever of the two moved last.
+    pub fn mouse_move_to_desktop(&mut self, x: u16, y: u16) -> Events {
+        self.db.apply([Operation::MouseMove(MousePosition { x, y })])
+    }
+
     /// The wheel or touchpad scrolled. One line (notch) is 120 rotation units; pixel deltas are
     /// sent as they are. IronRDP clamps the result to the protocol's range.
     pub fn wheel(&mut self, delta: MouseScrollDelta) -> Events {

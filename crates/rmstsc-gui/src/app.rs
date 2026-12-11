@@ -748,9 +748,9 @@ impl App {
         }
     }
 
-    /// `--remote-keys`: sends every scripted key event now due to the session, through the same
-    /// translator and input queue as the keyboard. Events that fall due while the session is not
-    /// connected (a reconnect) are dropped, with a warning.
+    /// `--remote-keys`: sends every scripted key and mouse event now due to the session, through
+    /// the same translator and input queue as the keyboard and mouse. Events that fall due while
+    /// the session is not connected (a reconnect) are dropped, with a warning.
     fn remote_keys_due(&mut self) {
         let Some(keys) = self.remote_keys.as_mut() else { return };
         let due = keys.take_due(Instant::now());
@@ -770,7 +770,7 @@ impl App {
                 crate::remote_keys::Due::Input(input) => {
                     let events = input.events(&mut self.translator);
                     if !self.status.accepts_input() || self.session.is_none() {
-                        tracing::warn!("remote keys: the session is not connected; a key event was dropped");
+                        tracing::warn!("remote keys: the session is not connected; a key or mouse event was dropped");
                     }
                     self.send(events);
                 }

@@ -1,13 +1,16 @@
-//! `--remote-keys`: the script parser, the key combinations as RDP events, and the schedule.
+//! `--remote-keys`: the script parser, the key combinations and mouse steps as RDP events, and the
+//! schedule.
 #![allow(clippy::unwrap_used)]
 
 use std::time::{Duration, Instant};
 
 use ironrdp_pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags};
+use ironrdp_pdu::input::mouse::{MousePdu, PointerFlags};
 use rmstsc_input::InputTranslator;
+use winit::event::MouseButton;
 use winit::keyboard::KeyCode;
 
-use super::{Due, EVENT_GAP, KeyInput, RemoteKeys, Script, Step, combo_inputs, parse_combo, parse_script};
+use super::{Due, EVENT_GAP, Input, RemoteKeys, Script, Step, combo_inputs, parse_combo, parse_script};
 
 fn key(name: &str, keys: &[KeyCode]) -> Step {
     Step::Key { name: name.to_owned(), keys: keys.to_vec() }
@@ -88,6 +91,9 @@ fn bad_scripts_are_rejected_with_the_step_named() {
         ("key:pause", "pause"),
         ("text:a\tb", "control character"),
         ("TEXT:a", "step 1"),
+        ("click", "move:"),
+        ("wheel:1", "move:"),
+        ("text:a;click:right;move:1,1", "step 2"),
     ] {
         let error = parse_script(bad).unwrap_err();
         assert!(error.contains(expected), "{bad:?}: {error}");
@@ -142,11 +148,70 @@ fn key_names_cover_the_common_keys_case_insensitively() {
     assert!(parse_combo("f0").is_err());
 }
 
+#[test]
+fn mouse_steps_are_parsed_with_the_scripted_position() {
+    let script = parse_script("move:100,200;click;wheel:3;move: 5 , 7 ;click:right;wheel:-2;move:0,0;click").unwrap();
+    assert_eq!(
+        script.0,
+        [
+            Step::Move { x: 100, y: 200 },
+            Step::Click { button: MouseButton::Left, x: 100, y: 200 },
+            Step::Wheel { notches: 3, x: 100, y: 200 },
+            Step::Move { x: 5, y: 7 },
+            Step::Click { button: MouseButton::Right, x: 5, y: 7 },
+            Step::Wheel { notches: -2, x: 5, y: 7 },
+            Step::Move { x: 0, y: 0 },
+            Step::Click { button: MouseButton::Left, x: 0, y: 0 },
+        ]
+    );
+    // The largest pixel a session can have; mixed with key steps.
+    assert_eq!(
+        parse_script("key:enter;move:65535,65535;wait:1;click").unwrap().0,
+        [
+            key("enter", &[KeyCode::Enter]),
+            Step::Move { x: 65535, y: 65535 },
+            Step::Wait(1.0),
+            Step::Click { button: MouseButton::Left, x: 65535, y: 65535 },
+        ]
+    );
+}
+
+#[test]
+fn bad_mouse_steps_are_rejected() {
+    for (bad, expected) in [
+        // A click or wheel needs a position from an earlier move.
+        ("click", "move:"),
+        ("click:right", "move:"),
+        ("wheel:-1", "move:"),
+        ("wheel:2;move:1,1", "move:"),
+        // Positions: two non-negative whole pixels.
+        ("move:-1,5", "negative"),
+        ("move:5,-1", "negative"),
+        ("move:1", "move:<x>,<y>"),
+        ("move:", "move:<x>,<y>"),
+        ("move:1,2,3", "move:<x>,<y>"),
+        ("move:1.5,2", "pixel"),
+        ("move:a,2", "pixel"),
+        ("move:65536,0", "pixel"),
+        // Buttons: left (the default) or right.
+        ("move:1,1;click:middle", "click"),
+        ("move:1,1;click:", "click"),
+        // Notches: a non-zero whole number.
+        ("move:1,1;wheel:0", "zero"),
+        ("move:1,1;wheel:", "wheel"),
+        ("move:1,1;wheel:1.5", "wheel"),
+        ("move:1,1;wheel:up", "wheel"),
+    ] {
+        let error = parse_script(bad).unwrap_err();
+        assert!(error.contains(expected), "{bad:?}: {error}");
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Combinations as RDP events
 
 /// The fast-path events for `inputs`, through the window's own translator.
-fn events(inputs: &[KeyInput]) -> Vec<FastPathInputEvent> {
+fn events(inputs: &[Input]) -> Vec<FastPathInputEvent> {
     let mut translator = InputTranslator::new();
     inputs.iter().flat_map(|input| input.events(&mut translator)).collect()
 }
@@ -166,15 +231,15 @@ fn modifiers_go_down_in_order_and_up_in_reverse_around_the_key() {
     assert_eq!(
         combo_inputs(&keys),
         [
-            KeyInput::Key(KeyCode::ControlLeft, true),
-            KeyInput::Key(KeyCode::ShiftLeft, true),
-            KeyInput::Key(KeyCode::Escape, true),
-            KeyInput::Key(KeyCode::Escape, false),
-            KeyInput::Key(KeyCode::ShiftLeft, false),
-            KeyInput::Key(KeyCode::ControlLeft, false),
+            Input::Key(KeyCode::ControlLeft, true),
+            Input::Key(KeyCode::ShiftLeft, true),
+            Input::Key(KeyCode::Escape, true),
+            Input::Key(KeyCode::Escape, false),
+            Input::Key(KeyCode::ShiftLeft, false),
+            Input::Key(KeyCode::ControlLeft, false),
         ]
     );
-    assert_eq!(combo_inputs(&parse_combo("f11").unwrap()), [KeyInput::Key(KeyCode::F11, true), KeyInput::Key(KeyCode::F11, false)]);
+    assert_eq!(combo_inputs(&parse_combo("f11").unwrap()), [Input::Key(KeyCode::F11, true), Input::Key(KeyCode::F11, false)]);
 }
 
 #[test]
@@ -213,7 +278,7 @@ fn text_is_typed_as_unicode_key_events_down_then_up_per_character() {
     let inputs = super::step_inputs(&steps.0[0]);
     assert_eq!(
         inputs,
-        [KeyInput::Unicode('H', true), KeyInput::Unicode('H', false), KeyInput::Unicode('é', true), KeyInput::Unicode('é', false)]
+        [Input::Unicode('H', true), Input::Unicode('H', false), Input::Unicode('é', true), Input::Unicode('é', false)]
     );
     assert_eq!(
         events(&inputs),
@@ -225,6 +290,92 @@ fn text_is_typed_as_unicode_key_events_down_then_up_per_character() {
         ]
     );
     assert!(super::step_inputs(&Step::Wait(1.0)).is_empty());
+}
+
+fn mouse(flags: PointerFlags, wheel: i16, x: u16, y: u16) -> FastPathInputEvent {
+    FastPathInputEvent::MouseEvent(MousePdu { flags, number_of_wheel_rotation_units: wheel, x_position: x, y_position: y })
+}
+
+/// The inputs of every step of `script`, in order.
+fn script_inputs(script: &str) -> Vec<Input> {
+    parse_script(script).unwrap().0.iter().flat_map(super::step_inputs).collect()
+}
+
+#[test]
+fn a_move_sends_the_pointer_to_that_session_pixel() {
+    let inputs = script_inputs("move:100,200");
+    assert_eq!(inputs, [Input::Move { x: 100, y: 200 }]);
+    // Session pixels as they are: no window, viewport or desktop size is involved.
+    assert_eq!(events(&inputs), [mouse(PointerFlags::MOVE, 0, 100, 200)]);
+}
+
+#[test]
+fn a_click_presses_and_releases_the_button_at_the_scripted_position() {
+    let inputs = script_inputs("move:100,200;click;move:7,8;click:right");
+    let left = |pressed| Input::Button { button: MouseButton::Left, pressed, x: 100, y: 200 };
+    let right = |pressed| Input::Button { button: MouseButton::Right, pressed, x: 7, y: 8 };
+    assert_eq!(inputs, [Input::Move { x: 100, y: 200 }, left(true), left(false), Input::Move { x: 7, y: 8 }, right(true), right(false)]);
+    assert_eq!(
+        events(&inputs),
+        [
+            mouse(PointerFlags::MOVE, 0, 100, 200),
+            mouse(PointerFlags::DOWN | PointerFlags::LEFT_BUTTON, 0, 100, 200),
+            mouse(PointerFlags::LEFT_BUTTON, 0, 100, 200),
+            mouse(PointerFlags::MOVE, 0, 7, 8),
+            mouse(PointerFlags::DOWN | PointerFlags::RIGHT_BUTTON, 0, 7, 8),
+            mouse(PointerFlags::RIGHT_BUTTON, 0, 7, 8),
+        ]
+    );
+}
+
+#[test]
+fn a_click_first_brings_back_a_pointer_the_local_mouse_moved_away() {
+    // The real mouse shares the translator: if it moved the remote pointer since the scripted
+    // move, the click puts it back first, so the press lands where the script says.
+    let mut translator = InputTranslator::new();
+    let move_events = Input::Move { x: 100, y: 200 }.events(&mut translator);
+    assert_eq!(move_events.as_slice(), [mouse(PointerFlags::MOVE, 0, 100, 200)]);
+    let local = translator.mouse_move_to_desktop(5, 5);
+    assert_eq!(local.as_slice(), [mouse(PointerFlags::MOVE, 0, 5, 5)]);
+    let press = Input::Button { button: MouseButton::Left, pressed: true, x: 100, y: 200 }.events(&mut translator);
+    assert_eq!(
+        press.as_slice(),
+        [mouse(PointerFlags::MOVE, 0, 100, 200), mouse(PointerFlags::DOWN | PointerFlags::LEFT_BUTTON, 0, 100, 200)]
+    );
+}
+
+#[test]
+fn a_wheel_step_sends_one_vertical_notch_of_120_units_per_event_positive_up() {
+    let up = script_inputs("move:10,20;wheel:2");
+    assert_eq!(up, [Input::Move { x: 10, y: 20 }, Input::Wheel { up: true, x: 10, y: 20 }, Input::Wheel { up: true, x: 10, y: 20 }]);
+    assert_eq!(
+        events(&up),
+        [
+            mouse(PointerFlags::MOVE, 0, 10, 20),
+            mouse(PointerFlags::VERTICAL_WHEEL, 120, 10, 20),
+            mouse(PointerFlags::VERTICAL_WHEEL, 120, 10, 20),
+        ]
+    );
+    let down = script_inputs("move:10,20;wheel:-3");
+    assert_eq!(down.len(), 4);
+    assert_eq!(&events(&down)[1..], [mouse(PointerFlags::VERTICAL_WHEEL, -120, 10, 20); 3]);
+}
+
+#[test]
+fn wheel_notches_go_on_the_wire_as_mstsc_sends_them() {
+    // MS-RDPBCGR 2.2.8.1.1.3.1.1.3: the rotation is a 9-bit two's-complement value whose sign bit
+    // is PTRFLAGS_WHEEL_NEGATIVE; positive turns the wheel away from the user (scrolls up), as a
+    // positive WM_MOUSEWHEEL delta does on Windows.
+    let wire = |notch: &str| {
+        let inputs = script_inputs(&format!("move:1,2;wheel:{notch}"));
+        let FastPathInputEvent::MouseEvent(pdu) = events(&inputs)[1] else { panic!("not a mouse event") };
+        let bytes = ironrdp_pdu::encode_vec(&pdu).unwrap();
+        u16::from_le_bytes([bytes[0], bytes[1]])
+    };
+    // VERTICAL_WHEEL (0x0200) | 120 (0x78).
+    assert_eq!(wire("1"), 0x0278);
+    // VERTICAL_WHEEL | WHEEL_NEGATIVE (0x0100) | -120 as 9 bits (0x188, low byte 0x88).
+    assert_eq!(wire("-1"), 0x0388);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -260,8 +411,8 @@ fn events_are_due_in_order_with_the_scripted_waits_and_a_gap_between_events() {
     keys.connected(t0);
     assert_eq!(keys.next_due(), Some(t0), "the first step starts when the session is up");
     let taken = run(&mut keys, t0, Duration::from_secs(5));
-    let k = |code, pressed| Due::Input(KeyInput::Key(code, pressed));
-    let u = |c, pressed| Due::Input(KeyInput::Unicode(c, pressed));
+    let k = |code, pressed| Due::Input(Input::Key(code, pressed));
+    let u = |c, pressed| Due::Input(Input::Unicode(c, pressed));
     assert_eq!(
         taken,
         [
@@ -289,6 +440,40 @@ fn events_are_due_in_order_with_the_scripted_waits_and_a_gap_between_events() {
 }
 
 #[test]
+fn mouse_steps_share_the_schedule_and_the_gap_with_key_steps() {
+    let mut keys = RemoteKeys::new(parse_script("move:50,60;click;wait:0.5;wheel:-2;key:enter;click:right").unwrap());
+    let t0 = Instant::now();
+    keys.connected(t0);
+    let taken = run(&mut keys, t0, Duration::from_secs(5));
+    let i = Due::Input;
+    let left = |pressed| i(Input::Button { button: MouseButton::Left, pressed, x: 50, y: 60 });
+    let right = |pressed| i(Input::Button { button: MouseButton::Right, pressed, x: 50, y: 60 });
+    let wheel_down = i(Input::Wheel { up: false, x: 50, y: 60 });
+    assert_eq!(
+        taken,
+        [
+            (0, Due::Step(0)),
+            (0, i(Input::Move { x: 50, y: 60 })),
+            (30, Due::Step(1)),
+            (30, left(true)),
+            (60, left(false)),
+            (90, Due::Step(2)),
+            // Half a second, then one event per notch, 30 ms apart.
+            (590, Due::Step(3)),
+            (590, wheel_down),
+            (620, wheel_down),
+            (650, Due::Step(4)),
+            (650, i(Input::Key(KeyCode::Enter, true))),
+            (680, i(Input::Key(KeyCode::Enter, false))),
+            (710, Due::Step(5)),
+            (710, right(true)),
+            (740, right(false)),
+        ]
+    );
+    assert!(keys.finished());
+}
+
+#[test]
 fn a_reconnect_neither_restarts_nor_moves_the_script() {
     let mut keys = RemoteKeys::new(parse_script("key:a;wait:10;key:b").unwrap());
     let t0 = Instant::now();
@@ -299,7 +484,7 @@ fn a_reconnect_neither_restarts_nor_moves_the_script() {
     let rest = keys.take_due(t0 + Duration::from_secs(60));
     assert_eq!(
         rest,
-        [Due::Step(2), Due::Input(KeyInput::Key(KeyCode::KeyB, true)), Due::Input(KeyInput::Key(KeyCode::KeyB, false))]
+        [Due::Step(2), Due::Input(Input::Key(KeyCode::KeyB, true)), Due::Input(Input::Key(KeyCode::KeyB, false))]
     );
     assert!(keys.finished());
     keys.connected(t0 + Duration::from_secs(70));
@@ -312,7 +497,7 @@ fn a_late_wakeup_takes_everything_due_in_order() {
     let t0 = Instant::now();
     keys.connected(t0);
     let all = keys.take_due(t0 + Duration::from_secs(1));
-    let inputs: Vec<KeyInput> = all.iter().filter_map(|d| if let Due::Input(i) = d { Some(*i) } else { None }).collect();
+    let inputs: Vec<Input> = all.iter().filter_map(|d| if let Due::Input(i) = d { Some(*i) } else { None }).collect();
     assert_eq!(
         events(&inputs),
         [
@@ -331,4 +516,14 @@ fn step_descriptions_do_not_contain_the_typed_text() {
     let script = parse_script("text:secret-ish;key:win+r;wait:2.5").unwrap();
     let described: Vec<String> = script.0.iter().map(Step::describe).collect();
     assert_eq!(described, ["text, 10 characters", "key win+r", "wait 2.5 s"]);
+}
+
+#[test]
+fn mouse_step_descriptions_name_the_position() {
+    let script = parse_script("move:10,20;click;click:right;wheel:3;wheel:-1").unwrap();
+    let described: Vec<String> = script.0.iter().map(Step::describe).collect();
+    assert_eq!(
+        described,
+        ["move to 10,20", "click left at 10,20", "click right at 10,20", "wheel up 3 at 10,20", "wheel down 1 at 10,20"]
+    );
 }

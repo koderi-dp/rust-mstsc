@@ -1,6 +1,6 @@
-//! `--remote-keys SCRIPT`: a diagnostic that types a scripted key sequence into the remote session,
-//! so an unattended measurement can make the remote desktop do things (open a page, go full
-//! screen) without a person and without pressing keys on the local machine.
+//! `--remote-keys SCRIPT`: a diagnostic that sends a scripted sequence of keys and mouse actions to
+//! the remote session, so an unattended measurement can make the remote desktop do things (open a
+//! page, go full screen, scroll) without a person and without pressing keys on the local machine.
 //!
 //! # Script
 //!
@@ -14,23 +14,33 @@
 //! - `key:<combo>`: press and release a combination such as `win+r`, `ctrl+l`, `alt+f4`, `f11`.
 //!   Names are case-insensitive and joined by `+`; every name but the last must be a modifier.
 //!   Modifiers go down in order, then the key goes down and up, then the modifiers go up in reverse.
+//! - `move:<x>,<y>`: move the remote pointer to that pixel of the session (whole, non-negative).
+//! - `click` / `click:right`: press and release the left (or right) button at the position of the
+//!   last `move:`.
+//! - `wheel:<notches>`: turn the vertical wheel at the position of the last `move:`, one event of
+//!   120 units per notch; positive scrolls up (away from the user), negative down.
 //!
-//! Whitespace around a step is ignored, and the script may end with `;`.
+//! `click` and `wheel` need a `move:` earlier in the script. Whitespace around a step is ignored,
+//! and the script may end with `;`.
 //!
 //! # Path
 //!
 //! The events go through the window's [`InputTranslator`] and its session input queue, the same
-//! path as the real keyboard, and only while the session is connected. Keys are set-1 scancodes
-//! (with the extended flag where the key has one); text is `TS_FP_UNICODE_KEYBOARD_EVENT`. Each
-//! event is [`EVENT_GAP`] after the one before, so the server sees them in order and as separate
-//! key strokes.
+//! path as the real keyboard and mouse, and only while the session is connected. Keys are set-1
+//! scancodes (with the extended flag where the key has one); text is
+//! `TS_FP_UNICODE_KEYBOARD_EVENT`; mouse steps are `TS_FP_POINTER_EVENT`. The real mouse shares the
+//! translator's pointer position, so a click or wheel event first moves the pointer back to the
+//! scripted position if the local mouse moved it (no extra event otherwise). Each event is
+//! [`EVENT_GAP`] after the one before, so the server sees them in order and as separate key strokes
+//! and notches.
 
 use std::time::{Duration, Instant};
 
 use rmstsc_input::{Events, InputTranslator};
+use winit::event::{MouseButton, MouseScrollDelta};
 use winit::keyboard::KeyCode;
 
-/// The pause after each key event.
+/// The pause after each key or mouse event.
 pub const EVENT_GAP: Duration = Duration::from_millis(30);
 
 /// One step of a script.
@@ -42,6 +52,12 @@ pub enum Step {
     Text(String),
     /// A combination: `name` as written (lower case, no spaces), `keys` with the modifiers first.
     Key { name: String, keys: Vec<KeyCode> },
+    /// Move the pointer to a session pixel.
+    Move { x: u16, y: u16 },
+    /// Press and release `button` (left or right) at the scripted position (`x`, `y`).
+    Click { button: MouseButton, x: u16, y: u16 },
+    /// Turn the vertical wheel by `notches` (positive = up, never 0) at the scripted position.
+    Wheel { notches: i32, x: u16, y: u16 },
 }
 
 impl Step {
@@ -51,6 +67,15 @@ impl Step {
             Step::Wait(seconds) => format!("wait {seconds} s"),
             Step::Text(text) => format!("text, {} characters", text.chars().count()),
             Step::Key { name, .. } => format!("key {name}"),
+            Step::Move { x, y } => format!("move to {x},{y}"),
+            Step::Click { button, x, y } => {
+                let side = if *button == MouseButton::Right { "right" } else { "left" };
+                format!("click {side} at {x},{y}")
+            }
+            Step::Wheel { notches, x, y } => {
+                let direction = if *notches > 0 { "up" } else { "down" };
+                format!("wheel {direction} {} at {x},{y}", notches.unsigned_abs())
+            }
         }
     }
 }
@@ -59,22 +84,43 @@ impl Step {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Script(pub Vec<Step>);
 
-/// One key going down or up.
+/// One scripted input event: a key or button going down or up, a pointer move, or a wheel notch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KeyInput {
+pub enum Input {
     /// A key by its position (scancode), `true` when pressed.
     Key(KeyCode, bool),
     /// A character (Unicode key event), `true` when pressed.
     Unicode(char, bool),
+    /// The pointer moves to a session pixel.
+    Move { x: u16, y: u16 },
+    /// A button goes down or up at a session pixel.
+    Button { button: MouseButton, pressed: bool, x: u16, y: u16 },
+    /// One vertical wheel notch (120 units) at a session pixel, `up` away from the user.
+    Wheel { up: bool, x: u16, y: u16 },
 }
 
-impl KeyInput {
+impl Input {
     /// The fast-path events for this input, through the window's translator (which keeps track of
-    /// what is held, so a focus loss releases scripted keys too).
+    /// what is held, so a focus loss releases scripted keys and buttons too). A button or wheel
+    /// event first moves the pointer to its position, which sends nothing unless the local mouse
+    /// moved it away since the scripted move.
     pub fn events(self, translator: &mut InputTranslator) -> Events {
         match self {
-            KeyInput::Key(code, pressed) => translator.key(code, pressed),
-            KeyInput::Unicode(character, pressed) => translator.unicode(character, pressed),
+            Input::Key(code, pressed) => translator.key(code, pressed),
+            Input::Unicode(character, pressed) => translator.unicode(character, pressed),
+            Input::Move { x, y } => translator.mouse_move_to_desktop(x, y),
+            Input::Button { button, pressed, x, y } => {
+                let mut events = translator.mouse_move_to_desktop(x, y);
+                events.extend(translator.mouse_button(button, pressed));
+                events
+            }
+            Input::Wheel { up, x, y } => {
+                let mut events = translator.mouse_move_to_desktop(x, y);
+                // The same path as a real wheel's line delta: positive lines are away from the user.
+                let lines = if up { 1.0 } else { -1.0 };
+                events.extend(translator.wheel(MouseScrollDelta::LineDelta(0.0, lines)));
+                events
+            }
         }
     }
 }
@@ -89,13 +135,20 @@ pub fn parse_script(text: &str) -> Result<Script, String> {
     if raw.last().is_some_and(|step| step.trim().is_empty()) {
         raw.pop();
     }
+    // The position of the last `move:`, for the clicks and wheel turns after it.
+    let mut position = None;
     let steps = raw
         .iter()
         .enumerate()
-        .map(|(i, step)| parse_step(step).map_err(|e| format!("step {} ({:?}): {e}", i + 1, step.trim())))
+        .map(|(i, step)| {
+            parse_step(step, &mut position).map_err(|e| format!("step {} ({:?}): {e}", i + 1, step.trim()))
+        })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(Script(steps))
 }
+
+/// The most notches one `wheel:` step may turn, so a typo cannot schedule hours of scrolling.
+const MAX_NOTCHES: u32 = 1000;
 
 /// Splits at unescaped `;` and resolves the `\;` and `\\` escapes.
 fn split(text: &str) -> Result<Vec<String>, String> {
@@ -116,13 +169,24 @@ fn split(text: &str) -> Result<Vec<String>, String> {
     Ok(steps)
 }
 
-fn parse_step(step: &str) -> Result<Step, String> {
+/// Parses one step; `position` is the last scripted pointer position, updated by `move:`.
+fn parse_step(step: &str, position: &mut Option<(u16, u16)>) -> Result<Step, String> {
     let step = step.trim_start();
     if step.trim().is_empty() {
         return Err("the step is empty".to_owned());
     }
+    let needs_position = |kind: &str| {
+        position.ok_or_else(|| format!("{kind} needs a position: put a move:<x>,<y> step before it"))
+    };
+    if step.trim_end() == "click" {
+        let (x, y) = needs_position("click")?;
+        return Ok(Step::Click { button: MouseButton::Left, x, y });
+    }
     let Some((kind, value)) = step.split_once(':') else {
-        return Err("expected wait:<seconds>, text:<string> or key:<combo>".to_owned());
+        return Err(
+            "expected wait:<seconds>, text:<string>, key:<combo>, move:<x>,<y>, click, click:right or wheel:<notches>"
+                .to_owned(),
+        );
     };
     match kind.trim_end() {
         "wait" => crate::dump::parse_seconds(value).map(Step::Wait),
@@ -140,8 +204,49 @@ fn parse_step(step: &str) -> Result<Step, String> {
             let name = value.split('+').map(|n| n.trim().to_ascii_lowercase()).collect::<Vec<_>>().join("+");
             Ok(Step::Key { name, keys })
         }
-        other => Err(format!("unknown step kind {other:?}; expected wait, text or key")),
+        "move" => {
+            let (x, y) = parse_pixel_pair(value)?;
+            *position = Some((x, y));
+            Ok(Step::Move { x, y })
+        }
+        "click" => {
+            if value.trim() != "right" {
+                return Err(format!("expected click or click:right, not click:{}", value.trim()));
+            }
+            let (x, y) = needs_position("click")?;
+            Ok(Step::Click { button: MouseButton::Right, x, y })
+        }
+        "wheel" => {
+            let notches = value
+                .trim()
+                .parse::<i32>()
+                .map_err(|_| format!("wheel: expected a whole number of notches (negative scrolls down), not {:?}", value.trim()))?;
+            if notches == 0 {
+                return Err("wheel: the number of notches cannot be zero".to_owned());
+            }
+            if notches.unsigned_abs() > MAX_NOTCHES {
+                return Err(format!("wheel: at most {MAX_NOTCHES} notches in one step"));
+            }
+            let (x, y) = needs_position("wheel")?;
+            Ok(Step::Wheel { notches, x, y })
+        }
+        other => Err(format!("unknown step kind {other:?}; expected wait, text, key, move, click or wheel")),
     }
+}
+
+/// Parses `<x>,<y>`: a session pixel, two whole non-negative numbers.
+fn parse_pixel_pair(value: &str) -> Result<(u16, u16), String> {
+    let parts: Vec<&str> = value.split(',').map(str::trim).collect();
+    let [x, y] = parts.as_slice() else {
+        return Err(format!("expected move:<x>,<y>, not move:{}", value.trim()));
+    };
+    let pixel = |text: &str| {
+        if text.starts_with('-') {
+            return Err(format!("move: a position cannot be negative ({text})"));
+        }
+        text.parse::<u16>().map_err(|_| format!("move: {text:?} is not a pixel (a whole number from 0 to 65535)"))
+    };
+    Ok((pixel(x)?, pixel(y)?))
 }
 
 /// Parses a combination such as `ctrl+shift+esc`: the keys in pressing order.
@@ -165,18 +270,27 @@ pub fn parse_combo(text: &str) -> Result<Vec<KeyCode>, String> {
 }
 
 /// The events of a combination: every key down in order, then up in reverse.
-pub fn combo_inputs(keys: &[KeyCode]) -> Vec<KeyInput> {
-    let downs = keys.iter().map(|&k| KeyInput::Key(k, true));
-    let ups = keys.iter().rev().map(|&k| KeyInput::Key(k, false));
+pub fn combo_inputs(keys: &[KeyCode]) -> Vec<Input> {
+    let downs = keys.iter().map(|&k| Input::Key(k, true));
+    let ups = keys.iter().rev().map(|&k| Input::Key(k, false));
     downs.chain(ups).collect()
 }
 
-/// The key events of a step, in order; none for a wait.
-pub fn step_inputs(step: &Step) -> Vec<KeyInput> {
+/// The input events of a step, in order; none for a wait.
+pub fn step_inputs(step: &Step) -> Vec<Input> {
     match step {
         Step::Wait(_) => Vec::new(),
-        Step::Text(text) => text.chars().flat_map(|c| [KeyInput::Unicode(c, true), KeyInput::Unicode(c, false)]).collect(),
+        Step::Text(text) => text.chars().flat_map(|c| [Input::Unicode(c, true), Input::Unicode(c, false)]).collect(),
         Step::Key { keys, .. } => combo_inputs(keys),
+        &Step::Move { x, y } => vec![Input::Move { x, y }],
+        &Step::Click { button, x, y } => {
+            vec![Input::Button { button, pressed: true, x, y }, Input::Button { button, pressed: false, x, y }]
+        }
+        &Step::Wheel { notches, x, y } => {
+            let notch = Input::Wheel { up: notches > 0, x, y };
+            // At most `MAX_NOTCHES`, so the conversion cannot fail.
+            std::iter::repeat_n(notch, usize::try_from(notches.unsigned_abs()).unwrap_or(0)).collect()
+        }
     }
 }
 
@@ -292,7 +406,7 @@ fn key_by_name(name: &str) -> Option<KeyCode> {
 pub enum Due {
     /// Step `n` (from 0) starts.
     Step(usize),
-    Input(KeyInput),
+    Input(Input),
 }
 
 /// The script as a timetable, counted from the first time the session is up.
