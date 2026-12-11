@@ -62,6 +62,8 @@ pub struct Settings {
     pub env_password: Option<Secret>,
     /// `--dump-frames`: write the shown picture to files at these times, then close and exit.
     pub dump: Option<crate::dump::DumpPlan>,
+    /// `--remote-keys`: key events to send to the session, timed from the first connection.
+    pub remote_keys: Option<crate::remote_keys::RemoteKeys>,
 }
 
 impl Settings {
@@ -141,6 +143,8 @@ pub struct App {
     closing: bool,
     /// `--dump-frames`, taken from the settings.
     dump: Option<crate::dump::DumpPlan>,
+    /// `--remote-keys`, taken from the settings.
+    remote_keys: Option<crate::remote_keys::RemoteKeys>,
     /// Why the last session stopped; decides the exit code.
     pub stopped: Option<StopReason>,
     /// A failure before anything could be shown (window, graphics).
@@ -151,6 +155,7 @@ impl App {
     pub fn new(mut settings: Settings, proxy: EventLoopProxy<UserEvent>) -> Self {
         let scale = settings.scale;
         let dump = settings.dump.take();
+        let remote_keys = settings.remote_keys.take();
         let key_proxy = proxy.clone();
         let sink: rmstsc_platform::KeySink = Box::new(move |key, pressed| {
             // Never blocks: the hook must answer Windows quickly.
@@ -200,6 +205,7 @@ impl App {
             wake_at: None,
             closing: false,
             dump,
+            remote_keys,
             stopped: None,
             failed: None,
         }
@@ -482,6 +488,9 @@ impl App {
                 if let Some(dump) = &mut self.dump {
                     dump.connected(Instant::now());
                 }
+                if let Some(keys) = &mut self.remote_keys {
+                    keys.connected(Instant::now());
+                }
                 if let Some(current) = &mut self.current {
                     // The login worked: now it is safe to save the password, if asked to.
                     if let Some(password) = current.remember.take() {
@@ -737,6 +746,39 @@ impl App {
         }
     }
 
+    /// `--remote-keys`: sends every scripted key event now due to the session, through the same
+    /// translator and input queue as the keyboard. Events that fall due while the session is not
+    /// connected (a reconnect) are dropped, with a warning.
+    fn remote_keys_due(&mut self) {
+        let Some(keys) = self.remote_keys.as_mut() else { return };
+        let due = keys.take_due(Instant::now());
+        if due.is_empty() {
+            return;
+        }
+        for item in due {
+            match item {
+                crate::remote_keys::Due::Step(index) => {
+                    let Some(keys) = &self.remote_keys else { return };
+                    let Some(step) = keys.script.0.get(index) else { continue };
+                    tracing::info!(step = index + 1, of = keys.script.0.len(), "remote keys: {}", step.describe());
+                    if let crate::remote_keys::Step::Text(text) = step {
+                        tracing::debug!(text = %text, "remote keys: typing");
+                    }
+                }
+                crate::remote_keys::Due::Input(input) => {
+                    let events = input.events(&mut self.translator);
+                    if !self.status.accepts_input() || self.session.is_none() {
+                        tracing::warn!("remote keys: the session is not connected; a key event was dropped");
+                    }
+                    self.send(events);
+                }
+            }
+        }
+        if self.remote_keys.as_ref().is_some_and(crate::remote_keys::RemoteKeys::finished) {
+            tracing::info!("remote keys: script done");
+        }
+    }
+
     /// The exit code must report a failure: a dump failed or did not happen.
     pub fn dump_failed(&self) -> bool {
         self.dump.as_ref().is_some_and(|d| d.failed || !d.finished())
@@ -974,15 +1016,17 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.remote_keys_due();
         self.dump_due();
         // Sleep until the next timed redraw (egui timers, the reconnect countdown), the next
-        // `--dump-frames` time, or the next event.
+        // `--dump-frames` time, the next `--remote-keys` event, or the next event.
         if self.wake_at.is_some_and(|at| at <= Instant::now()) {
             self.wake_at = None;
             self.request_redraw();
         }
         let next_dump = self.dump.as_ref().and_then(crate::dump::DumpPlan::next_due);
-        match self.wake_at.into_iter().chain(next_dump).min() {
+        let next_key = self.remote_keys.as_ref().and_then(crate::remote_keys::RemoteKeys::next_due);
+        match self.wake_at.into_iter().chain(next_dump).chain(next_key).min() {
             Some(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),
             None => event_loop.set_control_flow(ControlFlow::Wait),
         }

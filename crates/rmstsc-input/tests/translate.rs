@@ -221,3 +221,40 @@ fn mouse_position_is_mapped_through_a_cropped_source() {
     assert_eq!(positions(&t.mouse_move(PhysicalPosition::new(10.0, 20.0))), [(410, 320)]);
     assert_eq!(positions(&t.mouse_move(PhysicalPosition::new(399.0, 299.0))), [(799, 599)]);
 }
+
+#[test]
+fn unicode_characters_are_sent_as_unicode_key_events_independent_of_the_layout() {
+    let mut t = translator();
+    assert_eq!(t.unicode('a', true).as_slice(), [FastPathInputEvent::UnicodeKeyboardEvent(KeyboardFlags::empty(), 0x61)]);
+    assert_eq!(t.unicode('a', false).as_slice(), [FastPathInputEvent::UnicodeKeyboardEvent(KeyboardFlags::RELEASE, 0x61)]);
+    assert_eq!(t.unicode('é', true).as_slice(), [FastPathInputEvent::UnicodeKeyboardEvent(KeyboardFlags::empty(), 0xE9)]);
+    assert_eq!(t.unicode('é', false).as_slice(), [FastPathInputEvent::UnicodeKeyboardEvent(KeyboardFlags::RELEASE, 0xE9)]);
+    // Outside the Basic Multilingual Plane: one event per UTF-16 code unit (a surrogate pair).
+    assert_eq!(
+        t.unicode('\u{1F600}', true).as_slice(),
+        [
+            FastPathInputEvent::UnicodeKeyboardEvent(KeyboardFlags::empty(), 0xD83D),
+            FastPathInputEvent::UnicodeKeyboardEvent(KeyboardFlags::empty(), 0xDE00),
+        ]
+    );
+    assert_eq!(
+        t.unicode('\u{1F600}', false).as_slice(),
+        [
+            FastPathInputEvent::UnicodeKeyboardEvent(KeyboardFlags::RELEASE, 0xD83D),
+            FastPathInputEvent::UnicodeKeyboardEvent(KeyboardFlags::RELEASE, 0xDE00),
+        ]
+    );
+    // A release of a character that is not held sends nothing.
+    assert!(t.unicode('b', false).is_empty());
+}
+
+#[test]
+fn held_unicode_characters_are_released_on_focus_loss_and_forgotten_on_reset() {
+    let mut t = translator();
+    t.unicode('x', true);
+    assert_eq!(t.focus_lost().as_slice(), [FastPathInputEvent::UnicodeKeyboardEvent(KeyboardFlags::RELEASE, 0x78)]);
+    assert!(t.focus_lost().is_empty());
+    t.unicode('x', true);
+    t.reset(LockKeys::default());
+    assert!(t.unicode('x', false).is_empty());
+}

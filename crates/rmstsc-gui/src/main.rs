@@ -11,6 +11,7 @@ mod gpu;
 mod icon;
 mod icons;
 mod remember;
+mod remote_keys;
 mod resize;
 mod scrollbar;
 mod session;
@@ -94,6 +95,14 @@ pub struct Args {
     /// frame-<SECONDS>.png), comma-separated, for example 5,10.5
     #[arg(long, value_name = "SECONDS,...", value_delimiter = ',', default_value = "5", requires = "dump_frames", value_parser = dump::parse_seconds)]
     dump_at: Vec<f64>,
+    /// Diagnostic: after connecting, send this scripted key sequence to the remote session
+    ///
+    /// Steps separated by ';', run once from the first connection: wait:<seconds>,
+    /// text:<string> (typed as Unicode, '\;' and '\\' escape ';' and '\'), key:<combo> (for
+    /// example win+r, ctrl+l, alt+f4, enter, f11). Example: "key:win+r;wait:1;text:notepad;key:enter".
+    /// Nothing is pressed on this machine.
+    #[arg(long, value_name = "SCRIPT", value_parser = remote_keys::parse_script)]
+    remote_keys: Option<remote_keys::Script>,
 }
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
@@ -167,6 +176,7 @@ fn main() -> ExitCode {
         gpu_compose: args.gpu_compose,
         env_password,
         dump: args.dump_frames.map(|dir| dump::DumpPlan::new(dir, &args.dump_at)),
+        remote_keys: args.remote_keys.map(remote_keys::RemoteKeys::new),
     };
     let mut app = app::App::new(settings, event_loop.create_proxy());
     if let Err(e) = event_loop.run_app(&mut app) {
@@ -263,6 +273,53 @@ mod tests {
     fn dump_at_without_dump_frames_is_rejected() {
         let error = Args::try_parse_from(["rmstsc-gui", "--dump-at", "3"]).unwrap_err();
         assert_eq!(error.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+    }
+
+    #[test]
+    fn remote_keys_is_off_by_default_and_takes_a_script() {
+        use winit::keyboard::KeyCode;
+
+        use crate::remote_keys::Step;
+
+        assert!(Args::try_parse_from(["rmstsc-gui"]).unwrap().remote_keys.is_none());
+        let args = Args::try_parse_from(["rmstsc-gui", "--remote-keys", "key:win+r;wait:1;text:a\\;b;key:enter"]).unwrap();
+        assert_eq!(
+            args.remote_keys.unwrap().0,
+            [
+                Step::Key { name: "win+r".to_owned(), keys: vec![KeyCode::SuperLeft, KeyCode::KeyR] },
+                Step::Wait(1.0),
+                Step::Text("a;b".to_owned()),
+                Step::Key { name: "enter".to_owned(), keys: vec![KeyCode::Enter] },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_bad_remote_keys_script_is_rejected_at_startup_with_the_reason() {
+        let error = Args::try_parse_from(["rmstsc-gui", "--remote-keys", "key:enter;key:nosuchkey"]).unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+        let message = error.to_string();
+        assert!(message.contains("--remote-keys") && message.contains("step 2") && message.contains("nosuchkey"), "{message}");
+    }
+
+    #[test]
+    fn remote_keys_combines_with_the_other_diagnostics() {
+        let args = Args::try_parse_from([
+            "rmstsc-gui",
+            "host",
+            "--remote-keys",
+            "key:f11",
+            "--dump-frames",
+            "out",
+            "--dump-at",
+            "5,10",
+            "--gpu-compose",
+            "--log-graphics",
+            "--fullscreen",
+        ])
+        .unwrap();
+        assert!(args.remote_keys.is_some() && args.gpu_compose && args.log_graphics && args.fullscreen);
+        assert_eq!(args.dump_at, [5.0, 10.0]);
     }
 
     #[test]

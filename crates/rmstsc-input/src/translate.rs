@@ -72,6 +72,15 @@ impl InputTranslator {
         self.db.apply([operation])
     }
 
+    /// A character typed as a Unicode key event (fast-path `TS_FP_UNICODE_KEYBOARD_EVENT`), which
+    /// the server turns into that character whatever its keyboard layout. Characters outside the
+    /// Basic Multilingual Plane are sent as a surrogate pair, one event per UTF-16 code unit.
+    pub fn unicode(&mut self, character: char, pressed: bool) -> Events {
+        let operation =
+            if pressed { Operation::UnicodeKeyPressed(character) } else { Operation::UnicodeKeyReleased(character) };
+        self.db.apply([operation])
+    }
+
     /// A mouse button went down or up. Buttons other than left, right, middle, back and forward
     /// produce nothing.
     pub fn mouse_button(&mut self, button: MouseButton, pressed: bool) -> Events {
