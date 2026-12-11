@@ -2,6 +2,8 @@ mod clipboard;
 mod engine;
 mod framebuffer;
 pub mod frame_stats;
+pub mod graphics;
+mod graphics_adapter;
 mod input;
 mod link;
 mod network;
@@ -11,6 +13,7 @@ mod supervisor;
 pub use clipboard::ClipboardFactory;
 pub use engine::{Engine, EngineEvent};
 pub use framebuffer::{FrameSnapshot, Rect, SharedFramebuffer};
+pub use graphics::{GraphicsSink, GraphicsSinkFactory};
 pub use link::SharedLink;
 pub use network::{NetworkChanges, watch_route};
 pub use rmstsc_platform::LinkStats;
@@ -22,3 +25,14 @@ mod pinning;
 
 pub use pinning::{format_sha256, parse_sha256_hex};
 pub use ironrdp_engine::{H264Decode, IronRdpEngine, Secret, Target, UdpOffer};
+
+/// For tests in other crates (feature `test-support`): the adapter the session puts between
+/// IronRDP's graphics pipeline and a [`GraphicsSink`], as an IronRDP handler.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub mod test_support {
+    /// The handler a connection with `sink` gets, without frame notifications.
+    pub fn graphics_handler(sink: Box<dyn crate::GraphicsSink>) -> Box<dyn ironrdp_client::config::GraphicsPipelineHandler> {
+        Box::new(crate::graphics_adapter::SinkAdapter::new(sink, None))
+    }
+}

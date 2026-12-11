@@ -1,7 +1,9 @@
 //! wgpu renderer for the remote desktop framebuffer: one texture, partial uploads of the changed
 //! rectangle, and drawing scaled into a viewport. Portable: the same code runs on DirectX 12,
-//! Vulkan and Metal through wgpu.
+//! Vulkan and Metal through wgpu. [`compositor`] composes the desktop on the GPU from the graphics
+//! pipeline's commands; `Renderer::show_texture` draws its output.
 
+pub mod compositor;
 mod renderer;
 mod scale;
 

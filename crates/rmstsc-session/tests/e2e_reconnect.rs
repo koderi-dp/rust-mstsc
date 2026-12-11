@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use rmstsc_chaos::ChaosProxy;
 use rmstsc_resilience::{Backoff, Limits, ReconnectController, StopReason};
-use rmstsc_session::{IronRdpEngine, SessionEvent, Supervisor, Target, UdpOffer};
+use rmstsc_session::{IronRdpEngine, SessionEvent, Supervisor, Target, UdpOffer, graphics};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -109,6 +109,59 @@ async fn asking_for_h264_does_no_harm_when_the_server_sends_none() {
         let mut r = rig_with("pass", |t| t.h264 = true).await;
         wait_for(&mut r.rx, |e| matches!(e, SessionEvent::Connected)).await;
         wait_for(&mut r.rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+        r.close.cancel();
+        assert_eq!(r.task.await.unwrap(), StopReason::UserClosed);
+    })
+    .await;
+}
+
+/// A graphics sink that counts how often it was made and otherwise ignores everything.
+struct CountedSink;
+
+impl rmstsc_session::GraphicsSink for CountedSink {
+    fn reset(&mut self, _: u16, _: u16) {}
+    fn restart(&mut self) {}
+    fn create_surface(&mut self, _: u16, _: u16, _: u16) {}
+    fn delete_surface(&mut self, _: u16) {}
+    fn map_surface(&mut self, _: u16, _: u32, _: u32) {}
+    fn map_surface_scaled(&mut self, _: u16, _: u32, _: u32, _: u32, _: u32) {}
+    fn upload_rgba(&mut self, _: u16, _: graphics::Rect, _: &[u8]) {}
+    fn invalidate(&mut self, _: u16, _: graphics::Rect) {}
+    fn write_alpha(&mut self, _: u16, _: graphics::Rect, _: &[u8]) {}
+    fn solid_fill(&mut self, _: u16, _: graphics::Color, _: &[graphics::Rect]) {}
+    fn surface_to_surface(&mut self, _: u16, _: graphics::Rect, _: u16, _: &[graphics::Point]) {}
+    fn surface_to_cache(&mut self, _: u16, _: graphics::Rect, _: u16) {}
+    fn cache_to_surface(&mut self, _: u16, _: u16, _: &[graphics::Point]) {}
+    fn evict(&mut self, _: u16) {}
+    fn avc420(&mut self, _: u16, _: graphics::Picture<'_>, _: &[graphics::Rect]) {}
+    fn avc420_at(&mut self, _: u16, _: graphics::Picture<'_>, _: graphics::Rect) {}
+    fn avc444(&mut self, _: u16, _: graphics::Avc444Variant, _: Option<graphics::Avc444View<'_>>, _: Option<graphics::Avc444View<'_>>) {}
+    fn start_frame(&mut self) {}
+    fn end_frame(&mut self) {}
+}
+
+#[tokio::test]
+async fn a_session_with_a_graphics_sink_still_gets_the_servers_bitmaps_and_closes_normally() {
+    limit(async {
+        // The test server has no graphics pipeline: its bitmaps still reach the framebuffer, and
+        // the sink only sits there.
+        let made = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = made.clone();
+        let mut r = rig_with("pass", move |t| {
+            t.graphics = Some(rmstsc_session::GraphicsSinkFactory::new(move || {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::new(CountedSink)
+            }));
+        })
+        .await;
+        wait_for(&mut r.rx, |e| matches!(e, SessionEvent::Connected)).await;
+        wait_for(&mut r.rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+        let near = r
+            .framebuffer
+            .take_dirty(|s| s.pixels.iter().filter(|p| channel_distance(**p, 0x0020_4080) <= 4).count() * 100 >= s.pixels.len() * 99)
+            .expect("FrameReady without a changed framebuffer");
+        assert!(near, "framebuffer does not hold the server's picture");
+        assert!(made.load(std::sync::atomic::Ordering::SeqCst) >= 1, "the connection got a sink");
         r.close.cancel();
         assert_eq!(r.task.await.unwrap(), StopReason::UserClosed);
     })

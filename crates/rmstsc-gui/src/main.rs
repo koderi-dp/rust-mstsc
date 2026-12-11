@@ -4,7 +4,9 @@
 
 mod app;
 mod dialog;
+mod dump;
 mod frame_log;
+mod compose;
 mod gpu;
 mod icon;
 mod icons;
@@ -75,10 +77,23 @@ pub struct Args {
     /// Ask the server for H.264 (as mstsc does). Experimental: the picture has not been checked yet.
     #[arg(long)]
     h264: bool,
-    /// Decode H.264 on the GPU. Experimental: the picture is copied back to memory, which is slower
-    /// than CPU decode for desktop content (measured 2026-12-10).
+    /// Decode H.264 on the GPU. Experimental. With --gpu-compose on Windows the pictures stay on the
+    /// GPU (the window then runs on DirectX 12); otherwise they are copied back to memory, which is
+    /// slower than CPU decode for desktop content (measured 2026-12-10).
     #[arg(long)]
     gpu_decode: bool,
+    /// Compose the remote desktop on the GPU: colour conversion and the H.264 merge run in shaders.
+    /// Experimental.
+    #[arg(long)]
+    gpu_compose: bool,
+    /// Diagnostic: write the picture being shown to PNG files in DIR at the times given by
+    /// --dump-at, then exit
+    #[arg(long, value_name = "DIR")]
+    dump_frames: Option<std::path::PathBuf>,
+    /// Seconds after the connection is up at which --dump-frames writes the picture (files
+    /// frame-<SECONDS>.png), comma-separated, for example 5,10.5
+    #[arg(long, value_name = "SECONDS,...", value_delimiter = ',', default_value = "5", requires = "dump_frames", value_parser = dump::parse_seconds)]
+    dump_at: Vec<f64>,
 }
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
@@ -149,7 +164,9 @@ fn main() -> ExitCode {
         udp: args.udp,
         h264: args.h264,
         decode: if args.gpu_decode { rmstsc_session::H264Decode::Gpu } else { rmstsc_session::H264Decode::Cpu },
+        gpu_compose: args.gpu_compose,
         env_password,
+        dump: args.dump_frames.map(|dir| dump::DumpPlan::new(dir, &args.dump_at)),
     };
     let mut app = app::App::new(settings, event_loop.create_proxy());
     if let Err(e) = event_loop.run_app(&mut app) {
@@ -160,7 +177,12 @@ fn main() -> ExitCode {
         eprintln!("error: {e:#}");
         return ExitCode::FAILURE;
     }
-    ExitCode::from(app.stopped.map_or(0, exit_code))
+    let code = app.stopped.map_or(0, exit_code);
+    // `--dump-frames`: a missing or failed dump is a failure even after a normal close.
+    if code == 0 && app.dump_failed() {
+        return ExitCode::FAILURE;
+    }
+    ExitCode::from(code)
 }
 
 #[cfg(test)]
@@ -202,6 +224,45 @@ mod tests {
         assert!(!Args::try_parse_from(["rmstsc-gui"]).unwrap().gpu_decode);
         assert!(Args::try_parse_from(["rmstsc-gui", "--gpu-decode"]).unwrap().gpu_decode);
         assert!(Args::try_parse_from(["rmstsc-gui", "--cpu-decode"]).is_err());
+    }
+
+    #[test]
+    fn gpu_compose_is_off_by_default_in_the_gui_args() {
+        assert!(!Args::try_parse_from(["rmstsc-gui"]).unwrap().gpu_compose);
+        let args = Args::try_parse_from(["rmstsc-gui", "--gpu-compose"]).unwrap();
+        assert!(args.gpu_compose);
+        // Independent of the codec and of where it is decoded.
+        assert!(!args.h264 && !args.gpu_decode);
+        let all = Args::try_parse_from(["rmstsc-gui", "--gpu-compose", "--h264", "--gpu-decode"]).unwrap();
+        assert!(all.gpu_compose && all.h264 && all.gpu_decode);
+    }
+
+    #[test]
+    fn dump_frames_is_off_by_default_and_dumps_at_five_seconds() {
+        let args = Args::try_parse_from(["rmstsc-gui"]).unwrap();
+        assert!(args.dump_frames.is_none());
+        assert_eq!(args.dump_at, [5.0]);
+        let args = Args::try_parse_from(["rmstsc-gui", "--dump-frames", "out"]).unwrap();
+        assert_eq!(args.dump_frames.as_deref(), Some(std::path::Path::new("out")));
+        assert_eq!(args.dump_at, [5.0]);
+    }
+
+    #[test]
+    fn dump_at_takes_a_comma_separated_list_of_seconds() {
+        let args = Args::try_parse_from(["rmstsc-gui", "--dump-frames", "out", "--dump-at", "2,7.5,30"]).unwrap();
+        assert_eq!(args.dump_at, [2.0, 7.5, 30.0]);
+        let args = Args::try_parse_from(["rmstsc-gui", "--dump-at", "0", "--dump-frames", "out"]).unwrap();
+        assert_eq!(args.dump_at, [0.0]);
+        for bad in ["abc", "", "2,,3", "-1", "inf", "NaN", "1e12"] {
+            let at = format!("--dump-at={bad}");
+            assert!(Args::try_parse_from(["rmstsc-gui", "--dump-frames", "out", &at]).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn dump_at_without_dump_frames_is_rejected() {
+        let error = Args::try_parse_from(["rmstsc-gui", "--dump-at", "3"]).unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::MissingRequiredArgument);
     }
 
     #[test]

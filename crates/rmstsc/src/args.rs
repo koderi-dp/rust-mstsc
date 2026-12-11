@@ -83,5 +83,7 @@ pub fn target_from(args: &Args, password: String) -> Target {
         }),
         h264: args.h264,
         decode: if args.gpu_decode { H264Decode::Gpu } else { H264Decode::Cpu },
+        // Headless: no GPU to compose on; the framebuffer composes as always.
+        graphics: None,
     }
 }

@@ -5,6 +5,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use anyhow::Context as _;
+
 use rmstsc_input::{Events, InputTranslator, LockKeys};
 use rmstsc_platform::{CredentialKey, CredentialStore};
 use rmstsc_render::{Layout, ScaleMode, Viewport, layout};
@@ -55,7 +57,18 @@ pub struct Settings {
     pub h264: bool,
     /// Where H.264 pictures are decoded (the CPU unless `--gpu-decode`).
     pub decode: rmstsc_session::H264Decode,
+    /// Compose the desktop on the GPU (off by default; experimental).
+    pub gpu_compose: bool,
     pub env_password: Option<Secret>,
+    /// `--dump-frames`: write the shown picture to files at these times, then close and exit.
+    pub dump: Option<crate::dump::DumpPlan>,
+}
+
+impl Settings {
+    /// H.264 pictures should stay on the GPU: decoded there and composed there.
+    pub fn wants_gpu_pictures(&self) -> bool {
+        self.gpu_compose && self.decode == rmstsc_session::H264Decode::Gpu
+    }
 }
 
 /// The egui context and its winit glue.
@@ -114,6 +127,8 @@ pub struct App {
     stats: SessionStats,
     /// The once-a-second `rmstsc_frames` summary of redraws, uploads and presentation.
     frame_log: FrameLog,
+    /// What the window took from the session's GPU-composed desktop, if it has one.
+    composed_shown: crate::compose::Shown,
     /// The system icon font was installed (toolbar icons rather than text labels).
     has_icons: bool,
     translator: InputTranslator,
@@ -124,6 +139,8 @@ pub struct App {
     wake_at: Option<Instant>,
     /// The window was asked to close; exit once the session has stopped.
     closing: bool,
+    /// `--dump-frames`, taken from the settings.
+    dump: Option<crate::dump::DumpPlan>,
     /// Why the last session stopped; decides the exit code.
     pub stopped: Option<StopReason>,
     /// A failure before anything could be shown (window, graphics).
@@ -131,8 +148,9 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(settings: Settings, proxy: EventLoopProxy<UserEvent>) -> Self {
+    pub fn new(mut settings: Settings, proxy: EventLoopProxy<UserEvent>) -> Self {
         let scale = settings.scale;
+        let dump = settings.dump.take();
         let key_proxy = proxy.clone();
         let sink: rmstsc_platform::KeySink = Box::new(move |key, pressed| {
             // Never blocks: the hook must answer Windows quickly.
@@ -174,12 +192,14 @@ impl App {
             info_open: false,
             stats: SessionStats::new(Instant::now()),
             frame_log: FrameLog::default(),
+            composed_shown: crate::compose::Shown::default(),
             has_icons: false,
             translator: InputTranslator::new(),
             modifiers: ModifiersState::empty(),
             swallow_release: None,
             wake_at: None,
             closing: false,
+            dump,
             stopped: None,
             failed: None,
         }
@@ -274,6 +294,14 @@ impl App {
         let scale_factor = Some(scale_percent(window.scale_factor()));
         tracing::info!(width, height, scale_factor, "session size");
         let s = &self.settings;
+        // GPU composition needs the window's device; without one the framebuffer composes.
+        let composed = s.gpu_compose.then(crate::compose::ComposedOutput::default);
+        let graphics = composed.as_ref().zip(self.gpu.as_ref()).map(|(output, gpu)| {
+            let (device, queue) = gpu.device_and_queue();
+            crate::compose::sink_factory(device, queue, output.clone(), gpu.gpu_pictures())
+        });
+        let composed = composed.filter(|_| graphics.is_some());
+        self.composed_shown = crate::compose::Shown::default();
         let target = Target {
             host: request.host.clone(),
             port: request.port,
@@ -292,6 +320,7 @@ impl App {
             udp: s.udp.then_some(rmstsc_session::UdpOffer::Default),
             h264: s.h264,
             decode: s.decode,
+            graphics,
         };
         self.current = Some(Current {
             key: Self::credential_key(&request.host, request.port, &request.user),
@@ -308,7 +337,7 @@ impl App {
                 remember::after_connect(self.store.as_ref(), &current.key, "", false);
             }
         }
-        match session::start(target, self.proxy.clone()) {
+        match session::start(target, composed, self.proxy.clone()) {
             Ok(handle) => {
                 self.clipboard_target.set(Some(handle.input.clone()));
                 self.session = Some(handle);
@@ -450,6 +479,9 @@ impl App {
                 tracing::info!("connected");
                 self.status = Status::Connected;
                 self.stats.connected(Instant::now());
+                if let Some(dump) = &mut self.dump {
+                    dump.connected(Instant::now());
+                }
                 if let Some(current) = &mut self.current {
                     // The login worked: now it is safe to save the password, if asked to.
                     if let Some(password) = current.remember.take() {
@@ -486,6 +518,15 @@ impl App {
                     && current.from_store
                 {
                     remember::after_auth_failure(self.store.as_ref(), &current.key);
+                }
+                // Unattended dumps never fall back to the dialog.
+                if let Some(dump) = &mut self.dump {
+                    if !dump.finished() {
+                        tracing::error!(?reason, "the session stopped before every frame was dumped");
+                        dump.failed = true;
+                    }
+                    event_loop.exit();
+                    return;
                 }
                 if self.closing || reason == StopReason::UserClosed && self.form.is_none() && self.settings.host.is_some() && self.settings.env_password.is_some() {
                     event_loop.exit();
@@ -627,19 +668,87 @@ impl App {
         self.system_keys.set_state(state);
     }
 
+    /// Brings the shown picture up to date: shows a new composed output, or uploads what changed
+    /// in the framebuffer. Returns the pixels uploaded (`None` when nothing was) and the frames
+    /// composed since the last call.
+    fn refresh_desktop(&mut self) -> (Option<u64>, u64) {
+        let mut composed_frames = 0;
+        let uploaded_pixels = match (&mut self.gpu, &self.session) {
+            (Some(gpu), Some(session)) => {
+                // GPU composition: a new output texture is shown once; its frames need no upload.
+                if let Some(composed) = &session.composed {
+                    let news = composed.take_news(&mut self.composed_shown);
+                    if let Some(texture) = &news.show {
+                        gpu.show_texture(texture);
+                    }
+                    composed_frames = news.frames;
+                }
+                if self.composed_shown.composing {
+                    // Bitmaps outside the graphics pipeline are not shown while it composes; they
+                    // are dropped so a later switch back does not upload them late.
+                    session.framebuffer.take_dirty(|_| ());
+                    None
+                } else {
+                    gpu.upload(&session.framebuffer)
+                }
+            }
+            _ => None,
+        };
+        if uploaded_pixels.is_some() || (composed_frames > 0 && self.composed_shown.composing) {
+            self.stats.frames.add(Instant::now());
+        }
+        (uploaded_pixels, composed_frames)
+    }
+
+    /// `--dump-frames`: writes the picture for every time now due; after the last, closes the
+    /// session (the client then exits). A failure is logged and remembered for the exit code.
+    fn dump_due(&mut self) {
+        let Some(due) = self.dump.as_mut().map(|d| d.take_due(Instant::now())).filter(|d| !d.is_empty()) else { return };
+        // The picture the next redraw would show, so a dump does not lag one frame behind.
+        let _ = self.refresh_desktop();
+        for seconds in due {
+            let Some(dump) = &self.dump else { return };
+            let path = dump.path(seconds);
+            let composing = self.composed_shown.composing;
+            let format = self.gpu.as_ref().and_then(Gpu::shown_format);
+            let written = self
+                .gpu
+                .as_ref()
+                .context("no graphics device")
+                .and_then(Gpu::read_shown)
+                .and_then(|image| crate::dump::write_png(&path, &image).map(|()| (image.width, image.height)));
+            match written {
+                Ok((width, height)) => {
+                    tracing::info!(path = %path.display(), width, height, ?format, composing, "frame dumped");
+                }
+                Err(error) => {
+                    tracing::error!(path = %path.display(), error = %format!("{error:#}"), "cannot dump the frame");
+                    if let Some(dump) = &mut self.dump {
+                        dump.failed = true;
+                    }
+                }
+            }
+        }
+        self.request_redraw();
+        if self.dump.as_ref().is_some_and(crate::dump::DumpPlan::finished) {
+            tracing::info!("every frame dumped; closing the session");
+            self.closing = true;
+            self.disconnect();
+        }
+    }
+
+    /// The exit code must report a failure: a dump failed or did not happen.
+    pub fn dump_failed(&self) -> bool {
+        self.dump.as_ref().is_some_and(|d| d.failed || !d.finished())
+    }
+
     fn redraw(&mut self, event_loop: &ActiveEventLoop) {
         // Full screen and the session come and go between frames; keep the capture in step.
         self.update_capture();
         let Some(window) = self.window.clone() else { return };
         let uploading = Instant::now();
-        let uploaded_pixels = match (&mut self.gpu, &self.session) {
-            (Some(gpu), Some(session)) => gpu.upload(&session.framebuffer),
-            _ => None,
-        };
+        let (uploaded_pixels, composed_frames) = self.refresh_desktop();
         let upload = uploading.elapsed();
-        if uploaded_pixels.is_some() {
-            self.stats.frames.add(Instant::now());
-        }
         let empty = Viewport { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
         let layout = match self.session {
             Some(_) => self.current_layout().unwrap_or(Layout { viewport: empty, source: empty }),
@@ -709,7 +818,7 @@ impl App {
         let frame = UiFrame { paint_jobs, textures: output.textures_delta, pixels_per_point: output.pixels_per_point };
         let present = self.gpu.as_mut().and_then(|gpu| gpu.draw(layout, dim, frame));
         if self.session.is_some() {
-            self.frame_log.redraw(Instant::now(), Redraw { uploaded_pixels, upload, present });
+            self.frame_log.redraw(Instant::now(), Redraw { uploaded_pixels, composed_frames, upload, present });
         }
         // While the dialog is shown the window is exactly the dialog, like mstsc's connection dialog.
         if let Some(size) = dialog_size.filter(|_| self.form.is_some()) {
@@ -752,7 +861,7 @@ impl ApplicationHandler<UserEvent> for App {
             .with_resizable(false);
         let started = event_loop.create_window(attributes).map_err(anyhow::Error::from).and_then(|w| {
             let window = Arc::new(w);
-            let gpu = Gpu::new(window.clone())?;
+            let gpu = Gpu::new(window.clone(), self.settings.wants_gpu_pictures())?;
             Ok((window, gpu))
         });
         match started {
@@ -865,13 +974,15 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        // Sleep until the next timed redraw (egui timers, the reconnect countdown) or the next event.
-        match self.wake_at {
-            Some(at) if at <= Instant::now() => {
-                self.wake_at = None;
-                self.request_redraw();
-                event_loop.set_control_flow(ControlFlow::Wait);
-            }
+        self.dump_due();
+        // Sleep until the next timed redraw (egui timers, the reconnect countdown), the next
+        // `--dump-frames` time, or the next event.
+        if self.wake_at.is_some_and(|at| at <= Instant::now()) {
+            self.wake_at = None;
+            self.request_redraw();
+        }
+        let next_dump = self.dump.as_ref().and_then(crate::dump::DumpPlan::next_due);
+        match self.wake_at.into_iter().chain(next_dump).min() {
             Some(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),
             None => event_loop.set_control_flow(ControlFlow::Wait),
         }

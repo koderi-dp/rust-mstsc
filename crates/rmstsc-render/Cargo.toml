@@ -13,6 +13,9 @@ bytemuck = "1"
 
 [dev-dependencies]
 pollster = "0.4"
+# Tests only: the CPU reference for the compositor's AVC420 and AVC444 arithmetic.
+ironrdp-egfx.workspace = true
+ironrdp-pdu.workspace = true
 
 [lints]
 workspace = true

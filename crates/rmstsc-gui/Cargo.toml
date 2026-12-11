@@ -26,6 +26,9 @@ clap = { version = "4", features = ["derive"] }
 pollster = "0.4"
 anyhow = "1"
 zeroize = "1"
+# `--dump-frames` writes PNG files. Already in the lock file through egui-winit (arboard, image)
+# and IronRDP's clipboard formats.
+png = "=0.18.1"
 
 [lints]
 workspace = true
@@ -36,3 +39,14 @@ winresource = "=0.1.34"
 
 [dev-dependencies]
 ttf-parser.workspace = true
+# The GPU composition against IronRDP's own compositor: the session's adapter as an IronRDP handler,
+# and IronRDP's graphics pipeline driven directly.
+rmstsc-session = { path = "../rmstsc-session", features = ["test-support"] }
+ironrdp-egfx.workspace = true
+ironrdp-dvc.workspace = true
+ironrdp-graphics.workspace = true
+ironrdp-pdu.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+# Real H.264 pictures that stay on the GPU, from the Windows decoder, and its test streams.
+ironrdp-egfx-native = { workspace = true, features = ["test-support"] }
