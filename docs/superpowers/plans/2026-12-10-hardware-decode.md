@@ -554,6 +554,24 @@ waves).
 NVIDIA and Intel machines are not available here; the Snapdragon laptop is. Linux (VA-API or
 Vulkan Video) and macOS follow the Windows work and are not part of this plan's first pass.
 
+Closed 2026-12-11. Results are in `docs/verification.md` ("Plan 3"). Work done after task 6 that
+was not planned here, all so that a double click needs no options: `rmstsc-gui` became a
+GUI-subsystem program that attaches to its parent's console; the window is shown only after its
+first frame; an untrusted certificate is asked about in the window; UDP is set up alongside the
+connection (fork commit `015d3fe6`) and is on by default; H.264, GPU composition and GPU decode are
+chosen automatically with a fallback for each (`crates/rmstsc-gui/src/path.rs`).
+
+Put off on purpose (the user, 2026-12-11), none of it blocking daily use:
+
+- H.264 decode on the CPU slowed from 10 to 14 ms per frame to 50 to 100 ms for the last 10 s of
+  one run while the laptop was on battery. Suspected: Windows throttling the process. Not
+  confirmed. GPU decode in the same test was not affected.
+- One 6 s stretch at 6 to 8 frames per second with GPU decode over UDP. Not explained.
+- A real driver reset during a session (only `--debug-lose-device-at` was run).
+- The Adreno decoder's wrong output on one of four synthetic streams (task 4a). GPU decode is the
+  default there all the same: no wrong picture was seen against the real host.
+- GPU decode on NVIDIA, Intel and AMD. Linux and macOS decode.
+
 ## Decisions
 
 1. **Measure first.** Done; it moved the first problem to the server side (task 2).

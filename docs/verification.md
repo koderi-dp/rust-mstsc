@@ -184,6 +184,33 @@ idle and while typing (target about 15 s; was 28 s at best); the info panel's NE
 window. Not checked at all: the Linux statistics reader outside CI, UDP over hours or through a
 reconnect, the three release archives of `v0.1.0` (built, not downloaded and run).
 
+## Plan 3: hardware decode on Windows ARM64 (2026-12-10 and 2026-12-11)
+
+Snapdragon laptop (Adreno X2-90) against the test VM (`nuck10.lan`, Windows 11, pinned
+certificate), window client. Details and the tables behind these rows are in
+`docs/superpowers/plans/2026-12-10-hardware-decode.md`.
+
+| What | Result |
+|---|---|
+| Session thread, per frame, GPU composition | 7.2 ms with CPU decode, 0.8 ms with GPU decode; 81 frames per second both; 88 of 88 frames from pictures kept on the GPU |
+| Picture, CPU decode against GPU decode (7 runs, dumped frames) | 0 differing pixels in the still parts |
+| Device lost on purpose (`--debug-lose-device-at 6`) | CPU path: rebuilt in 140 ms, session kept. GPU composition: 125 ms, composing again after 361 ms, one resume without a prompt. With GPU decode: 73 ms and 327 ms. Exit 0 and a correct picture in all three |
+| Settings scrolled over TCP against UDP (CPU decode) | TCP: 94.6 % of rectangles at the coarsest quality (44), visible blocks. UDP: 30.0 %, clean |
+| Settings scrolled over UDP with GPU decode | 60 to 80 frames per second, no rectangle at quality 44 |
+| Default options, 2026-12-11 (three runs) | log line `display path`: H.264 asked for, GPU composition, GPU decode; dumped frame correct |
+| `--no-gpu-decode` | CPU decode with GPU composition, as intended |
+
+By hand (the user, 2026-12-11): started by double click, no console window and no white flash;
+the certificate prompt appears and connecting from it works; video over the full screen plays.
+
+Not checked: the fallbacks during a session (a decoder that fails, a compositor that cannot be
+created) outside unit tests; a real driver reset; repeated device loss; GPU decode on NVIDIA,
+Intel and AMD; the remembered certificate after a restart and the changed-certificate warning
+against a real host; round trip of 3 to 5 ms (not measured in the window). Seen and not
+explained: CPU decode 5 to 8 times slower for 10 s once on battery; one 6 s stretch at 6 to 8
+frames per second with GPU decode over UDP; one of four default runs ended by the host after
+10 s with "LogoffByUser".
+
 ## Hardware inventory
 
 For plans 2, 3 and 8. Reported only; no code uses it yet.

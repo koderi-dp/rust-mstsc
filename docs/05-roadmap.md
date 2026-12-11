@@ -75,6 +75,8 @@ Each plan produces working, testable software on its own.
 | 7 | Own transport between our client and our server | A QUIC connection (see "Plan 7 direction" below): video as unreliable datagrams that skip stale frames, input and clipboard on reliable streams, bitrate driven by the congestion signal, connection migration so a network change needs no reconnect; fall back to plain RDP over TCP when UDP is blocked; evaluate AV1 | 4, 5 |
 | 8 | Benchmarks against mstsc and Moonlight | Reconnect time, input-to-photon latency, frame rate, CPU and GPU load on NVIDIA, Intel and Snapdragon; mstsc as the RDP baseline, Moonlight (with a Sunshine host) as the low-latency streaming baseline | 2, 3 (7 for the transport comparison) |
 
+State on 2026-12-11: plans 1 to 4 are merged into `master`. Plan 5 is next.
+
 Plan 1 is first because resilience is the stated priority, it needs no GPU
 work, and its fault-injection harness is reused by every later plan.
 
