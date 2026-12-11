@@ -1,7 +1,7 @@
 # Standalone Server Implementation Plan (plan 5)
 
-> **Status: draft (2026-12-11), not started.** The decisions at the end are open and are the
-> user's to make before task 1.
+> **Status: accepted (2026-12-11), task 1 in progress.** The decisions at the end were made by
+> the user on 2026-12-11.
 
 **Goal:** A Windows program, `rmstsc-server`, that shares the desktop of the session it runs in
 over RDP: our client (and mstsc) connects to it, sees the screen as H.264 encoded on the GPU,
@@ -96,7 +96,7 @@ Other facts that shape the plan:
 - [ ] Tests: the capture test duplicates the test machine's screen where one exists and is skipped
   where none does; injection is tested against a window the test owns, never system-wide (see
   `CLAUDE.md`: no Escape, no keys to whatever is in front).
-- [ ] Hand check: control the laptop from a second machine.
+- [ ] Hand check: control the test VM from the laptop.
 
 ## Task 3: H.264 over the graphics pipeline, encoded on the CPU first
 
@@ -126,7 +126,7 @@ The purpose is to get the pipeline glue right with an encoder that already exist
 - [ ] Rate control from the client's acknowledgements and the measured bandwidth and round trip.
 - [ ] AVC444 for exact colour in text: decided from measurements (decision 4). The Windows host
   sent AVC444 to our client in every measurement of plan 3.
-- [ ] Measured on the Snapdragon laptop: encode time per frame, frames per second end to end with
+- [ ] Measured with the server in the test VM: encode time per frame, frames per second end to end with
   `rmstsc-gui` as the client, compared with the Windows host's numbers in `verification.md`.
 
 ## Task 5: Clipboard and sound
@@ -168,18 +168,17 @@ The purpose is to get the pipeline glue right with an encoder that already exist
 - **A listening server is an attack surface** the client never was. It needs its own review
   before anyone runs it on a network that is not their own.
 
-## Decisions
+## Decisions (the user, 2026-12-11)
 
-1. **Where the encoder lives.** Proposed: in the fork's `ironrdp-egfx-native`, beside the decoder,
-   so it can be proposed upstream. The alternative is our `rmstsc-platform`.
-2. **Who may connect.** Proposed: Windows accounts, checked by Windows itself
-   (`CredsspBackend::Windows`), restricted to the user whose session is shared. The alternative is
-   a separate user name and password for the server, read from an environment variable.
-3. **Port and address.** Proposed: port 3390, because 3389 belongs to Windows' own service, and
-   all addresses of private networks; the user adds the firewall rule.
-4. **AVC444 or AVC420.** Proposed: AVC420 first, AVC444 after measuring what it costs on the
-   encoder.
-5. **Resize.** Proposed: the server keeps the display's resolution and the client scales; changing
-   the display mode of a machine someone may be sitting at is opt-in.
-6. **Which machines are the test pair.** Needed before task 2's hand check: the server on the
-   Snapdragon laptop with a second machine as the client, or the server in the VM.
+1. **Where the encoder lives.** In the fork's `ironrdp-egfx-native`, beside the decoder, so it can
+   be proposed upstream.
+2. **Who may connect.** Windows accounts, checked by Windows itself (`CredsspBackend::Windows`),
+   restricted to the user whose session is shared. Fixed credentials exist only for the tests.
+3. **Port and address.** Port 3390, because 3389 belongs to Windows' own service, and all
+   addresses of private networks; the user adds the firewall rule.
+4. **AVC444 or AVC420.** AVC420 first, AVC444 after measuring what it costs on the encoder.
+5. **Resize.** The server keeps the display's resolution and the client scales; changing the
+   display mode of a machine someone may be sitting at is opt-in.
+6. **The test pair.** The server runs in the test VM (`nuck10`), the client on the Snapdragon
+   laptop. Not yet known: which GPU and which hardware encoder the VM has; task 4's measurements
+   depend on it.

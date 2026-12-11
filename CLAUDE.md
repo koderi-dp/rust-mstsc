@@ -166,4 +166,6 @@ the Adreno decoder's wrong output on one synthetic stream, GPU decode on
 NVIDIA, Intel and AMD. The performance goal stays 60 frames per second with
 GPU decode and a 3 to 5 ms round trip against the test VM.
 
-Next by the roadmap: plan 5 (standalone server). No plan document yet.
+Plan 5 (standalone server,
+`docs/superpowers/plans/2026-12-11-standalone-server.md`) is in progress on
+`feat/standalone-server`: the server runs in the test VM, the client on the laptop.
