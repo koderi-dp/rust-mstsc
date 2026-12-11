@@ -6,6 +6,7 @@ use tokio::sync::{Notify, mpsc};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use crate::certificate::ServerCertificate;
 use crate::engine::{Engine, EngineEvent, offer_frame};
 use crate::frame_stats::{EverySecond, FRAMES_TARGET, ForwardedFrames};
 use crate::input::{InputSource, SessionInput, input_channel};
@@ -35,6 +36,9 @@ pub enum SessionEvent {
     FrameReady,
     /// The server changed or moved the pointer. Shape changes are never dropped; positions may be.
     Pointer(PointerEvent),
+    /// The server's certificate was rejected (see `Target::ask_about_certificate`); the session
+    /// then stops with `StopReason::CertificateRejected`, and the user decides.
+    CertificateRejected(ServerCertificate),
     Stopped(StopReason),
 }
 
@@ -51,8 +55,9 @@ impl RetryNow {
 
 /// Asks the supervisor to replace the current connection by a resumed one, because the window lost
 /// what the connection had drawn: its graphics device was lost, and with a desktop composed on the
-/// GPU the surfaces and the cache went with it. Only a new connection makes the server send
-/// everything again.
+/// GPU the surfaces and the cache went with it. The window also asks when the GPU decoder's pictures
+/// cannot be used, so the resumed connection decodes H.264 on the CPU. Only a new connection makes
+/// the server send everything again.
 ///
 /// The supervisor ends the connection as a dropped link would end it, and resumes it the same way:
 /// with the reconnect cookie, through the engine's own prompt. That one resume is answered at once
@@ -195,6 +200,9 @@ impl<E: Engine> Supervisor<E> {
                         } else {
                             drop(out.send(SessionEvent::Pointer(pointer)).await);
                         }
+                    }
+                    Some(EngineEvent::CertificateRejected(certificate)) => {
+                        drop(out.send(SessionEvent::CertificateRejected(certificate)).await);
                     }
                     Some(EngineEvent::FrameReady) => {
                         // Droppable: never let a slow consumer delay control events.

@@ -29,8 +29,8 @@ pub struct Gpu {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     renderer: Renderer,
-    /// The adapter on which the device takes H.264 pictures that stay on the GPU, if it does.
-    gpu_pictures: Option<rmstsc_platform::AdapterLuid>,
+    /// The adapter on which the device takes H.264 pictures that stay on the GPU, or why it does not.
+    gpu_pictures: Result<rmstsc_platform::AdapterLuid, String>,
     /// Set once the device is lost.
     loss: DeviceLoss,
     /// The adapter in use.
@@ -73,9 +73,6 @@ fn open(window: &Arc<Window>, choice: AdapterChoice, wants_nv12: bool) -> anyhow
     let info = adapter.get_info();
     let nv12 = wgpu::Features::TEXTURE_FORMAT_NV12;
     let with_nv12 = wants_nv12 && info.backend == wgpu::Backend::Dx12 && adapter.features().contains(nv12);
-    if wants_nv12 && info.backend == wgpu::Backend::Dx12 && !with_nv12 {
-        tracing::warn!("the DirectX 12 adapter has no NV12 textures; H.264 pictures are decoded on the CPU");
-    }
     // The adapter's texture size, not WebGPU's default of 8192: a composed desktop (and the
     // desktop texture) may be larger than that.
     let device_descriptor = wgpu::DeviceDescriptor {
@@ -104,8 +101,8 @@ impl Gpu {
     ///
     /// With `mode.gpu_pictures` (Windows: GPU composition and GPU decode), on DirectX 12 with NV12
     /// textures, so H.264 pictures can stay on the GPU: only DirectX 12 can open the decoder's
-    /// shared textures here. When that is not possible, one warning, and the pictures are decoded
-    /// on the CPU.
+    /// shared textures here. When that is not possible the pictures are decoded on the CPU, and
+    /// [`Self::gpu_pictures_status`] says why (the window logs it with the display path).
     ///
     /// `on_lost` is called once when the device is lost, with wgpu's reason, from whatever thread
     /// wgpu notices it; it must only pass the news on.
@@ -131,19 +128,20 @@ impl Gpu {
         };
         let info = adapter.get_info();
         tracing::info!(adapter = %info.name, backend = ?info.backend, ?choice, "graphics adapter");
-        if wants_nv12 && info.backend != wgpu::Backend::Dx12 {
-            tracing::warn!(backend = ?info.backend, "no DirectX 12 adapter for the window; H.264 pictures are decoded on the CPU");
-        }
         let loss = DeviceLoss::watch(&device, on_lost);
-        let gpu_pictures = with_nv12
-            .then(|| rmstsc_platform::Nv12Importer::new(&device, &queue))
-            .and_then(|importer| match importer {
-                Ok(importer) => Some(importer.adapter()),
-                Err(error) => {
-                    tracing::warn!(%error, "pictures on the GPU cannot be opened; H.264 pictures are decoded on the CPU");
-                    None
-                }
-            });
+        // Why pictures cannot stay on the GPU; the window reports it in its display-path line.
+        let gpu_pictures = if !wants_nv12 {
+            Err("not asked for on this device".to_owned())
+        } else if info.backend != wgpu::Backend::Dx12 {
+            Err(format!("the window draws with {:?}", info.backend))
+        } else if !with_nv12 {
+            Err("the DirectX 12 adapter has no NV12 textures".to_owned())
+        } else {
+            rmstsc_platform::Nv12Importer::new(&device, &queue).map(|importer| importer.adapter()).map_err(|error| error.to_string())
+        };
+        if let Err(why) = &gpu_pictures {
+            tracing::debug!(%why, "H.264 pictures do not stay on the GPU with this device");
+        }
         tracing::debug!(
             target: rmstsc_session::frame_stats::FRAMES_TARGET,
             backend = ?info.backend,
@@ -210,13 +208,23 @@ impl Gpu {
         let _ = self.device.poll(wgpu::PollType::Poll);
     }
 
+    /// Whether the device takes H.264 pictures that stay on the GPU, or why not.
+    pub fn gpu_pictures_status(&self) -> Result<(), String> {
+        self.gpu_pictures.as_ref().map(|_| ()).map_err(Clone::clone)
+    }
+
+    /// Whether the compositor works on this device (see [`crate::compose::probe_compositor`]).
+    pub fn probe_compositor(&self) -> Result<(), String> {
+        crate::compose::probe_compositor(&self.device, &self.queue)
+    }
+
     /// What the session's GPU composition uses of this device.
     pub fn display_device(&self) -> crate::compose::DisplayDevice {
         crate::compose::DisplayDevice {
             device: self.device.clone(),
             queue: self.queue.clone(),
             loss: self.loss.clone(),
-            gpu_pictures: self.gpu_pictures,
+            gpu_pictures: self.gpu_pictures.as_ref().ok().copied(),
         }
     }
 

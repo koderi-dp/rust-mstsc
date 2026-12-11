@@ -878,3 +878,53 @@ fn a_sink_on_a_lost_device_stops_and_a_sink_on_the_new_device_composes_the_same_
     let texture = output.take_news(&mut shown).show.expect("the resumed connection's picture");
     assert_eq!(read(&second_display, &texture), before, "the same commands make the same picture");
 }
+
+/// A GPU picture with handles nothing can open.
+fn unopenable_gpu_picture(width: u16, height: u16) -> rmstsc_session::graphics::GpuPicture {
+    use rmstsc_session::graphics::{AdapterLuid, GpuPicture, SharedFenceValue, SharedNv12Texture};
+    let texture = SharedNv12Texture { handle: 0, id: 1, width: u32::from(width), height: u32::from(height) };
+    let fence = SharedFenceValue { handle: 0, id: 2, value: 1 };
+    GpuPicture::new(texture, fence, AdapterLuid { low_part: 1, high_part: 0 }, ()).unwrap()
+}
+
+#[test]
+fn a_gpu_picture_the_sink_cannot_use_marks_the_connection_for_a_resume_with_cpu_decode() {
+    let Some((_turn, gpu)) = gpu("a_gpu_picture_the_sink_cannot_use_marks_the_connection_for_a_resume_with_cpu_decode") else { return };
+    use rmstsc_session::GraphicsSink as _;
+    use rmstsc_session::graphics::{Picture, Rect, Region};
+    let output = ComposedOutput::default();
+    let mut sink = GpuSink::new(&gpu.device, &gpu.queue, output.clone(), false);
+    assert!(output.gpu_pictures_failure().is_none() && output.stale_sink().is_none());
+    sink.reset(16, 16);
+    sink.start_frame();
+    sink.create_surface(1, 16, 16);
+    sink.map_surface(1, 0, 0);
+    let picture = unopenable_gpu_picture(16, 16);
+    let region = Region { rect: Rect { left: 0, top: 0, right: 16, bottom: 16 }, quality: None };
+    sink.avc420(1, Picture::Gpu(&picture), &[region]);
+    sink.avc420(1, Picture::Gpu(&picture), &[region]);
+    sink.end_frame();
+    assert!(!sink.failed, "the connection goes on composing everything else");
+    let (number, why) = output.gpu_pictures_failure().expect("the window learns that GPU pictures failed");
+    assert!(why.contains("does not take pictures on the GPU"), "{why}");
+    assert_eq!(output.stale_sink(), Some(number), "the connection is to be replaced");
+    // The resumed connection gets a new sink, which has not failed.
+    let _next = GpuSink::new(&gpu.device, &gpu.queue, output.clone(), false);
+    assert!(output.gpu_pictures_failure().is_none() && output.stale_sink().is_none());
+}
+
+#[test]
+fn a_sink_that_cannot_open_gpu_pictures_on_its_device_reports_it_at_once() {
+    let Some((_turn, gpu)) = gpu("a_sink_that_cannot_open_gpu_pictures_on_its_device_reports_it_at_once") else { return };
+    // The software device has no NV12 textures, so no importer can be made for it.
+    let output = ComposedOutput::default();
+    let _sink = GpuSink::new(&gpu.device, &gpu.queue, output.clone(), true);
+    let (number, _why) = output.gpu_pictures_failure().expect("the failure is reported before any picture arrives");
+    assert_eq!(output.stale_sink(), Some(number));
+}
+
+#[test]
+fn the_compositor_probe_passes_on_a_working_device() {
+    let Some((_turn, gpu)) = gpu("the_compositor_probe_passes_on_a_working_device") else { return };
+    assert_eq!(super::probe_compositor(&gpu.device, &gpu.queue), Ok(()));
+}

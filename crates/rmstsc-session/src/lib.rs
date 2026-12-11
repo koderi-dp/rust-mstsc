@@ -1,3 +1,4 @@
+mod certificate;
 mod clipboard;
 mod engine;
 mod framebuffer;
@@ -11,6 +12,7 @@ mod pointer;
 mod quant_stats;
 mod supervisor;
 
+pub use certificate::{CertificateProblem, ServerCertificate, format_utc};
 pub use clipboard::ClipboardFactory;
 pub use engine::{Engine, EngineEvent};
 pub use framebuffer::{FrameSnapshot, Rect, SharedFramebuffer};

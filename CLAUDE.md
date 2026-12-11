@@ -65,12 +65,12 @@ just e2e     # end-to-end reconnect tests (host architecture only)
   connection crates is not audited for secrets. `--log-graphics` raises only
   `ironrdp_egfx` to debug.
 - IronRDP comes from our fork `koderi-dp/Iron-rdp`, pinned to commit
-  `aa5fc68bb9c72d09663c2fbaf86da862518005f1` (branch `rmstsc/tcp-stream-hook`:
+  `015d3fe6cd34548bedecff767bef9007f499311a` (branch `rmstsc/tcp-stream-hook`:
   upstream `5f0c63d7db4e93ec759afaef003a968358e7eec2` plus our changes, since
   2026-12-10: the TCP stream hook, the disconnect code, per-frame timing
   in the graphics client, embedder-chosen graphics capability sets, and
-  H.264 decode on a D3D11 device with pictures in shared textures, and
-  external composition of the graphics pipeline). Never depend on a branch; moving the pin or the upstream base
+  H.264 decode on a D3D11 device with pictures in shared textures, external composition of the graphics pipeline, and a UDP setup that runs
+  alongside the connection). Never depend on a branch; moving the pin or the upstream base
   is a deliberate task. A change to IronRDP is made in a clone of the fork,
   tested there, pushed, and then pinned here. Keep each change small enough
   to propose upstream.
@@ -126,9 +126,10 @@ just e2e     # end-to-end reconnect tests (host architecture only)
 - After a long drop, the next attempt now starts when the route to the server
   returns (`network.rs`) instead of waiting out the backoff, which cost
   16.8 s on the real host. Not yet measured by hand.
-- UDP (`--udp`) is off by default: the test VM answers only protocol version
-  2, and an unanswered offer delays every connect by 10 s. With UDP up, the
-  info panel's traffic and round-trip rows describe only the TCP connection.
+- UDP is on by default (`--no-udp` turns it off) and is set up alongside the
+  connection, so an unanswered offer no longer delays connecting. Version 2
+  is offered: the only one the test VM answers. With UDP up, the info
+  panel's traffic and round-trip rows describe only the TCP connection.
 
 ## State and next
 
@@ -148,9 +149,15 @@ Plan 4 (transport resilience,
 `master` (2026-12-10). Still to check by
 hand: reconnect time after a 75 s Wi-Fi drop, time to notice a network cut on
 the server side (idle and while typing), the NETWORK rows of the info panel.
-Left open on purpose: UDP is opt-in (`--udp`, see the plan's task 5), no
-"TCP + UDP" indicator, connect timeouts unchanged.
+Left open on purpose: no "TCP + UDP" indicator, connect timeouts unchanged.
+UDP became the default on 2026-12-11 (plan 3).
 
 Plan 3 (hardware decode) is in progress on branch `feat/hardware-decode`.
+Tasks 1 to 6 are in `master`. Since 2026-12-11 the window needs no options:
+it asks about an untrusted certificate, uses UDP, asks for H.264, composes on
+the GPU and decodes on the GPU where DirectX 12 allows, each with a fallback
+(`crates/rmstsc-gui/src/path.rs`); `--no-udp`, `--no-h264`,
+`--no-gpu-compose` and `--no-gpu-decode` turn pieces off. Open: decode slows
+5 to 8 times on battery (seen once, cause not confirmed), task 7.
 The goal to judge it by: 60 frames per second with GPU decode and a 3 to 5 ms
 round trip against the test VM.

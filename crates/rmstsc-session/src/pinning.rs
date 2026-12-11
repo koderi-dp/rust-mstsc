@@ -5,6 +5,8 @@
 //! rejects a certificate that strict validation accepts.
 
 use ironrdp_tls::CertificateValidationCallback;
+
+use crate::certificate::{RejectedSlot, ServerCertificate};
 use sha2::{Digest as _, Sha256};
 use std::sync::Arc;
 
@@ -38,21 +40,33 @@ pub fn parse_sha256_hex(input: &str) -> Result<[u8; 32], String> {
 
 /// Callback for `ConfigBuilder::with_certificate_validation_callback`: accepts exactly the leaf
 /// whose SHA-256 equals `pin`. Every rejection logs the presented leaf's fingerprint at warn level so
-/// it can be copied into `--cert-sha256`.
-pub fn validation_callback(pin: Option<[u8; 32]>) -> CertificateValidationCallback {
+/// it can be copied into `--cert-sha256`, and, with `rejected`, leaves a description of the
+/// certificate there for the engine run to report.
+pub(crate) fn validation_callback(pin: Option<[u8; 32]>, rejected: Option<RejectedSlot>) -> CertificateValidationCallback {
     Arc::new(move |der: &[u8], endpoint: &str, error: &str| {
         let fingerprint = sha256_of(der);
         if pin == Some(fingerprint) {
             tracing::warn!(endpoint, "accepting the server certificate because it matches the pinned SHA-256 fingerprint");
             return true;
         }
-        let fingerprint = format_sha256(&fingerprint);
-        match pin {
-            Some(_) => tracing::warn!(endpoint, error, sha256 = %fingerprint, "server certificate rejected: it does not match the pinned fingerprint"),
-            None => tracing::warn!(endpoint, error, sha256 = %fingerprint, "server certificate rejected; to trust exactly this certificate, pass --cert-sha256 {fingerprint}"),
+        if let Some(slot) = &rejected {
+            slot.put(ServerCertificate::describe(der, error, std::time::SystemTime::now()));
         }
+        let fingerprint = format_sha256(&fingerprint);
+        let message = rejection_message(pin.is_some(), rejected.is_some(), &fingerprint);
+        tracing::warn!(endpoint, error, sha256 = %fingerprint, "{message}");
         false
     })
+}
+
+/// The warning for a rejected certificate. Only where nobody is asked (the headless client) does
+/// it name `--cert-sha256`; the window asks the user instead (`asks`).
+fn rejection_message(pinned: bool, asks: bool, fingerprint: &str) -> String {
+    match (pinned, asks) {
+        (true, _) => "server certificate rejected: it does not match the pinned fingerprint".to_owned(),
+        (false, true) => "server certificate rejected; the user is asked whether to trust it".to_owned(),
+        (false, false) => format!("server certificate rejected; to trust exactly this certificate, pass --cert-sha256 {fingerprint}"),
+    }
 }
 
 #[cfg(test)]
@@ -91,12 +105,35 @@ mod tests {
     #[test] fn format_round_trips() { assert_eq!(format_sha256(&expected()), HEX); }
     #[test] fn callback_accepts_only_the_pinned_certificate() {
         let der = b"not really a certificate";
-        let cb = validation_callback(Some(sha256_of(der)));
+        let cb = validation_callback(Some(sha256_of(der)), None);
         assert!(cb(der, "h:3389", "UnknownIssuer"));
         assert!(!cb(b"another certificate", "h:3389", "UnknownIssuer"));
     }
     #[test] fn callback_without_a_pin_rejects_everything() {
-        let cb = validation_callback(None);
+        let cb = validation_callback(None, None);
         assert!(!cb(b"anything", "h:3389", "UnknownIssuer"));
+    }
+    #[test] fn the_rejection_names_the_flag_only_where_no_one_is_asked() {
+        let fp = "ab".repeat(32);
+        let cli = rejection_message(false, false, &fp);
+        assert!(cli.contains(&format!("--cert-sha256 {fp}")), "{cli}");
+        let window = rejection_message(false, true, &fp);
+        assert!(!window.contains("--cert-sha256"), "{window}");
+        assert!(window.contains("asked"), "{window}");
+        for asks in [false, true] {
+            let pinned = rejection_message(true, asks, &fp);
+            assert!(pinned.contains("does not match the pinned fingerprint") && !pinned.contains("--cert-sha256 "), "{pinned}");
+        }
+    }
+    #[test] fn a_rejected_certificate_is_left_for_the_run_and_an_accepted_one_is_not() {
+        let slot = RejectedSlot::default();
+        let pinned = b"the pinned certificate";
+        let cb = validation_callback(Some(sha256_of(pinned)), Some(slot.clone()));
+        assert!(cb(pinned, "h:3389", "invalid peer certificate: UnknownIssuer"));
+        assert!(slot.take().is_none(), "an accepted certificate is not reported");
+        assert!(!cb(b"another certificate", "h:3389", "invalid peer certificate: UnknownIssuer"));
+        let reported = slot.take().expect("the rejected certificate");
+        assert_eq!(reported.sha256, sha256_of(b"another certificate"));
+        assert_eq!(reported.error, "invalid peer certificate: UnknownIssuer");
     }
 }

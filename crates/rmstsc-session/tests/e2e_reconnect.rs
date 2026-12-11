@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use rmstsc_chaos::ChaosProxy;
 use rmstsc_resilience::{Backoff, Limits, ReconnectController, StopReason};
-use rmstsc_session::{IronRdpEngine, SessionEvent, Supervisor, Target, UdpOffer, graphics};
+use rmstsc_session::{CertificateProblem, IronRdpEngine, ServerCertificate, SessionEvent, Supervisor, Target, UdpOffer, graphics};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -488,6 +488,333 @@ async fn display_resets_while_a_wrong_password_is_tried_cause_no_retry() {
         .expect("no stop within 20 s");
         assert_eq!(stopped, StopReason::AuthFailed);
         assert_eq!(r.proxy.connections_accepted(), 1, "the password was tried once");
+    })
+    .await;
+}
+
+// ── An untrusted certificate, decided by the user (the window's prompt) ──────────────────────────
+
+/// Starts a supervisor on `target` (through no proxy of its own).
+fn supervise(target: &Target) -> (mpsc::Receiver<SessionEvent>, CancellationToken, tokio::task::JoinHandle<StopReason>) {
+    let engine = IronRdpEngine::new(target).unwrap();
+    let (tx, rx) = mpsc::channel(256);
+    let close = CancellationToken::new();
+    let supervisor = Supervisor::new(engine, ReconnectController::new(Backoff::default(), Limits::default()));
+    let task = tokio::spawn(supervisor.run(tx, close.clone()));
+    (rx, close, task)
+}
+
+/// Strict validation, and a rejected certificate reported for the user to decide on.
+fn asking(t: &mut Target) {
+    t.accept_invalid_certificate = false;
+    t.ask_about_certificate = true;
+}
+
+/// The certificate reported before the session stops, and why it stopped.
+async fn rejected_then_stopped(rx: &mut mpsc::Receiver<SessionEvent>) -> (Option<ServerCertificate>, StopReason) {
+    let mut reported = None;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            SessionEvent::CertificateRejected(certificate) => reported = Some(certificate),
+            SessionEvent::Stopped(reason) => return (reported, reason),
+            SessionEvent::Connected => panic!("connected with a certificate that should have been rejected"),
+            _ => {}
+        }
+    }
+    panic!("event stream ended before Stopped");
+}
+
+/// What the client sent on one connection, split into its parts: the X.224 connection request
+/// (plain TPKT, before TLS) and then the TLS records as (content type, length).
+fn tls_records(sent: &[u8]) -> Vec<(u8, usize)> {
+    assert!(sent.len() >= 4 && sent[0] == 3, "the connection starts with a TPKT (X.224 connection request)");
+    let tpkt = usize::from(u16::from_be_bytes([sent[2], sent[3]]));
+    let mut rest = &sent[tpkt..];
+    let mut records = Vec::new();
+    while rest.len() >= 5 {
+        let length = usize::from(u16::from_be_bytes([rest[3], rest[4]]));
+        records.push((rest[0], length));
+        rest = &rest[(5 + length).min(rest.len())..];
+    }
+    records
+}
+
+/// TLS records that can carry data after the handshake: application data longer than an encrypted
+/// alert. In TLS 1.3 the client's alert after a rejected certificate is itself sent as an
+/// application-data record of 19 bytes (2 alert bytes, the content type and a 16-byte tag);
+/// CredSSP's first message (an NTLM or Kerberos token) is far larger.
+fn data_records(records: &[(u8, usize)]) -> usize {
+    const APPLICATION_DATA: u8 = 23;
+    const ENCRYPTED_ALERT: usize = 2 + 1 + 16;
+    records.iter().filter(|(kind, length)| *kind == APPLICATION_DATA && *length > ENCRYPTED_ALERT).count()
+}
+
+#[tokio::test]
+async fn an_untrusted_certificate_is_reported_and_no_credentials_follow_the_tls_handshake() {
+    limit(async {
+        let server = support::spawn_test_server().await.unwrap();
+        let fingerprint = server.cert_sha256;
+        let mut r = rig_on(server, "pass", asking).await;
+        let (reported, reason) = rejected_then_stopped(&mut r.rx).await;
+        assert_eq!(reason, StopReason::CertificateRejected);
+        let certificate = reported.expect("the rejected certificate is reported before the stop");
+        assert_eq!(certificate.sha256, fingerprint);
+        // rcgen's self-signed test certificate.
+        assert!(certificate.subject.contains("CN="), "{certificate:?}");
+        assert_eq!(certificate.subject, certificate.issuer, "self-signed");
+        assert!(certificate.problems.contains(&CertificateProblem::UntrustedIssuer), "{certificate:?}");
+        assert!(certificate.not_before.is_some() && certificate.not_after.is_some());
+        assert!(!certificate.error.is_empty());
+        assert_eq!(r.proxy.connections_accepted(), 1, "a rejected certificate is not retried");
+        // Everything the client sent: the connection request, its TLS handshake, at most an alert.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let sent = r.proxy.client_bytes();
+        assert_eq!(sent.len(), 1);
+        let records = tls_records(&sent[0]);
+        println!("client TLS records (type, length): {records:?}");
+        assert!(records.iter().any(|(kind, _)| *kind == 22), "the TLS handshake started: {records:?}");
+        assert_eq!(data_records(&records), 0, "data after the TLS handshake (CredSSP): {records:?}");
+        assert_eq!(r.task.await.unwrap(), StopReason::CertificateRejected);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_credential_check_sees_credssp_once_the_certificate_is_accepted() {
+    limit(async {
+        // The other side of the test above: with the certificate accepted, CredSSP follows the
+        // handshake as application data, which `data_records` finds.
+        let server = support::spawn_test_server().await.unwrap();
+        let pin = server.cert_sha256;
+        let mut r = rig_on(server, "pass", |t| {
+            asking(t);
+            t.pinned_cert_sha256 = Some(pin);
+        })
+        .await;
+        wait_for(&mut r.rx, |e| matches!(e, SessionEvent::Connected)).await;
+        let sent = r.proxy.client_bytes();
+        let records = tls_records(&sent[0]);
+        println!("client TLS records (type, length): {records:?}");
+        assert!(data_records(&records) > 0);
+        r.close.cancel();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn accepting_the_reported_certificate_connects() {
+    limit(async {
+        let server = support::spawn_test_server().await.unwrap();
+        let mut target = support::target(server.addr, "pass");
+        asking(&mut target);
+        let (mut rx, _close, task) = supervise(&target);
+        let (reported, reason) = rejected_then_stopped(&mut rx).await;
+        assert_eq!(reason, StopReason::CertificateRejected);
+        assert_eq!(task.await.unwrap(), StopReason::CertificateRejected);
+        // The user accepted: a new session with exactly that certificate pinned.
+        target.pinned_cert_sha256 = Some(reported.unwrap().sha256);
+        let (mut rx, close, task) = supervise(&target);
+        wait_for(&mut rx, |e| matches!(e, SessionEvent::Connected)).await;
+        wait_for(&mut rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+        close.cancel();
+        assert_eq!(task.await.unwrap(), StopReason::UserClosed);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn another_certificate_than_the_accepted_one_is_reported_and_not_retried() {
+    limit(async {
+        let accepted = support::spawn_test_server().await.unwrap();
+        let other = support::spawn_test_server().await.unwrap();
+        let (pin, presented) = (accepted.cert_sha256, other.cert_sha256);
+        assert_ne!(pin, presented, "each test server has its own key");
+        let mut r = rig_on(other, "pass", |t| {
+            asking(t);
+            t.pinned_cert_sha256 = Some(pin);
+        })
+        .await;
+        let (reported, reason) = rejected_then_stopped(&mut r.rx).await;
+        assert_eq!(reason, StopReason::CertificateRejected);
+        assert_eq!(reported.map(|c| c.sha256), Some(presented));
+        assert_eq!(r.proxy.connections_accepted(), 1);
+    })
+    .await;
+}
+
+/// A session with `first`'s certificate accepted, whose server then presents `second`'s on the
+/// reconnect: the session stops on the changed certificate instead of trying again and again.
+async fn certificate_changes_on_reconnect(first: support::TestServer, second: support::TestServer) {
+    let (pin, changed) = (first.cert_sha256, second.cert_sha256);
+    let second_addr = second.addr;
+    let mut r = rig_on(first, "pass", |t| {
+        asking(t);
+        t.pinned_cert_sha256 = Some(pin);
+    })
+    .await;
+    wait_for(&mut r.rx, |e| matches!(e, SessionEvent::Connected)).await;
+    wait_for(&mut r.rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+    // Give a cookie server time to deliver the cookie (it is sent with the logon notification).
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    r.proxy.set_upstream(second_addr);
+    r.proxy.kill_connections();
+    let (reported, reason) = timeout(Duration::from_secs(20), rejected_then_stopped(&mut r.rx))
+        .await
+        .expect("no stop within 20 s of the certificate change");
+    assert_eq!(reason, StopReason::CertificateRejected);
+    assert_eq!(reported.map(|c| c.sha256), Some(changed));
+    assert_eq!(r.proxy.connections_accepted(), 2, "one reconnect, which met the changed certificate");
+    drop(second);
+}
+
+#[tokio::test]
+async fn a_certificate_change_on_reconnect_stops_the_session() {
+    limit(async {
+        let first = support::spawn_test_server().await.unwrap();
+        let second = support::spawn_test_server().await.unwrap();
+        certificate_changes_on_reconnect(first, second).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_certificate_change_on_a_cookie_reconnect_stops_the_session() {
+    limit(async {
+        let first = support::spawn_cookie_test_server().await.unwrap();
+        let second = support::spawn_cookie_test_server().await.unwrap();
+        certificate_changes_on_reconnect(first, second).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_wrong_password_after_accepting_the_certificate_is_not_retried() {
+    limit(async {
+        let server = support::spawn_test_server().await.unwrap();
+        let pin = server.cert_sha256;
+        let mut r = rig_on(server, "wrong", |t| {
+            asking(t);
+            t.pinned_cert_sha256 = Some(pin);
+        })
+        .await;
+        let ev = wait_for(&mut r.rx, |e| matches!(e, SessionEvent::Stopped(_))).await;
+        assert!(matches!(ev, SessionEvent::Stopped(StopReason::AuthFailed)), "got {ev:?}");
+        assert_eq!(r.proxy.connections_accepted(), 1, "the password was tried once");
+    })
+    .await;
+}
+
+/// A supervised session straight to `addr`, without the chaos proxy: a client sends its UDP
+/// handshake to the address it reached the server at over TCP, which must be the server's.
+struct Direct {
+    rx: mpsc::Receiver<SessionEvent>,
+    close: CancellationToken,
+    task: tokio::task::JoinHandle<StopReason>,
+}
+
+fn start_direct(addr: std::net::SocketAddr, udp: Option<UdpOffer>) -> Direct {
+    let mut target = support::target(addr, "pass");
+    target.udp = udp;
+    let engine = IronRdpEngine::new(&target).unwrap();
+    let (tx, rx) = mpsc::channel(256);
+    let close = CancellationToken::new();
+    let supervisor = Supervisor::new(engine, ReconnectController::new(Backoff::default(), Limits::default()));
+    let task = tokio::spawn(supervisor.run(tx, close.clone()));
+    Direct { rx, close, task }
+}
+
+/// How long a session to `addr` takes to connect, closed again afterwards.
+async fn time_to_connect(addr: std::net::SocketAddr, udp: Option<UdpOffer>) -> Duration {
+    let started = std::time::Instant::now();
+    let mut s = start_direct(addr, udp);
+    wait_for(&mut s.rx, |e| matches!(e, SessionEvent::Connected)).await;
+    let elapsed = started.elapsed();
+    s.close.cancel();
+    assert_eq!(s.task.await.unwrap(), StopReason::UserClosed);
+    elapsed
+}
+
+#[tokio::test]
+async fn udp_that_gets_no_answer_does_not_delay_the_connection() {
+    limit(async {
+        // The server offers UDP, but the client's handshake goes to the server's address, where
+        // only this socket listens and answers nothing, as behind a firewall that drops UDP.
+        let server = support::spawn_udp_test_server(|tcp| std::net::SocketAddr::new(tcp.ip(), 0)).await.unwrap();
+        let silent = tokio::net::UdpSocket::bind(server.addr).await.unwrap();
+
+        let without_udp = time_to_connect(server.addr, None).await;
+        let started = std::time::Instant::now();
+        let mut s = start_direct(server.addr, Some(UdpOffer::Default));
+        wait_for(&mut s.rx, |e| matches!(e, SessionEvent::Connected)).await;
+        let with_udp = started.elapsed();
+        assert!(
+            with_udp < without_udp + Duration::from_secs(1),
+            "unanswered UDP delayed the connection: {with_udp:?}, against {without_udp:?} without UDP"
+        );
+
+        // The client did try UDP, alongside the session.
+        let mut datagram = [0u8; 2048];
+        timeout(Duration::from_secs(5), silent.recv_from(&mut datagram))
+            .await
+            .expect("the client's UDP handshake reached the server's address")
+            .unwrap();
+        // Until it gives up: then nothing more comes.
+        while timeout(Duration::from_secs(3), silent.recv_from(&mut datagram)).await.is_ok() {}
+
+        // And the session goes on over TCP, never lost on the way.
+        loop {
+            match s.rx.recv().await.expect("the session goes on") {
+                SessionEvent::FrameReady => break,
+                SessionEvent::Pointer(_) => {}
+                other => panic!("the session must go on over TCP, got {other:?}"),
+            }
+        }
+        let mut seen = Vec::new();
+        while let Ok(event) = s.rx.try_recv() {
+            seen.push(event);
+        }
+        assert!(
+            seen.iter().all(|e| matches!(e, SessionEvent::FrameReady | SessionEvent::Pointer(_))),
+            "got {seen:?}"
+        );
+        s.close.cancel();
+        assert_eq!(s.task.await.unwrap(), StopReason::UserClosed);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_working_udp_side_channel_leaves_the_session_working() {
+    limit(async {
+        // The server listens for the UDP handshake on its own address, so the side channel comes
+        // up, during the session.
+        let server = support::spawn_udp_test_server(|tcp| tcp).await.unwrap();
+        let mut target = support::target(server.addr, "pass");
+        target.udp = Some(UdpOffer::Default);
+        let engine = IronRdpEngine::new(&target).unwrap();
+        let (input, source) = rmstsc_session::input_channel(64);
+        let supervisor =
+            Supervisor::new(engine, ReconnectController::new(Backoff::default(), Limits::default())).with_input(source);
+        let (tx, mut rx) = mpsc::channel(256);
+        let close = CancellationToken::new();
+        let task = tokio::spawn(supervisor.run(tx, close.clone()));
+        wait_for(&mut rx, |e| matches!(e, SessionEvent::Connected)).await;
+        wait_for(&mut rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+
+        // Long enough for the side channel to come up on loopback (about 100 ms), then the session
+        // must still carry input to the server, without having been lost on the way.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let mut db = ironrdp_input::Database::new();
+        let a = ironrdp_input::Scancode::from_u8(false, 0x1E);
+        assert!(input.send(rmstsc_session::SessionInput::FastPath(db.apply([ironrdp_input::Operation::KeyPressed(a)]))));
+        while server.keys.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        while let Ok(event) = rx.try_recv() {
+            assert!(matches!(event, SessionEvent::FrameReady | SessionEvent::Pointer(_)), "got {event:?}");
+        }
+        close.cancel();
+        assert_eq!(task.await.unwrap(), StopReason::UserClosed);
     })
     .await;
 }

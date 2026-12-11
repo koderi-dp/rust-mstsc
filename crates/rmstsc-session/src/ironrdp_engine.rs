@@ -22,6 +22,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
+use crate::certificate::RejectedSlot;
 use crate::clipboard::ClipboardFactory;
 use crate::engine::{Engine, EngineEvent, offer_frame};
 use crate::frame_stats::{EverySecond, FRAMES_TARGET, SessionFrames};
@@ -143,6 +144,13 @@ pub struct Target {
     /// fails (self-signed or private CA). The pin only adds an exception: a certificate that strict
     /// validation accepts is still accepted. Cannot be combined with `accept_invalid_certificate`.
     pub pinned_cert_sha256: Option<[u8; 32]>,
+    /// Let the user decide on a certificate that strict validation rejects and no pin accepts: the
+    /// connection attempt then ends right after the TLS handshake, before any credential is sent,
+    /// with `EngineEvent::CertificateRejected` and `ConnectFailure::Certificate`, which is never
+    /// retried (also not on a reconnect, so a changed certificate stops the session). The window
+    /// sets it; off (the headless client), a rejection is an ordinary TLS failure. No effect with
+    /// `accept_invalid_certificate`.
+    pub ask_about_certificate: bool,
     /// Treat an established session as lost when the server sends nothing at all for this long
     /// (`None` = never, the default). A silently dropped link raises no socket error, so this is the
     /// only way to notice it quickly, but a real server whose desktop is idle also sends nothing and
@@ -160,8 +168,10 @@ pub struct Target {
     /// redirection off.
     pub clipboard: Option<ClipboardFactory>,
     /// Also use RDP's UDP side channel (MS-RDPEUDP) when the server offers it, offering this
-    /// protocol version; `None` (the default) keeps the session on TCP alone. Experimental: when
-    /// the UDP setup fails, the session continues on TCP only after about 10 s.
+    /// protocol version; `None` keeps the session on TCP alone. The UDP setup runs alongside the
+    /// connection and the session (IronRDP's concurrent UDP bootstrap), so a server or network
+    /// where UDP fails connects as fast as without it and the session simply stays on TCP; when
+    /// the setup succeeds, the dynamic channels the server moves (graphics) go over UDP from then on.
     pub udp: Option<UdpOffer>,
     /// Ask the server for H.264 by advertising the graphics capability sets mstsc advertises.
     /// Off: IronRDP's default sets, to which a Windows host answers with ClearCodec and RemoteFX
@@ -264,6 +274,9 @@ pub struct IronRdpEngine {
     link: SharedLink,
     /// With a graphics sink: where the current run hears of the sink's completed frames.
     graphics_frames: Option<GraphicsFrameSlot>,
+    /// With `Target::ask_about_certificate`: where the validation callback leaves a certificate it
+    /// rejected, for the run to report.
+    rejected: Option<RejectedSlot>,
 }
 
 /// Where an engine run's picture goes: the framebuffer, and with a graphics sink, the notice of
@@ -339,6 +352,8 @@ impl IronRdpEngine {
             })
             .with_sound(target.sound)
             .with_udp_transport(target.udp.is_some())
+            // The connection does not wait for the UDP setup; see `Target::udp`.
+            .with_concurrent_udp_bootstrap(true)
             .with_clipboard(if target.clipboard.is_some() { ClipboardType::Enable } else { ClipboardType::Disable });
         let udp_version = match target.udp {
             None => None,
@@ -388,9 +403,14 @@ impl IronRdpEngine {
         }
         // IronRDP runs strict validation first and consults the callback only when that fails, and a
         // callback forces strict validation, so it is installed only when validation is not disabled.
-        // It adds the pin exception and logs the fingerprint of every rejected leaf.
+        // It adds the pin exception and logs the fingerprint of every rejected leaf; asked to, it
+        // also keeps a description of the leaf for the user.
+        let rejected = (target.ask_about_certificate && validation == CertificateValidation::Strict).then(RejectedSlot::default);
         if validation == CertificateValidation::Strict {
-            builder = builder.with_certificate_validation_callback(crate::pinning::validation_callback(target.pinned_cert_sha256));
+            builder = builder.with_certificate_validation_callback(crate::pinning::validation_callback(
+                target.pinned_cert_sha256,
+                rejected.clone(),
+            ));
         }
         Ok(Self {
             config: builder.build()?,
@@ -399,6 +419,7 @@ impl IronRdpEngine {
             framebuffer: SharedFramebuffer::new(),
             link,
             graphics_frames,
+            rejected,
         })
     }
 
@@ -559,6 +580,7 @@ impl Engine for IronRdpEngine {
         let clipboard = self.clipboard.clone();
         let link = self.link.clone();
         let graphics_frames = self.graphics_frames.clone();
+        let rejected = self.rejected.clone();
         let (done_tx, done_rx) = oneshot::channel::<()>();
         // `RdpClient::run` is not `Send`, so each run lives on its own thread with a
         // current-thread runtime and a `LocalSet`.
@@ -568,7 +590,7 @@ impl Engine for IronRdpEngine {
                 Ok(rt) => {
                     let local = tokio::task::LocalSet::new();
                     let picture = Picture { framebuffer, graphics_frames };
-                    let run = drive(config, clipboard, silence_timeout, picture, thread_events.clone(), input, close);
+                    let run = drive(config, clipboard, silence_timeout, picture, rejected, thread_events.clone(), input, close);
                     let end = local.block_on(&rt, run);
                     // However the run ended, the duplicate must not keep its connection open. Before
                     // `Ended`: the supervisor may then start the next run, which attaches its own socket.
@@ -728,11 +750,15 @@ fn record_graphics_frame(frames: &mut EverySecond<SessionFrames>, now: std::time
 
 /// Runs one IronRDP client to completion, translating its output events and forwarding input.
 /// Returns how the run ended, or `None` when nobody listens any more. Must be called inside a `LocalSet`.
+/// With `rejected`, a certificate the validation callback rejected ends the run as
+/// `ConnectFailure::Certificate`, reported first, also when IronRDP met it on a cookie reconnect.
+#[expect(clippy::too_many_arguments, reason = "one run's whole context; a struct would only rename it")]
 async fn drive(
     config: Config,
     clipboard: Option<ClipboardFactory>,
     silence_timeout: Option<Duration>,
     Picture { framebuffer, graphics_frames }: Picture,
+    rejected: Option<RejectedSlot>,
     events: mpsc::Sender<EngineEvent>,
     mut input_rx: mpsc::Receiver<SessionInput>,
     close: CancellationToken,
@@ -830,11 +856,16 @@ async fn drive(
         };
         let forwarded = match map_output_event(event) {
             Action::Connected => {
+                // A certificate met by an earlier UDP or redirection handshake is not this one.
+                drop(rejected.as_ref().and_then(RejectedSlot::take));
                 connected = true;
                 deadline = silence_timeout.map(|d| Instant::now() + d);
                 Some(EngineEvent::Connected)
             }
-            Action::Reconnected => Some(EngineEvent::Reconnected),
+            Action::Reconnected => {
+                drop(rejected.as_ref().and_then(RejectedSlot::take));
+                Some(EngineEvent::Reconnected)
+            }
             Action::Update(update) => {
                 // Never dropped: the framebuffer keeps every region. Only the notification is
                 // droppable, so control events never queue behind frames.
@@ -857,6 +888,13 @@ async fn drive(
                     Some(EngineEvent::Pointer(pointer))
                 }
             }
+            // The cookie reconnect just tried met a certificate that was rejected: IronRDP asks
+            // to try again. Not the server again but the user: decline, and IronRDP reports the
+            // TLS failure, which ends the run below. Nothing reached the supervisor's limits.
+            Action::Prompt { response, .. } if rejected.as_ref().is_some_and(RejectedSlot::is_set) => {
+                let _ = response.send(AutoReconnectDecision::Stop);
+                None
+            }
             Action::Prompt { attempt, response } => {
                 let (tx, rx) = oneshot::channel();
                 prompt_pending = true;
@@ -872,6 +910,15 @@ async fn drive(
                     let _ = answered_tx.send(());
                 });
                 Some(EngineEvent::ReconnectPrompt { attempt, respond: tx })
+            }
+            Action::End(SessionEnd::ConnectFailed(ConnectFailure::Tls))
+                if let Some(certificate) = rejected.as_ref().and_then(RejectedSlot::take) =>
+            {
+                if events.send(EngineEvent::CertificateRejected(certificate)).await.is_err() {
+                    run.abort();
+                    return None;
+                }
+                break SessionEnd::ConnectFailed(ConnectFailure::Certificate);
             }
             Action::End(end) => break end,
             Action::Ignore => None,
@@ -895,7 +942,7 @@ mod tests {
     fn target() -> Target {
         Target { host: "h".into(), port: 3389, username: "u".into(), domain: None,
                  password: Secret::new("p".into()), width: 800, height: 600,
-                 accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None,
+                 accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, ask_about_certificate: false,
                  silence_timeout: None, scale_factor: None, sound: false, clipboard: None, udp: None, h264: false, decode: H264Decode::Cpu, graphics: None }
     }
     #[tokio::test] async fn the_session_socket_gets_keepalive_and_a_bound_on_unacknowledged_data() {
@@ -946,7 +993,7 @@ mod tests {
         assert_eq!(s.expose(), "hunter2");
         let t = Target { host: "h".into(), port: 3389, username: "u".into(), domain: None,
                          password: s, width: 800, height: 600,
-                         accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, silence_timeout: None, scale_factor: None,
+                         accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, ask_about_certificate: false, silence_timeout: None, scale_factor: None,
                          sound: false, clipboard: None, udp: None, h264: false, decode: H264Decode::Cpu, graphics: None };
         assert!(!format!("{t:?}").contains("hunter2"));
     }
@@ -995,14 +1042,14 @@ mod tests {
     #[test] fn engine_builds_from_a_target() {
         let t = Target { host: "127.0.0.1".into(), port: 3389, username: "u".into(), domain: None,
                          password: Secret::new("p".into()), width: 800, height: 600,
-                         accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, silence_timeout: None, scale_factor: None,
+                         accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, ask_about_certificate: false, silence_timeout: None, scale_factor: None,
                          sound: false, clipboard: None, udp: None, h264: false, decode: H264Decode::Cpu, graphics: None };
         assert!(IronRdpEngine::new(&t).is_ok());
     }
     fn secure_target() -> Target {
         Target { host: "h".into(), port: 3389, username: "u".into(), domain: None,
                  password: Secret::new("p".into()), width: 800, height: 600,
-                 accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, silence_timeout: None, scale_factor: None,
+                 accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, ask_about_certificate: false, silence_timeout: None, scale_factor: None,
                          sound: false, clipboard: None, udp: None, h264: false, decode: H264Decode::Cpu, graphics: None }
     }
     #[test] fn no_scale_factor_is_sent_by_default() {
@@ -1048,6 +1095,13 @@ mod tests {
         assert!(!IronRdpEngine::new(&t).unwrap().config.udp_transport_enabled());
         t.udp = Some(UdpOffer::Default);
         assert!(IronRdpEngine::new(&t).unwrap().config.udp_transport_enabled());
+    }
+    #[test] fn engine_sets_up_udp_alongside_the_connection() {
+        // A server whose UDP goes unanswered must not hold up the connection: the bootstrap runs
+        // alongside it, and the session stays on TCP when it fails.
+        let mut t = secure_target();
+        t.udp = Some(UdpOffer::Default);
+        assert!(IronRdpEngine::new(&t).unwrap().config.concurrent_udp_bootstrap());
     }
     #[test] fn engine_advertises_the_mstsc_graphics_sets_only_when_h264_is_asked_for() {
         use ironrdp_client::config::{

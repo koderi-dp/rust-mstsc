@@ -26,6 +26,8 @@ enum Step {
     /// Waits until the supervisor breaks the connection (`Engine::break_connection`), as a
     /// connection whose socket was shut down would notice it.
     WaitForBreak,
+    /// Reports a rejected certificate with this first fingerprint byte.
+    CertificateRejected(u8),
 }
 
 /// Input received by the fake engine: (zero-based engine run, resize width used as a marker).
@@ -97,6 +99,11 @@ impl Engine for ScriptedEngine {
                         }
                     }
                     Step::WaitForBreak => broken.notified().await,
+                    Step::CertificateRejected(first) => {
+                        let mut certificate = rmstsc_session::ServerCertificate::describe(b"certificate", "UnknownIssuer", std::time::SystemTime::now());
+                        certificate.sha256[0] = first;
+                        drop(events.send(EngineEvent::CertificateRejected(certificate)).await);
+                    }
                     Step::WaitForClose => {
                         close.cancelled().await;
                         drop(events.send(EngineEvent::Ended(SessionEnd::UserClosed)).await);
@@ -175,6 +182,7 @@ fn label_all(e: &SessionEvent) -> Option<String> {
         SessionEvent::Pointer(PointerEvent::Hidden) => "pointer:hidden".into(),
         SessionEvent::Pointer(PointerEvent::Position { x, y }) => format!("pointer:{x},{y}"),
         SessionEvent::Pointer(_) => "pointer:other".into(),
+        SessionEvent::CertificateRejected(c) => format!("certificate:{:02x}", c.sha256[0]),
         SessionEvent::Stopped(r) => format!("stopped:{r:?}"),
     })
 }
@@ -228,6 +236,32 @@ async fn auth_failure_stops_without_retry() {
     let labels = collect(&mut h, None).await;
     assert_eq!(labels, ["connecting:0", "stopped:AuthFailed"]);
     assert_eq!(h.starts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rejected_certificate_is_passed_on_and_stops_without_retry() {
+    let rejected = vec![Step::CertificateRejected(0xAB), Step::Ended(SessionEnd::ConnectFailed(ConnectFailure::Certificate))];
+    let mut h = setup(vec![rejected.clone(), rejected]);
+    let labels = collect(&mut h, None).await;
+    assert_eq!(labels, ["connecting:0", "certificate:ab", "stopped:CertificateRejected"]);
+    assert_eq!(h.starts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_certificate_rejected_on_a_reconnect_stops_the_session_instead_of_retrying() {
+    // A TLS failure after a first success is retried as a broken link; a certificate the user has
+    // to decide on is not, however long the session ran.
+    let mut h = setup(vec![
+        vec![Step::Connected, Step::Wait(s(60)), Step::Ended(SessionEnd::TransportLost)],
+        vec![Step::CertificateRejected(0xCD), Step::Ended(SessionEnd::ConnectFailed(ConnectFailure::Certificate))],
+        vec![Step::Connected, Step::WaitForClose],
+    ]);
+    let labels = collect(&mut h, None).await;
+    assert_eq!(
+        labels,
+        ["connecting:0", "connected", "reconnecting:1", "connecting:1", "certificate:cd", "stopped:CertificateRejected"]
+    );
+    assert_eq!(h.starts.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test(start_paused = true)]

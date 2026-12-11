@@ -165,6 +165,17 @@ Headless sessions against the test VM (`nuck10.lan`, pinned certificate):
 | UDP, version 3 or 1 offered | UDP handshake timeout after 10 s, session continues on TCP |
 | UDP, version 2 offered | UDP transport established, connected in 0.2 s, frames arrive; only 5.7 kB on TCP in 20 s |
 
+Since 2026-12-11 the UDP setup runs alongside the connection (fork commit `015d3fe6`) and UDP is on by default. Against the same VM, time from the accepted certificate to "connected":
+
+| Run | Result |
+|---|---|
+| UDP on (two runs, one more with GPU decode) | 94, 115 and 77 ms; tunnel up 23 and 14 ms before "connected" in two runs, 10 ms after it in one |
+| `--no-udp` (two runs) | 129 and 121 ms |
+| Version 3 offered, never answered | connected in 0.17 s; one warning 10 s later, session stays on TCP |
+| Settings scrolled, `--gpu-decode`, tunnel came up after "connected" | 62 to 76 frames per second, every rectangle at quality 100: graphics did move to UDP |
+
+Not checked: UDP blocked by a firewall (the unanswered version 3 offer stands in for it), and a UDP setup that fails halfway.
+
 For comparison, mstsc to the same host (user's check): UDP, round trip 3 ms, 38 FPS, codec AVC.
 
 Not checked, all needing a person: reconnect time after a 75 s Wi-Fi drop (was 16.8 s after the

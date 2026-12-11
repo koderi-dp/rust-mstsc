@@ -13,6 +13,10 @@ pub enum ConnectFailure {
     /// The TLS handshake failed (untrusted or mismatched certificate). Never retried before
     /// a first success; during recovery it may be a link flap in the middle of the handshake.
     Tls,
+    /// The server presented its whole certificate and validation turned it down (no trusted root,
+    /// no pin that matches). Only reported when the embedder asks for it, so it can ask the user;
+    /// never retried, also not after a first success: a reconnect would meet the same certificate.
+    Certificate,
 }
 
 /// How one engine run ended.
@@ -38,6 +42,8 @@ pub enum StopReason {
     ConnectRejected,
     AttemptsExhausted,
     OutageTooLong,
+    /// The server's certificate was not accepted (see `ConnectFailure::Certificate`).
+    CertificateRejected,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +65,7 @@ pub fn verdict(end: SessionEnd) -> Verdict {
         }
         SessionEnd::ConnectFailed(ConnectFailure::Tls) => Verdict::Stop(StopReason::NegotiationFailed),
         SessionEnd::ConnectFailed(ConnectFailure::Rejected) => Verdict::Stop(StopReason::ConnectRejected),
+        SessionEnd::ConnectFailed(ConnectFailure::Certificate) => Verdict::Stop(StopReason::CertificateRejected),
         SessionEnd::ConnectFailed(ConnectFailure::Network) => Verdict::Retry,
     }
 }
@@ -77,5 +84,6 @@ mod tests {
         assert_eq!(verdict(ConnectFailed(Network)), Verdict::Retry);
         assert_eq!(verdict(ConnectFailed(Rejected)), Verdict::Stop(StopReason::ConnectRejected));
         assert_eq!(verdict(ConnectFailed(Tls)), Verdict::Stop(StopReason::NegotiationFailed));
+        assert_eq!(verdict(ConnectFailed(Certificate)), Verdict::Stop(StopReason::CertificateRejected));
     }
 }

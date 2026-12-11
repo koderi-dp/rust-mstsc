@@ -8,24 +8,24 @@ license = "MIT"
 
 [workspace.dependencies]
 # rustls backend (aws-lc-rs): ARM64 Windows builds need clang-cl on PATH (see docs/reference.md).
-ironrdp-client = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "aa5fc68bb9c72d09663c2fbaf86da862518005f1", features = ["rustls", "clipboard", "sound", "udp"] }
-ironrdp-input = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "aa5fc68bb9c72d09663c2fbaf86da862518005f1" }
-ironrdp-connector = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "aa5fc68bb9c72d09663c2fbaf86da862518005f1" }
-ironrdp-session = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "aa5fc68bb9c72d09663c2fbaf86da862518005f1" }
-ironrdp-pdu = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "aa5fc68bb9c72d09663c2fbaf86da862518005f1" }
-ironrdp-graphics = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "aa5fc68bb9c72d09663c2fbaf86da862518005f1" }
-ironrdp-tls = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "aa5fc68bb9c72d09663c2fbaf86da862518005f1" }
-ironrdp-cliprdr = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "aa5fc68bb9c72d09663c2fbaf86da862518005f1" }
-ironrdp-cliprdr-native = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "aa5fc68bb9c72d09663c2fbaf86da862518005f1" }
+ironrdp-client = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "015d3fe6cd34548bedecff767bef9007f499311a", features = ["rustls", "clipboard", "sound", "udp"] }
+ironrdp-input = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "015d3fe6cd34548bedecff767bef9007f499311a" }
+ironrdp-connector = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "015d3fe6cd34548bedecff767bef9007f499311a" }
+ironrdp-session = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "015d3fe6cd34548bedecff767bef9007f499311a" }
+ironrdp-pdu = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "015d3fe6cd34548bedecff767bef9007f499311a" }
+ironrdp-graphics = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "015d3fe6cd34548bedecff767bef9007f499311a" }
+ironrdp-tls = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "015d3fe6cd34548bedecff767bef9007f499311a" }
+ironrdp-cliprdr = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "015d3fe6cd34548bedecff767bef9007f499311a" }
+ironrdp-cliprdr-native = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "015d3fe6cd34548bedecff767bef9007f499311a" }
 # The graphics pipeline itself: its types for the tests that drive it directly (the client crate
 # re-exports what the adapter uses).
-ironrdp-egfx = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "aa5fc68bb9c72d09663c2fbaf86da862518005f1" }
+ironrdp-egfx = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "015d3fe6cd34548bedecff767bef9007f499311a" }
 # Tests only (with `test-support`): H.264 test streams from the Windows encoder, and the decoder's
 # shared GPU pictures assembled from handles made in a test.
-ironrdp-egfx-native = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "aa5fc68bb9c72d09663c2fbaf86da862518005f1" }
+ironrdp-egfx-native = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "015d3fe6cd34548bedecff767bef9007f499311a" }
 # Tests only: the dynamic channel trait that feeds the graphics pipeline.
-ironrdp-dvc = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "aa5fc68bb9c72d09663c2fbaf86da862518005f1" }
-ironrdp-server = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "aa5fc68bb9c72d09663c2fbaf86da862518005f1", default-features = false }
+ironrdp-dvc = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "015d3fe6cd34548bedecff767bef9007f499311a" }
+ironrdp-server = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "015d3fe6cd34548bedecff767bef9007f499311a", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
 tokio-util = "0.7"
 tracing = "0.1"

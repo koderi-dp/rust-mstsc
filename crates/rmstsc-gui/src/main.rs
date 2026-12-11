@@ -1,8 +1,13 @@
 //! Windowed RDP client (plan 2). Without a host, user and password the connection dialog opens;
 //! the password comes from the dialog, a password saved with "Remember password", or (for scripted
 //! runs) the `RMSTSC_PASSWORD` environment variable. It is never a command-line option.
+//!
+//! On Windows it is a GUI-subsystem program, so a double click opens no console window; started
+//! from a terminal, it writes to that terminal's console (`rmstsc_platform::console`).
+#![windows_subsystem = "windows"]
 
 mod app;
+mod certificate;
 mod dialog;
 mod dump;
 mod frame_log;
@@ -11,9 +16,11 @@ mod display;
 mod gpu;
 mod icon;
 mod icons;
+mod path;
 mod remember;
 mod remote_keys;
 mod resize;
+mod reveal;
 mod scrollbar;
 mod session;
 mod stats;
@@ -31,7 +38,13 @@ use winit::event_loop::EventLoop;
 
 /// The password is deliberately not an option.
 #[derive(clap::Parser, Debug)]
-#[command(name = "rmstsc-gui", about = "Windowed RDP client")]
+#[command(
+    name = "rmstsc-gui",
+    about = "Windowed RDP client",
+    after_help = "On Windows this is a window program: PowerShell and cmd do not wait for it to end, so \
+                  its output can appear after the prompt has returned. To wait for it and get its exit \
+                  code, use 'Start-Process -Wait -PassThru' (PowerShell) or 'start /wait' (cmd)."
+)]
 pub struct Args {
     /// The computer to connect to; without it the connection dialog opens.
     host: Option<String>,
@@ -72,25 +85,39 @@ pub struct Args {
     /// Do not share the clipboard with the session (shared by default, as in mstsc).
     #[arg(long)]
     no_clipboard: bool,
-    /// Use RDP's UDP side channel when the server offers it. Experimental: when the UDP setup
-    /// fails, the connection is delayed by about 10 s before it continues on TCP.
+    /// Do not use RDP's UDP side channel; keep the session on TCP alone. By default the side
+    /// channel is used when the server offers it: it is set up alongside the connection, and when
+    /// the setup fails the session stays on TCP without delay.
     #[arg(long)]
+    no_udp: bool,
+    /// Accepted for compatibility: the UDP side channel is on by default.
+    #[arg(long, hide = true, conflicts_with = "no_udp")]
     udp: bool,
-    /// Ask the server for H.264 (as mstsc does). Experimental: the picture has not been checked yet.
+    /// Do not ask the server for H.264; it then sends ClearCodec and RemoteFX Progressive. By
+    /// default H.264 is asked for, as mstsc does.
     #[arg(long)]
+    no_h264: bool,
+    /// Accepted for compatibility: H.264 is asked for by default.
+    #[arg(long, hide = true, conflicts_with = "no_h264")]
     h264: bool,
-    /// Decode H.264 on the GPU. Experimental. With --gpu-compose on Windows the pictures stay on the
-    /// GPU (the window then runs on DirectX 12); otherwise they are copied back to memory, which is
-    /// slower than CPU decode for desktop content (measured 2026-12-10).
+    /// Decode H.264 on the CPU. By default it is decoded on the GPU where the pictures can stay
+    /// there (Windows, the window on DirectX 12), and on the CPU elsewhere.
     #[arg(long)]
+    no_gpu_decode: bool,
+    /// Accepted for compatibility: GPU decode is on by default where it can work.
+    #[arg(long, hide = true, conflicts_with = "no_gpu_decode")]
     gpu_decode: bool,
-    /// Compose the remote desktop on the GPU: colour conversion and the H.264 merge run in shaders.
-    /// Experimental.
+    /// Compose the remote desktop on the CPU and upload it, as before GPU composition; implies
+    /// --no-gpu-decode. By default it is composed on the GPU (colour conversion and the H.264
+    /// merge in shaders), with the CPU as the fallback when that cannot be set up.
     #[arg(long)]
+    no_gpu_compose: bool,
+    /// Accepted for compatibility: GPU composition is on by default.
+    #[arg(long, hide = true, conflicts_with = "no_gpu_compose")]
     gpu_compose: bool,
     /// Experimental: smooth areas the host has sent only in coarse quality, until the final
     /// picture arrives
-    #[arg(long, requires = "gpu_compose")]
+    #[arg(long, conflicts_with = "no_gpu_compose")]
     smooth_coarse: bool,
     /// Diagnostic: tint the areas --smooth-coarse smooths
     #[arg(long, requires = "smooth_coarse")]
@@ -149,18 +176,25 @@ fn smoothing(args: &Args) -> Option<rmstsc_render::compositor::Smoothing> {
     })
 }
 
+/// The display path the command line asks for (`crate::path`): everything on unless turned off.
+fn asked(args: &Args) -> path::Asked {
+    path::Asked::from_flags(args.no_h264, args.no_gpu_compose, args.no_gpu_decode)
+}
+
 /// Same exit codes as the headless client (docs/reference.md).
 fn exit_code(reason: StopReason) -> u8 {
     match reason {
         StopReason::UserClosed => 0,
         StopReason::AuthFailed => 2,
-        StopReason::NegotiationFailed | StopReason::ConnectRejected => 3,
+        StopReason::NegotiationFailed | StopReason::ConnectRejected | StopReason::CertificateRejected => 3,
         StopReason::ServerClosed => 4,
         StopReason::AttemptsExhausted | StopReason::OutageTooLong => 5,
     }
 }
 
 fn main() -> ExitCode {
+    // Before anything writes: give output that has nowhere to go the terminal's console, if any.
+    let console = rmstsc_platform::console::attach_to_parent();
     let args = Args::parse();
     // Optional: lets scripted runs connect without the dialog.
     let env_password = std::env::var("RMSTSC_PASSWORD").ok().map(Secret::new);
@@ -172,6 +206,7 @@ fn main() -> ExitCode {
             .with(rmstsc::logging::log_filter(args.log_graphics))
             .init();
     }
+    tracing::debug!(?console, "console for standard output and error");
     let event_loop = match EventLoop::<session::UserEvent>::with_user_event().build() {
         Ok(event_loop) => event_loop,
         Err(e) => {
@@ -185,6 +220,7 @@ fn main() -> ExitCode {
     // Alt+Tab. mstsc registers raw input for the mouse only.
     event_loop.listen_device_events(winit::event_loop::DeviceEvents::Never);
     let smoothing = smoothing(&args);
+    let asked = asked(&args);
     let settings = app::Settings {
         host: args.host,
         port: args.port,
@@ -198,10 +234,8 @@ fn main() -> ExitCode {
         allow_tls_only: args.allow_tls_only,
         sound: !args.no_sound,
         clipboard: !args.no_clipboard,
-        udp: args.udp,
-        h264: args.h264,
-        decode: if args.gpu_decode { rmstsc_session::H264Decode::Gpu } else { rmstsc_session::H264Decode::Cpu },
-        gpu_compose: args.gpu_compose,
+        udp: !args.no_udp,
+        asked,
         smoothing,
         env_password,
         dump: args.dump_frames.map(|dir| dump::DumpPlan::new(dir, &args.dump_at)),
@@ -241,55 +275,91 @@ mod tests {
     }
 
     #[test]
-    fn udp_is_off_by_default_in_the_gui_args() {
+    fn the_certificate_options_are_unchanged_in_the_gui_args() {
         let args = Args::try_parse_from(["rmstsc-gui"]).unwrap();
-        assert!(!args.udp);
+        assert!(args.cert_sha256.is_none() && !args.insecure_accept_any_certificate);
+        let hex = "ab".repeat(32);
+        let args = Args::try_parse_from(["rmstsc-gui", "--cert-sha256", &hex]).unwrap();
+        assert_eq!(args.cert_sha256, Some([0xAB; 32]));
+        assert!(Args::try_parse_from(["rmstsc-gui", "--insecure-accept-any-certificate"]).unwrap().insecure_accept_any_certificate);
+        assert!(Args::try_parse_from(["rmstsc-gui", "--cert-sha256", &hex, "--insecure-accept-any-certificate"]).is_err());
+        assert!(Args::try_parse_from(["rmstsc-gui", "--cert-sha256", "abcd"]).is_err());
+    }
+
+    #[test]
+    fn udp_is_on_by_default_in_the_gui_args() {
+        let args = Args::try_parse_from(["rmstsc-gui"]).unwrap();
+        assert!(!args.no_udp);
+        let args = Args::try_parse_from(["rmstsc-gui", "--no-udp"]).unwrap();
+        assert!(args.no_udp);
+        // `--udp` is still accepted and changes nothing.
         let args = Args::try_parse_from(["rmstsc-gui", "--udp"]).unwrap();
-        assert!(args.udp);
-        assert!(Args::try_parse_from(["rmstsc-gui", "--no-udp"]).is_err());
+        assert!(!args.no_udp);
+        assert!(Args::try_parse_from(["rmstsc-gui", "--udp", "--no-udp"]).is_err());
         // The protocol version is a headless-client option only.
-        assert!(Args::try_parse_from(["rmstsc-gui", "--udp", "--udp-version", "2"]).is_err());
+        assert!(Args::try_parse_from(["rmstsc-gui", "--udp-version", "2"]).is_err());
     }
 
     #[test]
-    fn h264_is_off_by_default_in_the_gui_args() {
+    fn h264_is_on_by_default_in_the_gui_args() {
         let args = Args::try_parse_from(["rmstsc-gui"]).unwrap();
-        assert!(!args.h264);
-        let args = Args::try_parse_from(["rmstsc-gui", "--h264"]).unwrap();
-        assert!(args.h264);
+        assert!(!args.no_h264);
+        assert!(Args::try_parse_from(["rmstsc-gui", "--no-h264"]).unwrap().no_h264);
+        // `--h264` is still accepted and changes nothing.
+        assert!(!Args::try_parse_from(["rmstsc-gui", "--h264"]).unwrap().no_h264);
+        assert!(Args::try_parse_from(["rmstsc-gui", "--h264", "--no-h264"]).is_err());
     }
 
     #[test]
-    fn h264_decodes_on_the_cpu_unless_gpu_decode_is_given_in_the_gui_args() {
-        assert!(!Args::try_parse_from(["rmstsc-gui"]).unwrap().gpu_decode);
-        assert!(Args::try_parse_from(["rmstsc-gui", "--gpu-decode"]).unwrap().gpu_decode);
+    fn gpu_decode_is_on_by_default_in_the_gui_args() {
+        assert!(!Args::try_parse_from(["rmstsc-gui"]).unwrap().no_gpu_decode);
+        assert!(Args::try_parse_from(["rmstsc-gui", "--no-gpu-decode"]).unwrap().no_gpu_decode);
+        // `--gpu-decode` is still accepted and changes nothing.
+        assert!(!Args::try_parse_from(["rmstsc-gui", "--gpu-decode"]).unwrap().no_gpu_decode);
+        assert!(Args::try_parse_from(["rmstsc-gui", "--gpu-decode", "--no-gpu-decode"]).is_err());
         assert!(Args::try_parse_from(["rmstsc-gui", "--cpu-decode"]).is_err());
     }
 
     #[test]
-    fn gpu_compose_is_off_by_default_in_the_gui_args() {
-        assert!(!Args::try_parse_from(["rmstsc-gui"]).unwrap().gpu_compose);
-        let args = Args::try_parse_from(["rmstsc-gui", "--gpu-compose"]).unwrap();
-        assert!(args.gpu_compose);
-        // Independent of the codec and of where it is decoded.
-        assert!(!args.h264 && !args.gpu_decode);
-        let all = Args::try_parse_from(["rmstsc-gui", "--gpu-compose", "--h264", "--gpu-decode"]).unwrap();
-        assert!(all.gpu_compose && all.h264 && all.gpu_decode);
+    fn gpu_compose_is_on_by_default_in_the_gui_args() {
+        assert!(!Args::try_parse_from(["rmstsc-gui"]).unwrap().no_gpu_compose);
+        assert!(Args::try_parse_from(["rmstsc-gui", "--no-gpu-compose"]).unwrap().no_gpu_compose);
+        // `--gpu-compose` is still accepted and changes nothing.
+        assert!(!Args::try_parse_from(["rmstsc-gui", "--gpu-compose"]).unwrap().no_gpu_compose);
+        assert!(Args::try_parse_from(["rmstsc-gui", "--gpu-compose", "--no-gpu-compose"]).is_err());
+        // The old way of asking for the fast path still parses.
+        assert!(Args::try_parse_from(["rmstsc-gui", "--gpu-compose", "--h264", "--gpu-decode"]).is_ok());
     }
 
     #[test]
-    fn smooth_coarse_is_off_by_default_and_needs_gpu_compose() {
+    fn the_gui_args_ask_for_the_fast_path_unless_turned_off() {
+        use crate::path::Asked;
+
+        let asked = |flags: &[&str]| super::asked(&Args::try_parse_from(["rmstsc-gui"].iter().chain(flags)).unwrap());
+        assert_eq!(asked(&[]), Asked::DEFAULT);
+        assert_eq!(asked(&["--h264", "--gpu-compose", "--gpu-decode"]), Asked::DEFAULT);
+        assert_eq!(asked(&["--no-h264"]), Asked { h264: false, gpu_compose: true, gpu_decode: false });
+        assert_eq!(asked(&["--no-gpu-decode"]), Asked { h264: true, gpu_compose: true, gpu_decode: false });
+        // Rejected as a flag error before; now no composition means no GPU decode.
+        assert_eq!(asked(&["--no-gpu-compose"]), Asked { h264: true, gpu_compose: false, gpu_decode: false });
+        assert_eq!(asked(&["--no-gpu-compose", "--gpu-decode"]), Asked { h264: true, gpu_compose: false, gpu_decode: false });
+    }
+
+    #[test]
+    fn smooth_coarse_is_off_by_default_and_cannot_go_with_no_gpu_compose() {
         use rmstsc_render::compositor::Smoothing;
 
         let args = Args::try_parse_from(["rmstsc-gui"]).unwrap();
         assert!(!args.smooth_coarse && !args.smooth_debug);
         assert_eq!(super::smoothing(&args), None);
-        let error = Args::try_parse_from(["rmstsc-gui", "--smooth-coarse"]).unwrap_err();
-        assert_eq!(error.kind(), clap::error::ErrorKind::MissingRequiredArgument);
-        assert!(error.to_string().contains("--gpu-compose"), "{error}");
-        let args = Args::try_parse_from(["rmstsc-gui", "--gpu-compose", "--smooth-coarse"]).unwrap();
-        assert!(args.smooth_coarse && !args.smooth_debug);
-        assert_eq!(super::smoothing(&args), Some(Smoothing { threshold: 36, debug: false }));
+        let error = Args::try_parse_from(["rmstsc-gui", "--smooth-coarse", "--no-gpu-compose"]).unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        assert!(error.to_string().contains("--no-gpu-compose"), "{error}");
+        for flags in [&["--smooth-coarse"][..], &["--gpu-compose", "--smooth-coarse"]] {
+            let args = Args::try_parse_from(["rmstsc-gui"].iter().chain(flags)).unwrap();
+            assert!(args.smooth_coarse && !args.smooth_debug);
+            assert_eq!(super::smoothing(&args), Some(Smoothing { threshold: 36, debug: false }));
+        }
     }
 
     #[test]

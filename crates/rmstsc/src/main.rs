@@ -18,7 +18,7 @@ fn exit_code(reason: StopReason) -> u8 {
     match reason {
         StopReason::UserClosed => 0,
         StopReason::AuthFailed => 2,
-        StopReason::NegotiationFailed | StopReason::ConnectRejected => 3,
+        StopReason::NegotiationFailed | StopReason::ConnectRejected | StopReason::CertificateRejected => 3,
         StopReason::ServerClosed => 4,
         StopReason::AttemptsExhausted | StopReason::OutageTooLong => 5,
     }
@@ -104,7 +104,8 @@ async fn run(args: Args, password: String) -> anyhow::Result<u8> {
         metrics.record(&event, start.elapsed());
         match &event {
             // The headless client sends no input, so there is no input state to reset.
-            SessionEvent::FrameReady | SessionEvent::InputReset | SessionEvent::Pointer(_) => {}
+            // Not reported: the headless client does not ask about certificates.
+            SessionEvent::FrameReady | SessionEvent::InputReset | SessionEvent::Pointer(_) | SessionEvent::CertificateRejected(_) => {}
             SessionEvent::Connecting { attempt } => tracing::info!(attempt, "connecting"),
             SessionEvent::Connected => tracing::info!("connected"),
             SessionEvent::Reconnecting { attempt, delay } => {

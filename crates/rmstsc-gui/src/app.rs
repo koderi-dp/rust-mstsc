@@ -11,7 +11,7 @@ use rmstsc_input::{Events, InputTranslator, LockKeys};
 use rmstsc_platform::{CredentialKey, CredentialStore};
 use rmstsc_render::{Layout, ScaleMode, Viewport, layout};
 use rmstsc_resilience::StopReason;
-use rmstsc_session::{PointerEvent, Secret, SessionEvent, SessionInput, Target};
+use rmstsc_session::{PointerEvent, Secret, ServerCertificate, SessionEvent, SessionInput, Target};
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, KeyEvent, WindowEvent};
@@ -19,11 +19,13 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{CursorIcon, CustomCursor, Fullscreen, Window, WindowId};
 
+use crate::certificate::{CertificateMode, CertificatePrompt, CertificateTrust, Decision, command_line_mode};
 use crate::compose::DisplaySlot;
 use crate::dialog::{ConnectRequest, ConnectionForm, DisplayChoice};
-use crate::display::{DisplayLadder, LossAction, Mode, REPEAT_LIMIT};
+use crate::display::{DisplayLadder, LossAction, Mode, REPEAT_LIMIT, StepDown};
 use crate::frame_log::{FrameLog, Redraw};
 use crate::gpu::{Gpu, UiFrame};
+use crate::path::{CpuDecode, Path};
 use crate::remember;
 use crate::resize::{clamp_size, scale_percent};
 use crate::session::{self, SessionHandle, UserEvent};
@@ -38,6 +40,15 @@ const RECONNECT_DIM: f32 = 0.45;
 /// How long after asking the session to resume the connection (a lost device with GPU
 /// composition) the window asks again, while the connection still draws on the dead device.
 const RESET_RETRY: Duration = Duration::from_secs(2);
+/// The window is created hidden and shown with its first finished frame (see `crate::reveal`).
+/// Windows only: there a visible window shows a white client area until its first present, and
+/// winit's behaviour for hidden windows is known (no `RedrawRequested` while hidden, so the first
+/// frames are drawn directly). Elsewhere the window is created visible as before: Wayland cannot
+/// hide a window (it maps with its first buffer), and presenting to an unmapped X11 window may wait.
+const START_HIDDEN: bool = cfg!(windows);
+/// At most this many frames are drawn directly while the window is hidden, per try: the dialog
+/// needs two (egui's first layout pass finds its size, the window takes it, the next is final).
+const HIDDEN_PASSES: usize = 4;
 
 /// What the command line set; the dialog starts from it.
 pub struct Settings {
@@ -55,16 +66,12 @@ pub struct Settings {
     pub sound: bool,
     /// Share the clipboard with the session.
     pub clipboard: bool,
-    /// Also use RDP's UDP side channel when the server offers it (off by default; experimental).
+    /// Also use RDP's UDP side channel when the server offers it (on unless `--no-udp`).
     pub udp: bool,
-    /// Ask the server for H.264 with the graphics capability sets mstsc advertises (off by default;
-    /// experimental).
-    pub h264: bool,
-    /// Where H.264 pictures are decoded (the CPU unless `--gpu-decode`).
-    pub decode: rmstsc_session::H264Decode,
-    /// Compose the desktop on the GPU (off by default; experimental).
-    pub gpu_compose: bool,
-    /// With `gpu_compose`: smooth coarse H.264 areas until their final picture (`--smooth-coarse`).
+    /// The display path asked for: H.264, GPU composition and GPU decode, each on unless turned
+    /// off (`crate::path`). What the window then gets is `App::path`.
+    pub asked: crate::path::Asked,
+    /// With GPU composition: smooth coarse H.264 areas until their final picture (`--smooth-coarse`).
     pub smoothing: Option<rmstsc_render::compositor::Smoothing>,
     pub env_password: Option<Secret>,
     /// `--dump-frames`: write the shown picture to files at these times, then close and exit.
@@ -76,25 +83,27 @@ pub struct Settings {
 }
 
 impl Settings {
-    /// H.264 pictures should stay on the GPU: decoded there and composed there.
-    pub fn wants_gpu_pictures(&self) -> bool {
-        self.gpu_compose && self.decode == rmstsc_session::H264Decode::Gpu
-    }
-
-    /// The display the command line asks for.
+    /// The display the command line asks for: H.264 pictures stay on the GPU only on Windows.
     pub fn display_mode(&self) -> Mode {
-        Mode { gpu_pictures: cfg!(windows) && self.wants_gpu_pictures(), gpu_compose: self.gpu_compose, software: false }
+        Mode { gpu_pictures: cfg!(windows) && self.asked.gpu_pictures(), gpu_compose: self.asked.gpu_compose, software: false }
     }
 }
 
-/// A lost device being replaced, while the session composes on the GPU: done once a connection
-/// composing on the new device is up (the server then sends the whole picture again).
+/// A connection composing on the GPU being replaced by a resumed one: done once a connection whose
+/// sink composes is up (the server then sends the whole picture again).
 struct Recovering {
-    /// When the loss was noticed.
+    /// When the problem was noticed.
     since: Instant,
     /// The stale sink the window last asked the session to replace, and when.
     asked: Option<(u64, Instant)>,
+    /// Why: the reconnect card's second line.
+    card: &'static str,
 }
+
+/// The reconnect card while a lost graphics device is replaced.
+const DEVICE_RESET_CARD: &str = "The graphics device was reset · restoring the remote desktop";
+/// The reconnect card while the connection is resumed with H.264 decoded on the CPU.
+const DECODER_FAILED_CARD: &str = "The video decoder failed · restoring the remote desktop";
 
 /// The egui context and its winit glue for `window`, with the style installed. Also whether the
 /// system icon font was found.
@@ -125,6 +134,12 @@ struct Egui {
 struct Current {
     key: CredentialKey,
     host: String,
+    port: u16,
+    /// The request again, for a second attempt the user asks for after accepting the server's
+    /// certificate. The password is held as long as the session's own configuration holds it.
+    request: ConnectRequest,
+    /// Whether the user may be asked about the server's certificate (the command line did not decide).
+    asks_about_certificate: bool,
     /// The password to save once the login succeeds, if "Remember password" was ticked.
     remember: Option<Secret>,
     /// Whether the password came from the credential store (forgotten if the server rejects it).
@@ -133,9 +148,22 @@ struct Current {
     scale_factor: Option<u32>,
 }
 
+/// The question about an untrusted certificate, with what to connect with if the user accepts.
+struct Asking {
+    prompt: CertificatePrompt,
+    request: ConnectRequest,
+    from_store: bool,
+}
+
 pub struct App {
     settings: Settings,
     store: Box<dyn CredentialStore>,
+    /// The certificates the user accepted, for this run and remembered.
+    trust: CertificateTrust,
+    /// Shown instead of the dialog while the user decides on a certificate.
+    asking: Option<Asking>,
+    /// The certificate the running session reported as rejected, until it stops.
+    rejected: Option<ServerCertificate>,
     /// The OS clipboard, created once on this (the event loop's) thread; each session gets a
     /// backend factory from it.
     clipboard: Box<dyn rmstsc_platform::ClipboardAdapter>,
@@ -149,6 +177,8 @@ pub struct App {
     capture_state: std::cell::Cell<Option<rmstsc_platform::CaptureState>>,
     proxy: EventLoopProxy<UserEvent>,
     window: Option<Arc<Window>>,
+    /// When the window is shown (created hidden on Windows until its first finished frame).
+    reveal: crate::reveal::Reveal,
     gpu: Option<Gpu>,
     /// What to rebuild after a lost graphics device, and when to step down.
     ladder: DisplayLadder,
@@ -156,8 +186,18 @@ pub struct App {
     display: Option<DisplaySlot>,
     /// Counts the devices built, so news of an earlier device's loss is ignored.
     device_number: u64,
-    /// A lost device was replaced and the session's GPU-composed picture is not back yet.
+    /// A lost device was replaced, or GPU decode failed, and the session's GPU-composed picture is
+    /// not back yet.
     recovering: Option<Recovering>,
+    /// The display path in use, updated with every device the window builds.
+    path: Path,
+    /// Whether the compositor works, checked once on the first device (with GPU composition asked for).
+    compositor: Option<Result<(), String>>,
+    /// Why pictures no longer stay on the GPU for the rest of the run, once that was decided (a
+    /// device without them, a failure during a session, repeated device loss).
+    pictures_off: Option<CpuDecode>,
+    /// The sink whose GPU-picture failure the window has acted on.
+    handled_gpu_failure: Option<u64>,
     /// `--debug-lose-device-at`, taken from the settings.
     lose_device: Option<crate::dump::Schedule>,
     egui: Option<Egui>,
@@ -210,6 +250,8 @@ impl App {
         let remote_keys = settings.remote_keys.take();
         let lose_device = settings.lose_device_at.take();
         let ladder = DisplayLadder::new(settings.display_mode());
+        // Until the first device is built, which decides it.
+        let path = Path::resolve(settings.asked, &Ok(()), &Err(CpuDecode::Unavailable("no graphics device yet".to_owned())));
         let key_proxy = proxy.clone();
         let sink: rmstsc_platform::KeySink = Box::new(move |key, pressed| {
             // Never blocks: the hook must answer Windows quickly.
@@ -229,6 +271,9 @@ impl App {
         Self {
             settings,
             store: rmstsc_platform::credential_store(),
+            trust: CertificateTrust::new(rmstsc_platform::certificate_store()),
+            asking: None,
+            rejected: None,
             clipboard,
             clipboard_target,
             system_keys,
@@ -236,11 +281,16 @@ impl App {
             capture_state: std::cell::Cell::new(None),
             proxy,
             window: None,
+            reveal: crate::reveal::Reveal::visible(Instant::now()),
             gpu: None,
             ladder,
             display: None,
             device_number: 0,
             recovering: None,
+            path,
+            compositor: None,
+            pictures_off: None,
+            handled_gpu_failure: None,
             lose_device,
             egui: None,
             form: None,
@@ -274,8 +324,16 @@ impl App {
         CredentialKey { host: host.to_owned(), port, user: user.to_owned() }
     }
 
+    /// How the server's certificate is checked for this computer: as the command line says, or
+    /// with the exception the user made, if any.
+    fn certificate_mode(&mut self, host: &str, port: u16) -> CertificateMode {
+        command_line_mode(self.settings.pinned_cert_sha256, self.settings.accept_invalid_certificate)
+            .unwrap_or_else(|| self.trust.mode(host, port))
+    }
+
     /// The dialog, prefilled from the command line and any saved password.
     fn open_dialog(&mut self, error: Option<String>) {
+        self.asking = None;
         let s = &self.settings;
         let mut form = ConnectionForm {
             computer: match (&s.host, s.port) {
@@ -359,14 +417,21 @@ impl App {
         let scale_factor = Some(scale_percent(window.scale_factor()));
         tracing::info!(width, height, scale_factor, "session size");
         let s = &self.settings;
-        // GPU composition needs the window's device; without one the framebuffer composes.
-        let composed = s.gpu_compose.then(crate::compose::ComposedOutput::default);
+        // GPU composition needs the window's device; without one the framebuffer composes. With
+        // pictures on the GPU, each connection's decoder follows the window's device, and decodes
+        // on the CPU once the device no longer takes them.
+        let gpu_pictures = self.path.gpu_pictures();
+        let composed = self.path.gpu_compose().then(crate::compose::ComposedOutput::default);
         let graphics = composed.as_ref().zip(self.display.as_ref()).map(|(output, display)| {
-            crate::compose::sink_factory(display.clone(), output.clone(), s.smoothing, s.wants_gpu_pictures())
+            crate::compose::sink_factory(display.clone(), output.clone(), s.smoothing, gpu_pictures)
         });
         let composed = composed.filter(|_| graphics.is_some());
+        let decode = if gpu_pictures && graphics.is_some() { rmstsc_session::H264Decode::Gpu } else { rmstsc_session::H264Decode::Cpu };
+        self.handled_gpu_failure = None;
         self.composed_shown = crate::compose::Shown::default();
         self.recovering = None;
+        let certificate = self.certificate_mode(&request.host, request.port);
+        let s = &self.settings;
         let target = Target {
             host: request.host.clone(),
             port: request.port,
@@ -377,19 +442,24 @@ impl App {
             height,
             accept_invalid_certificate: s.accept_invalid_certificate,
             allow_tls_only: s.allow_tls_only,
-            pinned_cert_sha256: s.pinned_cert_sha256,
+            pinned_cert_sha256: certificate.pin(),
+            ask_about_certificate: certificate.asks(),
             silence_timeout: None,
             scale_factor,
             sound: s.sound,
             clipboard: self.clipboard.backend_factory().map(rmstsc_session::ClipboardFactory::new),
             udp: s.udp.then_some(rmstsc_session::UdpOffer::Default),
-            h264: s.h264,
-            decode: s.decode,
+            h264: self.path.h264,
+            decode,
             graphics,
         };
+        self.rejected = None;
         self.current = Some(Current {
             key: Self::credential_key(&request.host, request.port, &request.user),
             host: request.host.clone(),
+            port: request.port,
+            request: request.duplicate(),
+            asks_about_certificate: certificate.asks(),
             remember: request.remember.then(|| Secret::new(request.password.expose().to_owned())),
             from_store,
             scale_factor,
@@ -414,6 +484,13 @@ impl App {
             Err(e) => self.open_dialog(Some(format!("Couldn't start the connection: {e}"))),
         }
         self.request_redraw();
+    }
+
+    /// Once per connection: the display path it got, so a log shows what the user saw.
+    fn log_path(&self) {
+        let (h264, composition, decode) = self.path.describe();
+        let (backend, adapter) = self.gpu.as_ref().map_or((None, String::new()), |g| (Some(g.adapter().0), g.adapter().1.to_owned()));
+        tracing::info!(h264 = %h264, composition = %composition, decode = %decode, ?backend, adapter, "display path");
     }
 
     fn set_title(&self, title: &str) {
@@ -539,9 +616,12 @@ impl App {
                 }
             }
             SessionEvent::Pointer(pointer) => self.pointer_event(event_loop, pointer),
+            // The session stops right after; then the user is asked.
+            SessionEvent::CertificateRejected(certificate) => self.rejected = Some(certificate),
             SessionEvent::Connecting { .. } => {}
             SessionEvent::Connected => {
                 tracing::info!("connected");
+                self.log_path();
                 self.status = Status::Connected;
                 self.stats.connected(Instant::now());
                 if let Some(dump) = &mut self.dump {
@@ -585,7 +665,9 @@ impl App {
                 self.clipboard_target.set(None);
                 self.session = None;
                 self.recovering = None;
-                if let Some(current) = self.current.take()
+                let current = self.current.take();
+                let rejected = self.rejected.take();
+                if let Some(current) = &current
                     && reason == StopReason::AuthFailed
                     && current.from_store
                 {
@@ -609,6 +691,22 @@ impl App {
                     window.set_cursor(CursorIcon::Default);
                     window.set_cursor_visible(true);
                 }
+                // A certificate the user has to decide on: ask, and connect again only if told to.
+                // Nothing was sent to the server but its TLS handshake, so this is no password retry.
+                if reason == StopReason::CertificateRejected
+                    && let (Some(current), Some(certificate)) = (current, rejected)
+                    && current.asks_about_certificate
+                {
+                    let mode = self.certificate_mode(&current.host, current.port);
+                    let prompt = CertificatePrompt::new(&current.host, current.port, certificate, mode);
+                    self.asking = Some(Asking { prompt, request: current.request, from_store: current.from_store });
+                    self.form = None;
+                    self.status = Status::Connecting;
+                    self.set_title("rmstsc");
+                    self.apply_size_cap();
+                    self.request_redraw();
+                    return;
+                }
                 let message = (reason != StopReason::UserClosed).then(|| stop_message(reason).to_owned());
                 self.open_dialog(message);
                 self.apply_size_cap();
@@ -628,6 +726,19 @@ impl App {
             UiAction::Cancel => {
                 self.closing = true;
                 event_loop.exit();
+            }
+            UiAction::CertificateConnect | UiAction::CertificateCancel => {
+                let Some(asking) = self.asking.take() else { return };
+                match asking.prompt.decide(action == UiAction::CertificateConnect) {
+                    Decision::Accept { sha256, remember } => {
+                        self.trust.accept(&asking.prompt.host, asking.prompt.port, sha256, remember);
+                        self.connect(asking.request, asking.from_store);
+                    }
+                    Decision::Cancel => {
+                        tracing::info!(host = %asking.prompt.host, port = asking.prompt.port, "server certificate not accepted");
+                        self.open_dialog(None);
+                    }
+                }
             }
             UiAction::TryNow => {
                 if let Some(session) = &self.session {
@@ -852,12 +963,32 @@ impl App {
             // Never blocks: wgpu may call this from inside any of its calls.
             let _ = proxy.send_event(UserEvent::DeviceLost { device: number, reason: reason.to_owned() });
         })?;
-        if self.ladder.mode().gpu_pictures && gpu.display_device().gpu_pictures.is_none() {
+        let wanted_pictures = self.ladder.mode().gpu_pictures;
+        if wanted_pictures && gpu.display_device().gpu_pictures.is_none() {
             self.ladder.without_gpu_pictures();
         }
         if gpu.is_software() {
             self.ladder.on_software();
         }
+        // The compositor is checked once, on the first device: without it the framebuffer composes
+        // for the whole run.
+        if self.compositor.is_none() && self.settings.asked.gpu_compose {
+            let probed = gpu.probe_compositor();
+            if let Err(why) = &probed {
+                tracing::warn!(%why, "the GPU compositor cannot be created; the desktop is composed on the CPU");
+                self.ladder.without_gpu_compose();
+            }
+            self.compositor = Some(probed);
+        }
+        let pictures = match &self.pictures_off {
+            Some(why) => Err(why.clone()),
+            None => crate::path::gpu_pictures(cfg!(windows), gpu.adapter().0, gpu.gpu_pictures_status()),
+        };
+        if wanted_pictures && let Err(why) = &pictures {
+            // A later device is not asked for them again (the ladder), so the reason stays.
+            self.pictures_off.get_or_insert_with(|| why.clone());
+        }
+        self.path = Path::resolve(self.settings.asked, self.compositor.as_ref().unwrap_or(&Ok(())), &pictures);
         match &self.display {
             Some(display) => display.set(gpu.display_device()),
             None => self.display = Some(DisplaySlot::new(gpu.display_device())),
@@ -891,6 +1022,9 @@ impl App {
         };
         if let Some(step) = step {
             tracing::warn!("{}", step.describe());
+            if step == StepDown::GpuPicturesOff {
+                self.pictures_off.get_or_insert(CpuDecode::SteppedDown);
+            }
         }
         // Everything on the dead device goes first: the overlay's renderer and textures with it.
         self.gpu = None;
@@ -919,7 +1053,7 @@ impl App {
                     // Never show a texture of the dead device; the connection is resumed and its
                     // server sends everything again.
                     composed.display_lost();
-                    self.recovering = Some(Recovering { since, asked: None });
+                    self.recovering = Some(Recovering { since, asked: None, card: DEVICE_RESET_CARD });
                 }
                 // The framebuffer has every pixel: the new texture gets all of them.
                 None => session.framebuffer.invalidate(),
@@ -958,7 +1092,7 @@ impl App {
                 elapsed_ms = now.saturating_duration_since(recovering.since).as_millis(),
                 ?backend,
                 adapter,
-                "display recovered: the session composes on the new graphics device"
+                "display recovered: the resumed connection composes"
             );
             self.recovering = None;
             self.request_redraw();
@@ -967,9 +1101,35 @@ impl App {
         if recovering.asked.is_some_and(|(asked, at)| asked == sink && now.saturating_duration_since(at) < RESET_RETRY) {
             return;
         }
-        tracing::info!(sink, "asking the session to resume the connection on the new graphics device");
+        tracing::info!(sink, "asking the session to resume the connection");
         session.display_reset.request();
         recovering.asked = Some((sink, now));
+    }
+
+    /// The running connection could not use the decoder's pictures on the GPU (they could not be
+    /// opened on the window's device, or came from another adapter): its H.264 updates are left
+    /// out. From now on H.264 is decoded on the CPU for this run, and the connection is resumed the
+    /// way a lost device resumes it (`resume_stale_connection`): with the reconnect cookie, not
+    /// counted as a reconnect attempt, and never retried after a failed login.
+    fn gpu_pictures_failed(&mut self, now: Instant) {
+        let Some(session) = &self.session else { return };
+        let Some((sink, why)) = session.composed.as_ref().and_then(crate::compose::ComposedOutput::gpu_pictures_failure) else { return };
+        if self.handled_gpu_failure == Some(sink) {
+            return;
+        }
+        self.handled_gpu_failure = Some(sink);
+        tracing::warn!(%why, sink, "the GPU decoder's pictures cannot be used; resuming the connection with H.264 decoded on the CPU");
+        self.pictures_off = Some(CpuDecode::FailedInSession(why.clone()));
+        self.path.cpu_decode = Some(CpuDecode::FailedInSession(why));
+        self.ladder.without_gpu_pictures();
+        // The resumed connection's decoder asks the display which adapter takes pictures.
+        if let Some(display) = &self.display {
+            display.set(crate::compose::DisplayDevice { gpu_pictures: None, ..display.current() });
+        }
+        if self.recovering.is_none() {
+            self.recovering = Some(Recovering { since: now, asked: None, card: DECODER_FAILED_CARD });
+        }
+        self.request_redraw();
     }
 
     /// `--debug-lose-device-at`: destroys the window's device at every time now due.
@@ -994,10 +1154,13 @@ impl App {
         self.dump.as_ref().is_some_and(|d| d.failed || !d.finished())
     }
 
-    fn redraw(&mut self, event_loop: &ActiveEventLoop) {
+    /// Draws one frame; what it achieved decides when a hidden window is shown.
+    fn redraw(&mut self, event_loop: &ActiveEventLoop) -> crate::reveal::Frame {
         // Full screen and the session come and go between frames; keep the capture in step.
         self.update_capture();
-        let Some(window) = self.window.clone() else { return };
+        let Some(window) = self.window.clone() else { return crate::reveal::Frame::default() };
+        let window_size = window.inner_size();
+        let at_window_size = self.gpu.as_ref().is_some_and(|g| g.surface_size() == (window_size.width, window_size.height));
         let uploading = Instant::now();
         let (uploaded_pixels, composed_frames) = self.refresh_desktop();
         let upload = uploading.elapsed();
@@ -1011,14 +1174,17 @@ impl App {
         let fullscreen = window.fullscreen().is_some();
         let host = self.current.as_ref().map_or(String::new(), |c| c.host.clone());
         let monitor = window.current_monitor().map_or((1920, 1080), |m| clamp_size(m.size().width, m.size().height));
-        let certificate = if self.settings.accept_invalid_certificate {
-            "Not checked (insecure)".to_owned()
-        } else if let Some(pin) = self.settings.pinned_cert_sha256 {
-            let hex = rmstsc_session::format_sha256(&pin);
-            format!("Pinned · {}…{}", &hex[..4], &hex[hex.len() - 4..])
-        } else {
-            "Checked against the system's trusted roots".to_owned()
+        // The dialog's row follows the computer being typed; the info panel's is the session's.
+        let endpoint = match &self.form {
+            Some(form) => form.endpoint(),
+            None => self.current.as_ref().map(|c| (c.host.clone(), c.port)),
         };
+        let certificate = match endpoint {
+            Some((host, port)) => self.certificate_mode(&host, port),
+            None => command_line_mode(self.settings.pinned_cert_sha256, self.settings.accept_invalid_certificate)
+                .unwrap_or(CertificateMode::System),
+        }
+        .row_text();
         let show_pin_bar =
             fullscreen && self.session.is_some() && (self.pin_bar_pinned || self.pin_bar_shown || self.info_open);
         let link = if matches!(self.status, Status::Reconnecting { .. }) { Link::Reconnecting } else { Link::Connected };
@@ -1032,16 +1198,14 @@ impl App {
                 pan: self.pan,
             });
         let card = self.status.text(Instant::now()).or_else(|| {
-            self.recovering
-                .as_ref()
-                .map(|_| ("Reconnecting…".to_owned(), "The graphics device was reset · restoring the remote desktop".to_owned()))
+            self.recovering.as_ref().map(|r| ("Reconnecting…".to_owned(), r.card.to_owned()))
         });
         let dim = if card.is_some() { RECONNECT_DIM } else { 0.0 };
         let can_remember = self.store.is_available();
         let pinned = self.pin_bar_pinned;
         let smart = self.scale != ScaleMode::Native;
 
-        let Some(egui) = self.egui.as_mut() else { return };
+        let Some(egui) = self.egui.as_mut() else { return crate::reveal::Frame::default() };
         let raw_input = egui.state.take_egui_input(&window);
         let mut actions = Vec::new();
         let mut dialog_size = None;
@@ -1051,6 +1215,7 @@ impl App {
                 root.ctx(),
                 Overlay {
                     form: self.form.as_mut(),
+                    certificate_prompt: self.asking.as_mut().map(|a| &mut a.prompt),
                     can_remember,
                     monitor,
                     certificate: &certificate,
@@ -1081,16 +1246,19 @@ impl App {
             self.frame_log.redraw(Instant::now(), Redraw { uploaded_pixels, composed_frames, upload, present });
         }
         // While the dialog is shown the window is exactly the dialog, like mstsc's connection dialog.
-        if let Some(size) = dialog_size.filter(|_| self.form.is_some()) {
+        let mut resized = false;
+        if let Some(size) = dialog_size.filter(|_| self.form.is_some() || self.asking.is_some()) {
             let ppp = f64::from(output.pixels_per_point);
             let wanted = PhysicalSize::new((f64::from(size.x) * ppp).ceil() as u32, (f64::from(size.y) * ppp).ceil() as u32);
             let current = window.inner_size();
             if current.width.abs_diff(wanted.width) > 1 || current.height.abs_diff(wanted.height) > 1 {
                 window.set_max_inner_size(None::<PhysicalSize<u32>>);
                 let _ = window.request_inner_size(wanted);
+                resized = true;
             }
             window.set_resizable(false);
         }
+        let drawn = crate::reveal::Frame { presented: present.is_some(), settled: at_window_size && !resized };
         let repaint_delay = output.viewport_output.values().map(|v| v.repaint_delay).min().unwrap_or(Duration::MAX);
         let tick = if matches!(self.status, Status::Reconnecting { .. }) || self.recovering.is_some() {
             Some(CARD_TICK)
@@ -1103,7 +1271,49 @@ impl App {
         for action in actions {
             self.handle_ui_action(event_loop, action);
         }
+        drawn
+    }
 
+    /// While the window is hidden: draws frames directly (Windows sends a hidden window no
+    /// `RedrawRequested`) until one is presented at the window's final size, then shows the window;
+    /// after `REVEAL_TIMEOUT` it shows the window anyway. Does nothing once the window is shown.
+    fn draw_while_hidden(&mut self, event_loop: &ActiveEventLoop) {
+        for _ in 0..HIDDEN_PASSES {
+            if self.reveal.is_shown() || self.closing {
+                break;
+            }
+            // The window takes a new size at once, but its `Resized` event comes only after this
+            // handler returns: follow it here, so the frame is drawn at the size it is shown with.
+            if let (Some(window), Some(gpu)) = (&self.window, &mut self.gpu) {
+                let size = window.inner_size();
+                if gpu.surface_size() != (size.width, size.height) {
+                    gpu.resize(size.width, size.height);
+                }
+            }
+            let frame = self.redraw(event_loop);
+            if let Some(why) = self.reveal.on_frame(Instant::now(), frame) {
+                self.show_window(why);
+            }
+        }
+        if let Some(why) = self.reveal.on_tick(Instant::now()) {
+            self.show_window(why);
+        }
+    }
+
+    fn show_window(&self, why: crate::reveal::Why) {
+        let Some(window) = &self.window else { return };
+        window.set_visible(true);
+        let (first_present_ms, shown_ms) = self.reveal.timings();
+        let size = window.inner_size();
+        let fullscreen = window.fullscreen().is_some();
+        match why {
+            crate::reveal::Why::FirstFrame => {
+                tracing::info!(first_present_ms, shown_ms, width = size.width, height = size.height, fullscreen, "window shown");
+            }
+            crate::reveal::Why::Timeout => {
+                tracing::warn!(first_present_ms, shown_ms, "no finished frame in time; window shown anyway");
+            }
+        }
     }
 }
 
@@ -1113,12 +1323,16 @@ impl ApplicationHandler<UserEvent> for App {
             return;
         }
         // Starts small and fixed like mstsc's connection dialog; it becomes the session window on
-        // Connect. The first frame sizes it to the dialog exactly.
+        // Connect. The first frames size it to the dialog exactly, while it is still hidden.
         let attributes = Window::default_attributes()
             .with_title("rmstsc")
             .with_window_icon(crate::icon::window_icon())
             .with_inner_size(winit::dpi::LogicalSize::new(480.0, 420.0))
-            .with_resizable(false);
+            .with_resizable(false)
+            .with_visible(!START_HIDDEN);
+        let created = Instant::now();
+        self.reveal =
+            if START_HIDDEN { crate::reveal::Reveal::hidden(created) } else { crate::reveal::Reveal::visible(created) };
         let window = match event_loop.create_window(attributes) {
             Ok(window) => Arc::new(window),
             Err(e) => {
@@ -1134,7 +1348,9 @@ impl ApplicationHandler<UserEvent> for App {
                 self.egui = Some(egui);
                 self.window = Some(window);
                 self.gpu = Some(gpu);
+                // The dialog, or a full-screen or sized session window, is set up while hidden.
                 self.start_or_ask();
+                self.draw_while_hidden(event_loop);
             }
             Err(e) => {
                 self.failed = Some(e);
@@ -1174,7 +1390,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             _ => false,
         };
-        let to_session = !used_by_ui && self.form.is_none();
+        let to_session = !used_by_ui && self.form.is_none() && self.asking.is_none();
         match event {
             WindowEvent::CloseRequested => {
                 self.closing = true;
@@ -1190,7 +1406,9 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 self.request_redraw();
             }
-            WindowEvent::RedrawRequested => self.redraw(event_loop),
+            WindowEvent::RedrawRequested => {
+                self.redraw(event_loop);
+            }
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
             WindowEvent::KeyboardInput { event, .. } if to_session => self.keyboard(&event),
             WindowEvent::CursorMoved { position, .. } => {
@@ -1228,9 +1446,13 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.lose_device_due();
+        self.gpu_pictures_failed(Instant::now());
         self.resume_stale_connection(Instant::now());
         self.remote_keys_due();
         self.dump_due();
+        // Still hidden: the first frames could not be finished yet; try again (or time out).
+        self.draw_while_hidden(event_loop);
+        let next_reveal = self.reveal.wake(Instant::now());
         // Sleep until the next timed redraw (egui timers, the reconnect countdown), the next
         // `--dump-frames` time, the next `--remote-keys` event, or the next event.
         if self.wake_at.is_some_and(|at| at <= Instant::now()) {
@@ -1240,7 +1462,7 @@ impl ApplicationHandler<UserEvent> for App {
         let next_dump = self.dump.as_ref().and_then(crate::dump::DumpPlan::next_due);
         let next_key = self.remote_keys.as_ref().and_then(crate::remote_keys::RemoteKeys::next_due);
         let next_loss = self.lose_device.as_ref().and_then(crate::dump::Schedule::next_due);
-        match self.wake_at.into_iter().chain(next_dump).chain(next_key).chain(next_loss).min() {
+        match self.wake_at.into_iter().chain(next_dump).chain(next_key).chain(next_loss).chain(next_reveal).min() {
             Some(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),
             None => event_loop.set_control_flow(ControlFlow::Wait),
         }

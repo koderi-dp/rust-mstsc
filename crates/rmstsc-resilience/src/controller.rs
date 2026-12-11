@@ -177,6 +177,17 @@ mod tests {
         assert_eq!(c.on_end(SessionEnd::ConnectFailed(ConnectFailure::Auth), t0 + s(63), 0.0),
                    Decision::Stop(StopReason::AuthFailed));
     }
+    #[test] fn a_rejected_certificate_is_never_retried_even_after_a_connection() {
+        // The server's certificate arrived whole and validation turned it down: a decision for the
+        // user, not a link that broke during the handshake.
+        let (mut c, t0) = ctl();
+        let rejected = SessionEnd::ConnectFailed(ConnectFailure::Certificate);
+        assert_eq!(c.on_end(rejected, t0, 0.0), Decision::Stop(StopReason::CertificateRejected));
+        let (mut c, t0) = ctl();
+        c.on_connected(t0);
+        assert!(matches!(c.on_end(SessionEnd::TransportLost, t0 + s(60), 0.0), Decision::RetryAfter { attempt: 1, .. }));
+        assert_eq!(c.on_end(rejected, t0 + s(61), 0.0), Decision::Stop(StopReason::CertificateRejected));
+    }
     #[test] fn delay_never_exceeds_fifteen_seconds() {
         let (mut c, t0) = ctl();
         c.on_connected(t0);

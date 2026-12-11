@@ -50,13 +50,14 @@ impl ironrdp_cliprdr::backend::ClipboardMessageProxy for ClipboardToSession {
 pub struct SessionHandle {
     pub input: InputHandle,
     pub framebuffer: SharedFramebuffer,
-    /// The desktop composed on the GPU (`--gpu-compose`), `None` when the framebuffer composes.
+    /// The desktop composed on the GPU (the default), `None` when the framebuffer composes.
     pub composed: Option<crate::compose::ComposedOutput>,
     /// The current connection's round-trip time and traffic, for the connection-info panel.
     pub link: SharedLink,
     /// Ends the wait before the next reconnect attempt (the reconnect card's "Try now").
     pub retry_now: RetryNow,
-    /// Resumes the connection after the window lost its graphics device (GPU composition).
+    /// Resumes the connection after the window lost its graphics device (GPU composition), or with
+    /// H.264 decoded on the CPU after the GPU decoder's pictures failed.
     pub display_reset: DisplayReset,
     close: CancellationToken,
     thread: Option<JoinHandle<()>>,

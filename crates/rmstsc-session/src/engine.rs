@@ -1,5 +1,6 @@
 use rmstsc_resilience::SessionEnd;
 
+use crate::certificate::ServerCertificate;
 use crate::input::SessionInput;
 use crate::pointer::PointerEvent;
 use tokio::sync::{mpsc, oneshot};
@@ -19,6 +20,9 @@ pub enum EngineEvent {
     FrameReady,
     /// The server changed or moved the pointer.
     Pointer(PointerEvent),
+    /// With `Target::ask_about_certificate`: the certificate validation rejected, right before the
+    /// run ends with `ConnectFailure::Certificate`. Nothing was sent after the TLS handshake.
+    CertificateRejected(ServerCertificate),
     /// Always the last event of one engine run.
     Ended(SessionEnd),
 }

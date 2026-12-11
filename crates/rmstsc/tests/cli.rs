@@ -164,12 +164,18 @@ fn malformed_cert_sha256_is_a_cli_error() {
 }
 
 #[test]
-fn udp_is_off_by_default_and_udp_turns_it_on() {
+fn udp_is_on_by_default_and_no_udp_turns_it_off() {
     let args = Args::try_parse_from(["rmstsc", "h", "--user", "u"]).unwrap();
+    assert_eq!(target_from(&args, "p".into()).udp, Some(UdpOffer::Default));
+    let args = Args::try_parse_from(["rmstsc", "h", "--user", "u", "--no-udp"]).unwrap();
     assert_eq!(target_from(&args, "p".into()).udp, None);
+}
+
+#[test]
+fn udp_is_still_accepted_and_changes_nothing() {
     let args = Args::try_parse_from(["rmstsc", "h", "--user", "u", "--udp"]).unwrap();
     assert_eq!(target_from(&args, "p".into()).udp, Some(UdpOffer::Default));
-    assert!(Args::try_parse_from(["rmstsc", "h", "--user", "u", "--no-udp"]).is_err());
+    assert!(Args::try_parse_from(["rmstsc", "h", "--user", "u", "--udp", "--no-udp"]).is_err());
 }
 
 #[test]
@@ -190,18 +196,18 @@ fn h264_decodes_on_the_cpu_by_default_and_gpu_decode_moves_it_to_the_gpu() {
 }
 
 #[test]
-fn udp_version_requires_udp() {
-    assert!(Args::try_parse_from(["rmstsc", "h", "--user", "u", "--udp-version", "2"]).is_err());
+fn udp_version_conflicts_with_no_udp() {
+    assert!(Args::try_parse_from(["rmstsc", "h", "--user", "u", "--no-udp", "--udp-version", "2"]).is_err());
 }
 
 #[test]
 fn udp_version_selects_the_offered_version() {
     for (arg, offer) in [("1", UdpOffer::V1), ("2", UdpOffer::V2), ("3", UdpOffer::V3)] {
-        let args = Args::try_parse_from(["rmstsc", "h", "--user", "u", "--udp", "--udp-version", arg]).unwrap();
+        let args = Args::try_parse_from(["rmstsc", "h", "--user", "u", "--udp-version", arg]).unwrap();
         assert_eq!(target_from(&args, "p".into()).udp, Some(offer), "--udp-version {arg}");
     }
     for bad in ["0", "4", "v2"] {
-        assert!(Args::try_parse_from(["rmstsc", "h", "--user", "u", "--udp", "--udp-version", bad]).is_err(), "{bad}");
+        assert!(Args::try_parse_from(["rmstsc", "h", "--user", "u", "--udp-version", bad]).is_err(), "{bad}");
     }
 }
 

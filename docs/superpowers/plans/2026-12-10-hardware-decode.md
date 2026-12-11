@@ -472,6 +472,39 @@ waves).
 - [x] `--smooth-coarse` stays as an experimental option, off by default (the user,
   2026-12-11): it removes blocks in video at the cost of texture and does nothing useful for
   dark flat areas.
+- [x] The user compared with mstsc at 60 frames per second against the same host
+  (2026-12-11): the blocks are not there. mstsc connects with the UDP transport; we use TCP
+  unless `--udp` is given. Same Settings scroll, `--h264 --gpu-compose`, 26 s each:
+
+  | | TCP | `--udp` |
+  |---|---|---|
+  | Quality of the luma rectangles: 44 / 72 / 86 / 100 | 94.6 % / 2.6 % / 0 % / 2.8 % | 30.0 % / 27.2 % / 26.1 % / 16.8 % |
+  | Mean QP | 37.3 | 30.0 |
+  | Frames per second received | 46.6 | 28.3 |
+  | Flat dark background mid-scroll | block patches | clean in the three dumps looked at |
+
+  So the transport decides how coarse the host's first pass is: over TCP it almost never
+  leaves quality 44 while the content moves. The cost seen here is the frame rate, 28 against
+  47 frames per second; whether that is the host sending fewer, larger frames or our UDP path
+  being slow is not known yet. One run each.
+- [x] UDP repeated, CPU against GPU decode (2026-12-11; same Settings scroll for 35 s, full
+  screen 2880 x 1800, `--h264 --gpu-compose --udp`, no frame dumps, two runs each, alternating):
+
+  | | CPU decode | `--gpu-decode` |
+  |---|---|---|
+  | Frames per second received (whole run) | 50.9 and 53.5 | 41.6 and 58.4 |
+  | While scrolling steadily | 56 to 74 | 60 to 80 |
+  | Quality 44 / 72 / 86 / 100 | 12 % / 29 % / 43 % / 16 % | 0 % / 0 to 1 % / 67 to 79 % / 20 to 32 % |
+  | Decoder call per frame, median / p90 | 8.6 to 9.5 ms / 10.4 to 13.5 ms | 0.3 to 0.7 ms / 0.5 to 1.8 ms |
+  | Total on the session thread, median / p90 | 10.0 to 10.5 ms / 14.7 to 16.4 ms | 0.7 to 2.0 ms / 1.1 to 4.7 ms |
+
+  The 28 frames per second of the first UDP run did not repeat (that run wrote six frame
+  dumps, each stalling the window); a look by the user in between also averaged 27 with
+  stretches at 60 to 70, on content not recorded. With finer pictures the CPU decoder needs
+  9 ms instead of 6.4 ms and sits at the edge of a 16 ms frame; with GPU decode the client
+  answers in about 1 ms and the host stops using quality 44 at all. One GPU run had a 6 s
+  stretch at 6 to 8 frames per second, not explained. So over UDP the GPU path is the one that
+  reaches the goal: 60 frames per second or more, first passes at quality 86.
 - [ ] Open: whether `--h264` should stay off by
   default for desktop work; whether the host can be made to start at a higher quality (image
   quality policy on the host, or what the client reports for bandwidth; the host-side analysis
