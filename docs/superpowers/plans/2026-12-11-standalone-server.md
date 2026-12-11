@@ -98,7 +98,11 @@ Other facts that shape the plan:
 - [x] Tests: the capture test duplicates the test machine's screen where one exists and is skipped
   where none does; injection is tested against a window the test owns, never system-wide (see
   `CLAUDE.md`: no Escape, no keys to whatever is in front).
-- [ ] Hand check: control the test VM from the laptop.
+- [x] Hand check: control `nuck10` from the laptop. Done 2026-12-12 with `rmstsc-gui`: the real
+  desktop (2560x1600) arrives, keyboard and mouse act on it. The server ran in Administrator's
+  session moved to the console with `tscon` (the machine has no keyboard); started inside an RDP
+  session it exited with code 1, cause not looked at. Not checked: lock screen, UAC prompt, mode
+  change, more than one monitor.
 
 ## Task 3: H.264 over the graphics pipeline, encoded on the CPU first
 
