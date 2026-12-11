@@ -479,8 +479,42 @@ waves).
 
 ## Task 6: Fallbacks and device loss
 
-Hardware decode with shader conversion, else software decode. Recreate the device after
-`DXGI_ERROR_DEVICE_REMOVED` without dropping the session.
+- [x] Device loss (2026-12-11). Before, the window only logged it and then showed nothing or
+  panicked. Now:
+  - Default mode: device, surface, renderer and egui are rebuilt and the framebuffer uploaded
+    again; the session is not touched.
+  - `--gpu-compose`: the picture existed only on the lost device, so the window rebuilds the
+    device and asks the supervisor for a display reset: the connection is broken on purpose and
+    resumed with the reconnect cookie (the same path as a network drop; the server resends
+    everything). That resume is answered at once and does not use an attempt or a backoff; if
+    it fails, the real error decides, and a wrong password is still never retried (tests). The
+    reconnect card shows "The graphics device was reset" meanwhile. A lighter way without a
+    reconnect does not exist at the pinned IronRDP (no refresh request, and cache slots and
+    surfaces would stay lost).
+  - `--gpu-compose --gpu-decode`: the decoder is created per connection against the current
+    device, so the resumed connection shares textures with the new one; if it cannot, H.264 is
+    decoded on the CPU and uploaded as planes, with one warning (this also replaces the old
+    start-up fallback of GPU decode with read-back).
+  - Ladder on every build: the backend in use, the platform's other backends, the software
+    adapter, else exit with an error. Three losses within 60 s step down: GPU pictures off,
+    then software adapter only, then exit.
+  - wgpu's default uncaptured-error handler (a panic) is replaced; egui's buffer upload is
+    guarded.
+- [x] Tried against the test VM with `--debug-lose-device-at 6` (destroys the device 6 s after
+  connecting), full screen 2880 x 1800, `--h264`, dumps before and 14 s after:
+
+  | Mode | Display rebuilt in | Session | Picture after |
+  |---|---|---|---|
+  | Default | 140 ms (Vulkan) | stayed connected | identical to before in the still part |
+  | `--gpu-compose` | 125 ms, composing again after 361 ms | resumed once, no prompt | correct desktop |
+  | `--gpu-compose --gpu-decode` | 73 ms (DirectX 12), composing again after 327 ms | resumed once, no prompt | correct desktop, GPU pictures again |
+
+  No panic, exit code 0 in all three.
+- Not tested: a real driver reset or `DXGI_ERROR_DEVICE_REMOVED` (only `device.destroy()`),
+  docking, a changed adapter, the decoder's own D3D11 device dying, repeated loss against a
+  host (the step-down is unit-tested), `--gpu-decode` without `--gpu-compose` (no special
+  handling). A session already running with `--gpu-compose` cannot fall back to IronRDP's CPU
+  compositor without a new login; its last rung is our compositor on the software adapter.
 
 ## Task 7: Verification and docs
 

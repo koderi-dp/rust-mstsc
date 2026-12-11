@@ -33,6 +33,19 @@ impl SharedLink {
         drop(earlier);
     }
 
+    /// Shuts the current connection down in both directions, as a dropped link would end it: the
+    /// owner of the stream (IronRDP) sees its reads end and handles it as a lost connection.
+    /// Returns whether there was a connection to shut down.
+    pub(crate) fn shutdown(&self) -> bool {
+        let socket = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(socket) = socket.as_ref() else { return false };
+        if let Err(error) = socket.shutdown(std::net::Shutdown::Both) {
+            tracing::debug!(kind = ?error.kind(), "cannot shut the session socket down");
+            return false;
+        }
+        true
+    }
+
     /// The current connection's statistics; `None` without a connection, where the OS has none, or
     /// when asking fails.
     pub fn stats(&self) -> Option<LinkStats> {
@@ -59,6 +72,23 @@ mod tests {
         let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
         let (server, _) = listener.accept().await.unwrap();
         (client, server)
+    }
+
+    #[tokio::test]
+    async fn shutdown_ends_the_connection_for_the_peer_and_then_for_the_owner_of_the_stream() {
+        let (mut client, mut server) = connected_pair().await;
+        let link = SharedLink::default();
+        assert!(!link.shutdown(), "nothing to shut down without a connection");
+        link.attach(&client).unwrap();
+        assert!(link.shutdown());
+        let mut buffer = [0u8; 1];
+        let peer = tokio::time::timeout(std::time::Duration::from_secs(5), server.read(&mut buffer)).await.unwrap();
+        assert!(matches!(peer, Ok(0) | Err(_)), "the peer sees the end: {peer:?}");
+        // The peer closes its side in turn, as a server does; the stream's owner then sees the end.
+        // (On Windows a shut-down receive side alone does not wake a pending read.)
+        drop(server);
+        let own = tokio::time::timeout(std::time::Duration::from_secs(5), client.read(&mut buffer)).await.unwrap();
+        assert!(matches!(own, Ok(0) | Err(_)), "the stream's owner sees the end: {own:?}");
     }
 
     #[test]

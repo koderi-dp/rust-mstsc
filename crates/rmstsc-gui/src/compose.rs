@@ -35,6 +35,18 @@
 //! `--log-graphics` the sink logs once a second under `rmstsc_frames` how many pixels are masked,
 //! how many coarse pixels arrived and how many output pixels went through the filter.
 //!
+//! # A lost device
+//!
+//! The window's device can be lost (driver reset or update, GPU reset); the surfaces, the cache
+//! and the output go with it. Each sink watches the device it was made on ([`DeviceLoss`]): once
+//! that is lost it calls nothing on it any more, logs one warning, and the window learns from
+//! [`ComposedOutput::stale_sink`] that the connection draws into nothing. The window builds a new
+//! device, puts it into the [`DisplaySlot`], drops the dead output ([`ComposedOutput::display_lost`])
+//! and has the session resume the connection; the resumed connection's sink is made on the new
+//! device, and the server sends everything again. With pictures on the GPU, the new connection's
+//! decoder is set up for the new device's adapter, or decodes on the CPU when the new device cannot
+//! take them ([`sink_factory`]).
+//!
 //! # Failures
 //!
 //! A command the compositor refuses (unknown surface, short data) changes nothing and is logged at
@@ -48,6 +60,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use rmstsc_platform::{ImportedNv12, Nv12Importer};
+use rmstsc_render::DeviceLoss;
 use rmstsc_render::compositor::{self as gpu, Compositor, CompositorError, SmoothingStats, YuvPlanes};
 use rmstsc_session::frame_stats::{EverySecond, FRAMES_TARGET};
 use rmstsc_session::graphics::{AdapterLuid, Avc444Variant, Avc444View, Color, GpuPicture, GraphicsSink, Picture, Point, Rect, Region, YuvPicture};
@@ -62,6 +75,8 @@ struct Published {
     serial: u64,
     /// Composed frames so far, over all connections.
     frames: u64,
+    /// The latest sink: its number (one per connection) and its device's loss.
+    sink: Option<(u64, DeviceLoss)>,
 }
 
 /// The composed desktop as the window sees it. Clones share it.
@@ -91,11 +106,29 @@ impl ComposedOutput {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// A connection started: no composed texture until its first frame.
-    fn connection_started(&self) {
+    /// A connection started, composing on the device `loss` watches: no composed texture until
+    /// its first frame.
+    fn connection_started(&self, loss: DeviceLoss) {
         let mut p = self.lock();
         p.texture = None;
         p.serial += 1;
+        let number = p.sink.as_ref().map_or(1, |(n, _)| n + 1);
+        p.sink = Some((number, loss));
+    }
+
+    /// The window's device was lost: the output (on that device) is never shown again. The window
+    /// shows nothing composed until the next connection's first frame.
+    pub fn display_lost(&self) {
+        let mut p = self.lock();
+        p.texture = None;
+        p.serial += 1;
+    }
+
+    /// The number of the latest connection's sink when its device is lost: that connection draws
+    /// into nothing and must be replaced. `None` while it composes (or before any connection).
+    pub fn stale_sink(&self) -> Option<u64> {
+        let p = self.lock();
+        p.sink.as_ref().filter(|(_, loss)| loss.is_lost()).map(|(number, _)| *number)
     }
 
     /// A frame was composed; `texture` is a new output to show from now on.
@@ -122,26 +155,47 @@ impl ComposedOutput {
     }
 }
 
-/// A factory for the session: each connection gets a sink with a new compositor on `device`. With
-/// `gpu_pictures`, the adapter of a device that can import them, the sinks take pictures that stay
-/// on the GPU. With `smoothing`, the compositors smooth coarse areas.
-pub fn sink_factory(
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    output: ComposedOutput,
-    gpu_pictures: Option<AdapterLuid>,
-    smoothing: Option<gpu::Smoothing>,
-) -> GraphicsSinkFactory {
-    let imports = gpu_pictures.is_some();
+/// The window's device, as the session's GPU composition uses it.
+#[derive(Clone)]
+pub struct DisplayDevice {
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+    pub loss: DeviceLoss,
+    /// The adapter on which the device takes H.264 pictures that stay on the GPU, if it does.
+    pub gpu_pictures: Option<AdapterLuid>,
+}
+
+/// The window's current device, replaced when a lost one is rebuilt. Clones share it.
+#[derive(Clone)]
+pub struct DisplaySlot(Arc<Mutex<DisplayDevice>>);
+
+impl DisplaySlot {
+    pub fn new(display: DisplayDevice) -> Self {
+        Self(Arc::new(Mutex::new(display)))
+    }
+
+    pub fn set(&self, display: DisplayDevice) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = display;
+    }
+
+    pub fn current(&self) -> DisplayDevice {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+}
+
+/// A factory for the session: each connection gets a sink with a new compositor on the device in
+/// `display` when the connection starts. With `gpu_pictures`, the sinks take pictures that stay on
+/// the GPU whenever that device can import them, and each connection's decoder is set up for that
+/// device's adapter (or decodes on the CPU when it cannot). With `smoothing`, the compositors smooth
+/// coarse areas.
+pub fn sink_factory(display: DisplaySlot, output: ComposedOutput, smoothing: Option<gpu::Smoothing>, gpu_pictures: bool) -> GraphicsSinkFactory {
+    let sinks = display.clone();
     let factory = GraphicsSinkFactory::new(move || {
-        let mut sink = GpuSink::new(&device, &queue, output.clone(), imports);
+        let mut sink = GpuSink::on(&sinks.current(), output.clone());
         sink.set_smoothing(smoothing);
         Box::new(sink)
     });
-    match gpu_pictures {
-        Some(adapter) => factory.with_gpu_pictures(adapter),
-        None => factory,
-    }
+    if gpu_pictures { factory.with_current_gpu_pictures(move || display.current().gpu_pictures) } else { factory }
 }
 
 /// Rows of a [`YuvPicture`] copied into contiguous planes, which the compositor uploads.
@@ -251,6 +305,8 @@ pub struct GpuSink {
     reset_pending: bool,
     /// A GPU error ended composition for this connection.
     failed: bool,
+    /// Whether the device was lost; then nothing is called on it any more.
+    loss: DeviceLoss,
     main: Planes,
     aux: Planes,
     gpu: GpuPictures,
@@ -275,8 +331,19 @@ fn log_smoothing(now: &SmoothingStats, last: &SmoothingStats, frames: u64, windo
 
 impl GpuSink {
     /// A sink composing on `device`; with `imports`, it takes pictures on the GPU too.
+    #[cfg(test)]
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, output: ComposedOutput, imports: bool) -> Self {
-        output.connection_started();
+        Self::with_loss(device, queue, DeviceLoss::default(), output, imports)
+    }
+
+    /// A sink composing on the window's device; it takes pictures on the GPU when the device can
+    /// import them.
+    pub fn on(display: &DisplayDevice, output: ComposedOutput) -> Self {
+        Self::with_loss(&display.device, &display.queue, display.loss.clone(), output, display.gpu_pictures.is_some())
+    }
+
+    fn with_loss(device: &wgpu::Device, queue: &wgpu::Queue, loss: DeviceLoss, output: ComposedOutput, imports: bool) -> Self {
+        output.connection_started(loss.clone());
         Self {
             device: device.clone(),
             queue: queue.clone(),
@@ -284,6 +351,7 @@ impl GpuSink {
             output,
             reset_pending: false,
             failed: false,
+            loss,
             main: Planes::default(),
             aux: Planes::default(),
             gpu: GpuPictures::new(device, queue, imports),
@@ -298,9 +366,16 @@ impl GpuSink {
     }
 
     /// Runs `command` inside wgpu error scopes; a refused command is logged, a GPU error stops
-    /// composition for this connection.
+    /// composition for this connection. Nothing runs once the device is lost.
     fn run(&mut self, what: &'static str, command: impl FnOnce(&mut Self) -> Result<(), CompositorError>) {
         if self.failed {
+            return;
+        }
+        if let Some(reason) = self.loss.reason() {
+            self.failed = true;
+            // Pictures held for frames that will never finish go back to the decoder now.
+            self.gpu.held.clear();
+            tracing::warn!(%reason, what, "the graphics device was lost; this connection's picture is no longer composed until the window has a new device and the connection is resumed");
             return;
         }
         let device = self.device.clone();

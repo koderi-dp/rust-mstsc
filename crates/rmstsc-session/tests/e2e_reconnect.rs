@@ -400,3 +400,94 @@ async fn recovers_via_reconnect_cookie() {
     })
     .await;
 }
+
+/// Like `rig_on`, with the supervisor's display reset and a sink factory that counts its sinks.
+async fn rig_with_display_reset(
+    server: support::TestServer,
+    password: &str,
+    limits: Limits,
+) -> (Rig, rmstsc_session::DisplayReset, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let made = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = made.clone();
+    let proxy = ChaosProxy::start(server.addr).await.unwrap();
+    let mut target = support::target(proxy.addr(), password);
+    target.graphics = Some(rmstsc_session::GraphicsSinkFactory::new(move || {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::new(CountedSink)
+    }));
+    let engine = IronRdpEngine::new(&target).unwrap();
+    let framebuffer = engine.framebuffer();
+    let link = engine.link();
+    let (tx, rx) = mpsc::channel(256);
+    let close = CancellationToken::new();
+    let supervisor = Supervisor::new(engine, ReconnectController::new(Backoff::default(), limits));
+    let reset = supervisor.display_reset();
+    let task = tokio::spawn(supervisor.run(tx, close.clone()));
+    (Rig { _server: server, proxy, framebuffer, link, rx, close, task }, reset, made)
+}
+
+#[tokio::test]
+async fn a_display_reset_resumes_the_session_with_the_cookie_and_spends_no_attempt() {
+    limit(async {
+        // One reconnect per outage: counted, the second reset of these short connections would
+        // stop the session.
+        let limits = Limits { max_attempts: 1, ..Limits::default() };
+        let server = support::spawn_cookie_test_server().await.unwrap();
+        let (mut r, reset, sinks) = rig_with_display_reset(server, "pass", limits).await;
+        wait_for(&mut r.rx, |e| matches!(e, SessionEvent::Connected)).await;
+        for round in 1..=2 {
+            wait_for(&mut r.rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+            // Give the server time to deliver the cookie (it is sent with the logon notification).
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let sinks_before = sinks.load(std::sync::atomic::Ordering::SeqCst);
+            reset.request();
+            // Resumed inside the same engine run: no `Connecting`, which would be a fresh login.
+            let mut saw_reconnecting = false;
+            timeout(Duration::from_secs(15), async {
+                while let Some(ev) = r.rx.recv().await {
+                    match ev {
+                        SessionEvent::Reconnecting { .. } => saw_reconnecting = true,
+                        SessionEvent::Connecting { attempt } => panic!("round {round}: fresh run started (attempt {attempt}), cookie not used"),
+                        SessionEvent::Connected if saw_reconnecting => return,
+                        SessionEvent::Stopped(reason) => panic!("round {round}: stopped: {reason:?}"),
+                        _ => {}
+                    }
+                }
+                panic!("event stream ended");
+            })
+            .await
+            .expect("no resume within 15 s of the display reset");
+            assert_eq!(r.proxy.connections_accepted(), round + 1, "round {round}: one new TCP connection per reset");
+            assert!(sinks.load(std::sync::atomic::Ordering::SeqCst) > sinks_before, "round {round}: the resumed connection got a new sink");
+        }
+        r.close.cancel();
+        assert_eq!(r.task.await.unwrap(), StopReason::UserClosed);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn display_resets_while_a_wrong_password_is_tried_cause_no_retry() {
+    limit(async {
+        let server = support::spawn_cookie_test_server().await.unwrap();
+        let (mut r, reset, _) = rig_with_display_reset(server, "wrong", Limits::default()).await;
+        let stopped = timeout(Duration::from_secs(20), async {
+            loop {
+                reset.request();
+                tokio::select! {
+                    ev = r.rx.recv() => match ev {
+                        Some(SessionEvent::Stopped(reason)) => return reason,
+                        Some(_) => {}
+                        None => panic!("event stream ended"),
+                    },
+                    () = tokio::time::sleep(Duration::from_millis(20)) => {}
+                }
+            }
+        })
+        .await
+        .expect("no stop within 20 s");
+        assert_eq!(stopped, StopReason::AuthFailed);
+        assert_eq!(r.proxy.connections_accepted(), 1, "the password was tried once");
+    })
+    .await;
+}

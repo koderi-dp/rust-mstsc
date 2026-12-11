@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use rmstsc_resilience::{Backoff, ConnectFailure, Limits, ReconnectController, SessionEnd};
 use rmstsc_resilience::StopReason;
-use rmstsc_session::{Engine, EngineEvent, InputHandle, NetworkChanges, PointerEvent, RetryNow, SessionEvent, SessionInput, Supervisor, input_channel};
+use rmstsc_session::{DisplayReset, Engine, EngineEvent, InputHandle, NetworkChanges, PointerEvent, RetryNow, SessionEvent, SessionInput, Supervisor, input_channel};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -23,6 +23,9 @@ enum Step {
     PointerHidden,
     PointerPosition(u16, u16),
     WaitForClose,
+    /// Waits until the supervisor breaks the connection (`Engine::break_connection`), as a
+    /// connection whose socket was shut down would notice it.
+    WaitForBreak,
 }
 
 /// Input received by the fake engine: (zero-based engine run, resize width used as a marker).
@@ -33,9 +36,17 @@ struct ScriptedEngine {
     starts: Arc<AtomicU32>,
     answers: Arc<Mutex<Vec<bool>>>,
     received: Received,
+    /// Calls of `break_connection`, and a wake-up for `Step::WaitForBreak`.
+    breaks: Arc<AtomicU32>,
+    broken: Arc<tokio::sync::Notify>,
 }
 
 impl Engine for ScriptedEngine {
+    fn break_connection(&self) {
+        self.breaks.fetch_add(1, Ordering::SeqCst);
+        self.broken.notify_one();
+    }
+
     fn start(
         &self,
         events: mpsc::Sender<EngineEvent>,
@@ -55,6 +66,7 @@ impl Engine for ScriptedEngine {
         #[allow(clippy::unwrap_used)]
         let script = self.scripts.lock().unwrap().pop_front().unwrap_or_default();
         let answers = self.answers.clone();
+        let broken = self.broken.clone();
         tokio::spawn(async move {
             for step in script {
                 match step {
@@ -84,6 +96,7 @@ impl Engine for ScriptedEngine {
                             answers.lock().unwrap().push(a);
                         }
                     }
+                    Step::WaitForBreak => broken.notified().await,
                     Step::WaitForClose => {
                         close.cancelled().await;
                         drop(events.send(EngineEvent::Ended(SessionEnd::UserClosed)).await);
@@ -97,6 +110,8 @@ impl Engine for ScriptedEngine {
 
 struct Harness {
     retry_now: RetryNow,
+    display_reset: DisplayReset,
+    breaks: Arc<AtomicU32>,
     network: NetworkChanges,
     starts: Arc<AtomicU32>,
     answers: Arc<Mutex<Vec<bool>>>,
@@ -112,6 +127,11 @@ fn setup(scripts: Vec<Vec<Step>>) -> Harness {
 }
 
 fn setup_with(backoff: Backoff, scripts: Vec<Vec<Step>>) -> Harness {
+    setup_full(backoff, Limits::default(), scripts)
+}
+
+fn setup_full(backoff: Backoff, limits: Limits, scripts: Vec<Vec<Step>>) -> Harness {
+    let breaks = Arc::new(AtomicU32::new(0));
     let starts = Arc::new(AtomicU32::new(0));
     let answers = Arc::new(Mutex::new(Vec::new()));
     let received = Arc::new(Mutex::new(Vec::new()));
@@ -120,17 +140,20 @@ fn setup_with(backoff: Backoff, scripts: Vec<Vec<Step>>) -> Harness {
         starts: starts.clone(),
         answers: answers.clone(),
         received: received.clone(),
+        breaks: breaks.clone(),
+        broken: Arc::new(tokio::sync::Notify::new()),
     };
     let (input, source) = input_channel(16);
     let network = NetworkChanges::default();
-    let sup = Supervisor::new(engine, ReconnectController::new(backoff, Limits::default()))
+    let sup = Supervisor::new(engine, ReconnectController::new(backoff, limits))
         .with_input(source)
         .with_network_changes(network.clone());
     let retry_now = sup.retry_now();
+    let display_reset = sup.display_reset();
     let (tx, rx) = mpsc::channel(64);
     let close = CancellationToken::new();
     let task = tokio::spawn(sup.run(tx, close.clone()));
-    Harness { retry_now, network, starts, answers, received, input, close, rx, task }
+    Harness { retry_now, display_reset, breaks, network, starts, answers, received, input, close, rx, task }
 }
 
 /// Labels for the control events. `InputReset` is left out here (tests about it use `label_all`),
@@ -596,4 +619,90 @@ async fn without_a_network_change_the_full_backoff_is_waited() {
     )
     .await;
     assert!(waited >= announced, "waited {waited:?}, announced {announced:?}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Display resets: the window lost its graphics device, and with it the picture state of a session
+// composed on the GPU; only a new connection makes the server send everything again.
+
+/// Waits for `connected`, lets the supervisor settle into its wait, then asks for a display reset.
+async fn reset_once_connected(h: &mut Harness) {
+    next_labelled(h, "connected").await;
+    settle().await;
+    h.display_reset.request();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_display_reset_breaks_the_connection_and_resumes_it_with_the_cookie_at_once() {
+    let mut h = setup(vec![vec![Step::Connected, Step::WaitForBreak, Step::Prompt(1), Step::Reconnected, Step::WaitForClose]]);
+    reset_once_connected(&mut h).await;
+    let started = tokio::time::Instant::now();
+    let labels = collect(&mut h, Some(("connected", 1))).await;
+    assert!(started.elapsed() < s(1), "the resume must not wait for a backoff: {:?}", started.elapsed());
+    #[allow(clippy::unwrap_used)]
+    let answers = h.answers.lock().unwrap().clone();
+    assert_eq!(answers, [true], "the cookie prompt is answered yes");
+    assert_eq!(labels, ["reconnecting:1", "connected", "stopped:UserClosed"]);
+    assert_eq!(h.breaks.load(Ordering::SeqCst), 1);
+    assert_eq!(h.starts.load(Ordering::SeqCst), 1, "no fresh run, so no new login with the password");
+}
+
+#[tokio::test(start_paused = true)]
+async fn display_resets_do_not_use_up_the_reconnect_budget() {
+    // One reconnect per outage allowed. Counted, the second reset of a short connection would stop
+    // the session (attempts exhausted).
+    let limits = Limits { max_attempts: 1, ..Limits::default() };
+    let resumed = [Step::WaitForBreak, Step::Prompt(1), Step::Reconnected];
+    let mut script = vec![Step::Connected];
+    for _ in 0..3 {
+        script.extend(resumed);
+    }
+    // A real outage afterwards still gets its reconnect.
+    script.extend([Step::Wait(s(1)), Step::Prompt(1), Step::Reconnected, Step::WaitForClose]);
+    let mut h = setup_full(Backoff::default(), limits, vec![script]);
+    for _ in 0..3 {
+        reset_once_connected(&mut h).await;
+    }
+    let labels = collect(&mut h, Some(("connected", 2))).await;
+    #[allow(clippy::unwrap_used)]
+    let answers = h.answers.lock().unwrap().clone();
+    assert_eq!(answers, [true, true, true, true]);
+    assert_eq!(labels, ["reconnecting:1", "connected", "reconnecting:1", "connected", "stopped:UserClosed"]);
+    assert_eq!(h.breaks.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_display_reset_while_not_connected_is_ignored() {
+    // Connecting: the connection that comes up gets its graphics from the display as it is then.
+    let mut h = setup(vec![vec![Step::Wait(s(2)), Step::Connected, Step::WaitForClose]]);
+    next_labelled(&mut h, "connecting:0").await;
+    settle().await;
+    h.display_reset.request();
+    next_labelled(&mut h, "connected").await;
+    settle().await;
+    h.close.cancel();
+    let labels = collect(&mut h, None).await;
+    assert_eq!(labels, ["stopped:UserClosed"]);
+    assert_eq!(h.breaks.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_resume_after_a_display_reset_is_never_retried_with_the_password() {
+    // The cookie resume fails and IronRDP prompts again: declined, the real error (a rejected
+    // password) decides, and the session stops without another login.
+    let mut h = setup(vec![vec![
+        Step::Connected,
+        Step::WaitForBreak,
+        Step::Prompt(1),
+        Step::Prompt(2),
+        Step::Ended(SessionEnd::ConnectFailed(ConnectFailure::Auth)),
+    ]]);
+    reset_once_connected(&mut h).await;
+    let labels = collect(&mut h, None).await;
+    tokio::task::yield_now().await;
+    #[allow(clippy::unwrap_used)]
+    let answers = h.answers.lock().unwrap().clone();
+    assert_eq!(answers, [true, false]);
+    assert_eq!(labels, ["reconnecting:1", "stopped:AuthFailed"]);
+    assert_eq!(h.starts.load(Ordering::SeqCst), 1);
 }

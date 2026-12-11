@@ -7,6 +7,7 @@ mod dialog;
 mod dump;
 mod frame_log;
 mod compose;
+mod display;
 mod gpu;
 mod icon;
 mod icons;
@@ -117,6 +118,9 @@ pub struct Args {
     /// "move:400,300;click;wheel:-3". Nothing is pressed or moved on this machine.
     #[arg(long, value_name = "SCRIPT", value_parser = remote_keys::parse_script)]
     remote_keys: Option<remote_keys::Script>,
+    /// Diagnostic: destroy the GPU device at these times after connecting, to exercise recovery
+    #[arg(long, value_name = "SECONDS,...", value_delimiter = ',', value_parser = dump::parse_seconds)]
+    debug_lose_device_at: Vec<f64>,
 }
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
@@ -202,6 +206,7 @@ fn main() -> ExitCode {
         env_password,
         dump: args.dump_frames.map(|dir| dump::DumpPlan::new(dir, &args.dump_at)),
         remote_keys: args.remote_keys.map(remote_keys::RemoteKeys::new),
+        lose_device_at: (!args.debug_lose_device_at.is_empty()).then(|| dump::Schedule::new(&args.debug_lose_device_at)),
     };
     let mut app = app::App::new(settings, event_loop.create_proxy());
     if let Err(e) = event_loop.run_app(&mut app) {
@@ -407,6 +412,34 @@ mod tests {
         .unwrap();
         assert!(args.remote_keys.is_some() && args.gpu_compose && args.log_graphics && args.fullscreen);
         assert_eq!(args.dump_at, [5.0, 10.0]);
+    }
+
+    #[test]
+    fn debug_lose_device_at_is_off_by_default_and_takes_a_list_of_seconds() {
+        assert!(Args::try_parse_from(["rmstsc-gui"]).unwrap().debug_lose_device_at.is_empty());
+        let args = Args::try_parse_from(["rmstsc-gui", "--debug-lose-device-at", "3,10.5"]).unwrap();
+        assert_eq!(args.debug_lose_device_at, [3.0, 10.5]);
+        for bad in ["abc", "-1", "inf", "2,,3"] {
+            let at = format!("--debug-lose-device-at={bad}");
+            assert!(Args::try_parse_from(["rmstsc-gui", &at]).is_err(), "{bad:?}");
+        }
+        // Together with the frame dumps, so recovery can be checked unattended.
+        let args = Args::try_parse_from([
+            "rmstsc-gui", "host", "--gpu-compose", "--gpu-decode", "--debug-lose-device-at", "5", "--dump-frames", "out", "--dump-at", "15",
+        ])
+        .unwrap();
+        assert_eq!((args.debug_lose_device_at.as_slice(), args.dump_at.as_slice()), ([5.0].as_slice(), [15.0].as_slice()));
+    }
+
+    #[test]
+    fn debug_lose_device_at_has_the_help_text() {
+        use clap::CommandFactory as _;
+        let command = Args::command();
+        let arg = command.get_arguments().find(|a| a.get_id() == "debug_lose_device_at").unwrap();
+        assert_eq!(
+            arg.get_help().map(ToString::to_string).as_deref(),
+            Some("Diagnostic: destroy the GPU device at these times after connecting, to exercise recovery")
+        );
     }
 
     #[test]

@@ -115,3 +115,23 @@ fn clones_share_one_framebuffer() {
     fb.apply(&update(2, 2, (0, 0, 1, 1), 3));
     assert_eq!(take(&reader).unwrap().2, [3, 3, 3, 3]);
 }
+
+#[test]
+fn invalidate_marks_the_whole_picture_for_a_new_display() {
+    // After the window's graphics device was lost, its new texture must get every pixel again,
+    // although nothing changed.
+    let fb = SharedFramebuffer::new();
+    fb.invalidate();
+    assert!(take(&fb).is_none(), "nothing to show before the first update");
+    fb.apply(&update(4, 3, (0, 0, 3, 2), 0x0011_2233));
+    fb.apply(&update(4, 3, (1, 1, 2, 1), 0x00AB_CDEF));
+    let (_, _, before, _) = take(&fb).unwrap();
+    assert!(take(&fb).is_none());
+    let generation = fb.generation();
+    fb.invalidate();
+    let (width, height, pixels, dirty) = take(&fb).expect("everything is dirty again");
+    assert_eq!((width, height), (4, 3));
+    assert_eq!(dirty, Rect { x: 0, y: 0, width: 4, height: 3 });
+    assert_eq!(pixels, before, "the pixels stay as they were");
+    assert_eq!(fb.generation(), generation, "no update arrived");
+}

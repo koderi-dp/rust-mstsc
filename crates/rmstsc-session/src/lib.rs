@@ -20,7 +20,7 @@ pub use network::{NetworkChanges, watch_route};
 pub use rmstsc_platform::LinkStats;
 pub use input::{InputHandle, InputSource, SessionInput, input_channel};
 pub use pointer::{PointerEvent, PointerShape};
-pub use supervisor::{RetryNow, SessionEvent, Supervisor};
+pub use supervisor::{DisplayReset, RetryNow, SessionEvent, Supervisor};
 mod ironrdp_engine;
 mod pinning;
 

@@ -5144,6 +5144,7 @@ dependencies = [
  "ironrdp-pdu",
  "pollster",
  "rmstsc-input",
+ "tracing",
  "wgpu",
 ]
 

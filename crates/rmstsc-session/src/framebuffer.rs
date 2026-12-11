@@ -112,6 +112,16 @@ impl SharedFramebuffer {
         Some(read(FrameSnapshot { width: inner.width, height: inner.height, pixels: &inner.pixels, dirty }))
     }
 
+    /// Marks the whole framebuffer as changed, so the next [`Self::take_dirty`] reads all of it,
+    /// for example into the texture of a graphics device that replaced a lost one. Does nothing
+    /// before the first update.
+    pub fn invalidate(&self) {
+        let mut inner = self.lock();
+        if inner.width > 0 && inner.height > 0 {
+            inner.dirty = Some(Rect { x: 0, y: 0, width: inner.width, height: inner.height });
+        }
+    }
+
     /// Counts applied updates; useful to tell whether anything arrived.
     pub fn generation(&self) -> u64 {
         self.lock().generation

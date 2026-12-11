@@ -45,24 +45,23 @@ pub fn file_name(seconds: f64) -> String {
     format!("frame-{seconds}.png")
 }
 
-/// When to dump, counted from the first time the session is up (a reconnect does not move it).
-pub struct DumpPlan {
-    pub dir: PathBuf,
+/// Times in seconds counted from the first time the session is up (a reconnect does not move
+/// them), each taken once: when `--dump-frames` dumps, when `--debug-lose-device-at` destroys the
+/// graphics device.
+pub struct Schedule {
     /// Sorted, each time once.
     times: Vec<f64>,
     /// The first time not yet taken.
     next: usize,
     connected_at: Option<Instant>,
-    /// A dump failed (logged at error level); the client exits with a failure code.
-    pub failed: bool,
 }
 
-impl DumpPlan {
-    pub fn new(dir: PathBuf, times: &[f64]) -> Self {
+impl Schedule {
+    pub fn new(times: &[f64]) -> Self {
         let mut times = times.to_vec();
         times.sort_by(f64::total_cmp);
         times.dedup();
-        Self { dir, times, next: 0, connected_at: None, failed: false }
+        Self { times, next: 0, connected_at: None }
     }
 
     /// The session is up; only the first call counts.
@@ -74,7 +73,7 @@ impl DumpPlan {
         self.connected_at.map(|at| at + Duration::from_secs_f64(seconds))
     }
 
-    /// When the next dump falls due; `None` before the session is up and after the last dump.
+    /// When the next time falls due; `None` before the session is up and after the last.
     pub fn next_due(&self) -> Option<Instant> {
         self.due_at(*self.times.get(self.next)?)
     }
@@ -94,6 +93,40 @@ impl DumpPlan {
     /// Every time has been taken.
     pub fn finished(&self) -> bool {
         self.next >= self.times.len()
+    }
+}
+
+/// When to dump, counted from the first time the session is up (a reconnect does not move it).
+pub struct DumpPlan {
+    pub dir: PathBuf,
+    schedule: Schedule,
+    /// A dump failed (logged at error level); the client exits with a failure code.
+    pub failed: bool,
+}
+
+impl DumpPlan {
+    pub fn new(dir: PathBuf, times: &[f64]) -> Self {
+        Self { dir, schedule: Schedule::new(times), failed: false }
+    }
+
+    /// The session is up; only the first call counts.
+    pub fn connected(&mut self, now: Instant) {
+        self.schedule.connected(now);
+    }
+
+    /// When the next dump falls due; `None` before the session is up and after the last dump.
+    pub fn next_due(&self) -> Option<Instant> {
+        self.schedule.next_due()
+    }
+
+    /// The times due at `now`, in order; each is returned once.
+    pub fn take_due(&mut self, now: Instant) -> Vec<f64> {
+        self.schedule.take_due(now)
+    }
+
+    /// Every time has been taken.
+    pub fn finished(&self) -> bool {
+        self.schedule.finished()
     }
 
     /// The path of the file for `seconds`.

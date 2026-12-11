@@ -49,11 +49,34 @@ impl RetryNow {
     }
 }
 
+/// Asks the supervisor to replace the current connection by a resumed one, because the window lost
+/// what the connection had drawn: its graphics device was lost, and with a desktop composed on the
+/// GPU the surfaces and the cache went with it. Only a new connection makes the server send
+/// everything again.
+///
+/// The supervisor ends the connection as a dropped link would end it, and resumes it the same way:
+/// with the reconnect cookie, through the engine's own prompt. That one resume is answered at once
+/// and is not counted against the reconnect limits, since nothing failed. Everything after it is
+/// the network path unchanged: a second prompt is declined, so a failed resume (a password the
+/// server no longer accepts, say) ends in the engine's real error, which stops the session on an
+/// authentication failure and is never retried. A request while no connection is up does nothing
+/// (the next connection gets the display as it is then); one while nothing listens is not
+/// remembered. Cloneable.
+#[derive(Clone, Debug, Default)]
+pub struct DisplayReset(Arc<Notify>);
+
+impl DisplayReset {
+    pub fn request(&self) {
+        self.0.notify_waiters();
+    }
+}
+
 pub struct Supervisor<E: Engine> {
     engine: E,
     controller: ReconnectController,
     input: InputSource,
     retry_now: RetryNow,
+    display_reset: DisplayReset,
     network: NetworkChanges,
 }
 
@@ -61,7 +84,19 @@ impl<E: Engine> Supervisor<E> {
     pub fn new(engine: E, controller: ReconnectController) -> Self {
         // Without `with_input` there is no input: the sender is dropped at once.
         let (_, input) = input_channel(1);
-        Self { engine, controller, input, retry_now: RetryNow::default(), network: NetworkChanges::default() }
+        Self {
+            engine,
+            controller,
+            input,
+            retry_now: RetryNow::default(),
+            display_reset: DisplayReset::default(),
+            network: NetworkChanges::default(),
+        }
+    }
+
+    /// A handle that makes the supervisor replace the current connection (see [`DisplayReset`]).
+    pub fn display_reset(&self) -> DisplayReset {
+        self.display_reset.clone()
     }
 
     /// A handle that cuts short the wait before the next reconnect attempt.
@@ -94,7 +129,7 @@ impl<E: Engine> Supervisor<E> {
     }
 
     async fn run_inner(&mut self, out: &mpsc::Sender<SessionEvent>, close: &CancellationToken) -> StopReason {
-        let Self { engine, controller, input, retry_now, network } = self;
+        let Self { engine, controller, input, retry_now, display_reset, network } = self;
         let frames = &mut EverySecond::<ForwardedFrames>::new();
         let input = &mut input.0;
         let mut attempt = 0u32;
@@ -113,6 +148,8 @@ impl<E: Engine> Supervisor<E> {
             let handle = engine.start(tx, run_input_rx, run_close.clone());
             // Whether a connection is up right now; input is forwarded only then.
             let mut connected = false;
+            // A display reset broke the connection; its cookie resume is not counted.
+            let mut reset_pending = false;
 
             // Drive one engine run until it ends or we decide to stop.
             let end = loop {
@@ -131,6 +168,12 @@ impl<E: Engine> Supervisor<E> {
                             // input is harmless because the window keeps its own key state.
                             drop(run_input.try_send(item));
                         }
+                        continue;
+                    }
+                    () = display_reset.0.notified(), if connected => {
+                        tracing::info!("the display was reset; resuming the connection");
+                        reset_pending = true;
+                        engine.break_connection();
                         continue;
                     }
                 };
@@ -167,6 +210,13 @@ impl<E: Engine> Supervisor<E> {
                         // report the real error, which the normal fresh-run path then classifies.
                         if attempt > MAX_COOKIE_ATTEMPTS {
                             let _ = respond.send(false);
+                            continue;
+                        }
+                        if std::mem::take(&mut reset_pending) {
+                            // Asked for, not a failure: resume at once, without spending an attempt.
+                            drop(out.send(SessionEvent::Reconnecting { attempt: 1, delay: Duration::ZERO }).await);
+                            attempt_baseline = Some(network.count());
+                            let _ = respond.send(true);
                             continue;
                         }
                         match controller.on_end(SessionEnd::TransportLost, now(), fastrand::f64()) {

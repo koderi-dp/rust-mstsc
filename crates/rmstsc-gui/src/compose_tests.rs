@@ -807,3 +807,74 @@ mod gpu_pictures {
         compare(&gpu, &units, size, &avc444_frames(&units, size), "AVC444v2 1280 x 720");
     }
 }
+
+/// What a connection draws in [`a_sink_on_a_lost_device_stops_and_a_sink_on_the_new_device_composes_the_same_picture`].
+fn draw_a_desktop(sink: &mut dyn rmstsc_session::GraphicsSink) {
+    use rmstsc_session::graphics::{Color as SinkColor, Rect};
+    sink.reset(32, 16);
+    sink.start_frame();
+    sink.create_surface(1, 20, 12);
+    sink.map_surface(1, 4, 2);
+    sink.solid_fill(1, SinkColor { r: 10, g: 200, b: 90 }, &[Rect { left: 0, top: 0, right: 20, bottom: 12 }]);
+    let rgba: Vec<u8> = (0..8u32 * 4 * 4).map(|i| (i * 13 % 256) as u8).collect();
+    sink.upload_rgba(1, Rect { left: 2, top: 3, right: 10, bottom: 7 }, &rgba);
+    sink.end_frame();
+}
+
+#[test]
+fn a_sink_on_a_lost_device_stops_and_a_sink_on_the_new_device_composes_the_same_picture() {
+    use rmstsc_render::DeviceLoss;
+
+    use super::{DisplayDevice, DisplaySlot, sink_factory};
+
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { force_fallback_adapter: true, ..Default::default() })) {
+        Ok(adapter) => adapter,
+        Err(e) if std::env::var_os("RMSTSC_REQUIRE_GPU_ADAPTER").is_some() => panic!("no wgpu fallback adapter ({e})"),
+        Err(e) => return println!("SKIPPED a_sink_on_a_lost_device_stops_and_a_sink_on_the_new_device_composes_the_same_picture: {e}"),
+    };
+    let display = || {
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+        let loss = DeviceLoss::watch(&device, |_| {});
+        DisplayDevice { device, queue, loss, gpu_pictures: None }
+    };
+    let read = |display: &DisplayDevice, texture: &wgpu::Texture| {
+        read_texture(&Gpu { device: display.device.clone(), queue: display.queue.clone(), name: String::new() }, texture)
+    };
+    let first_display = display();
+    let slot = DisplaySlot::new(first_display.clone());
+    let output = ComposedOutput::default();
+    let factory = sink_factory(slot.clone(), output.clone(), None, false);
+    let mut shown = Shown::default();
+
+    let mut first = factory.create();
+    draw_a_desktop(first.as_mut());
+    let texture = output.take_news(&mut shown).show.expect("the first connection's picture");
+    let before = read(&first_display, &texture);
+    assert!(output.stale_sink().is_none(), "a sink on a working device is not stale");
+
+    first_display.device.destroy();
+    let _ = first_display.device.poll(wgpu::PollType::Poll);
+    assert!(output.stale_sink().is_some(), "the window learns that the connection draws on a dead device");
+    // The session thread goes on calling the sink until the connection is replaced: nothing
+    // panics, nothing reaches the dead device, and no frame counts as composed.
+    let frames = output.take_news(&mut shown).frames;
+    assert_eq!(frames, 0);
+    draw_a_desktop(first.as_mut());
+    assert_eq!(output.take_news(&mut shown).frames, 0, "nothing is composed on a lost device");
+
+    // The window rebuilt its device: it drops the dead texture and offers the new device.
+    output.display_lost();
+    let news = output.take_news(&mut shown);
+    assert!(news.show.is_none() && !shown.composing, "the dead texture is never shown");
+    let second_display = display();
+    slot.set(second_display.clone());
+    // The resumed connection gets a sink on the new device, and the server sends everything again.
+    let mut second = factory.create();
+    drop(first);
+    assert!(output.stale_sink().is_none());
+    draw_a_desktop(second.as_mut());
+    let texture = output.take_news(&mut shown).show.expect("the resumed connection's picture");
+    assert_eq!(read(&second_display, &texture), before, "the same commands make the same picture");
+}

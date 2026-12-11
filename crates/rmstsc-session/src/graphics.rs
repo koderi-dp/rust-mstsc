@@ -304,26 +304,57 @@ pub trait GraphicsSink: Send {
 #[derive(Clone)]
 pub struct GraphicsSinkFactory {
     create: Arc<dyn Fn() -> Box<dyn GraphicsSink> + Send + Sync>,
-    gpu_pictures: Option<AdapterLuid>,
+    gpu_pictures: GpuPictures,
+}
+
+/// Which GPU pictures a factory's sinks take.
+#[derive(Clone)]
+enum GpuPictures {
+    None,
+    Fixed(AdapterLuid),
+    /// Asked when each connection starts.
+    Current(Arc<dyn Fn() -> Option<AdapterLuid> + Send + Sync>),
 }
 
 impl GraphicsSinkFactory {
     /// Sinks that take pictures as planes only.
     pub fn new(create: impl Fn() -> Box<dyn GraphicsSink> + Send + Sync + 'static) -> Self {
-        Self { create: Arc::new(create), gpu_pictures: None }
+        Self { create: Arc::new(create), gpu_pictures: GpuPictures::None }
     }
 
     /// The sinks also take [`Picture::Gpu`] pictures whose texture is on `adapter`. With H.264
     /// decoded on the GPU ([`crate::H264Decode::Gpu`]), the session then has the decoder keep its
     /// pictures on the GPU, on that adapter.
     pub fn with_gpu_pictures(mut self, adapter: AdapterLuid) -> Self {
-        self.gpu_pictures = Some(adapter);
+        self.gpu_pictures = GpuPictures::Fixed(adapter);
         self
     }
 
-    /// The adapter on which the sinks take GPU pictures, if they do.
+    /// Like [`Self::with_gpu_pictures`], for sinks whose device may be replaced during the session
+    /// (the window's graphics device was lost): `current` names the adapter on which the sinks
+    /// made from now on take GPU pictures, and is asked when each connection's decoder is made.
+    /// `None` means they take planes only; with [`crate::H264Decode::Gpu`] the decoder then
+    /// decodes on the CPU, since GPU decode read back to memory is slower than CPU decode
+    /// (measured 2026-12-10).
+    pub fn with_current_gpu_pictures(mut self, current: impl Fn() -> Option<AdapterLuid> + Send + Sync + 'static) -> Self {
+        self.gpu_pictures = GpuPictures::Current(Arc::new(current));
+        self
+    }
+
+    /// The adapter on which the sinks take GPU pictures, if they do (now).
     pub fn gpu_pictures(&self) -> Option<AdapterLuid> {
-        self.gpu_pictures
+        match &self.gpu_pictures {
+            GpuPictures::None => None,
+            GpuPictures::Fixed(adapter) => Some(*adapter),
+            GpuPictures::Current(current) => current(),
+        }
+    }
+
+    /// Whether [`Self::gpu_pictures`] follows a device that may change
+    /// ([`Self::with_current_gpu_pictures`]). Only the Windows decoder asks.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn follows_display(&self) -> bool {
+        matches!(self.gpu_pictures, GpuPictures::Current(_))
     }
 
     pub fn create(&self) -> Box<dyn GraphicsSink> {
