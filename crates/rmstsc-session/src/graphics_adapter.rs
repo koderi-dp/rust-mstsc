@@ -21,6 +21,7 @@ use ironrdp_client::config::{
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::graphics::{Avc444Variant, Avc444View, Color, GpuPicture, GraphicsSink, Picture, Point, Rect, YuvPicture};
+use crate::quant_stats::{QuantStats, RectQuant};
 
 /// One graphics frame the sink completed, for the session's frame notifications and statistics.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -165,11 +166,13 @@ pub(crate) struct SinkAdapter {
     frame: GraphicsFrame,
     /// An opaque (GPU) picture of an unknown kind was reported once already.
     warned_opaque: bool,
+    /// The H.264 pictures' quantization and quality values, collected only while they are logged.
+    quant: QuantStats,
 }
 
 impl SinkAdapter {
     pub(crate) fn new(sink: Box<dyn GraphicsSink>, frames: Option<UnboundedSender<GraphicsFrame>>) -> Self {
-        Self { sink, frames, surfaces: std::collections::BTreeMap::new(), frame: GraphicsFrame::default(), warned_opaque: false }
+        Self { sink, frames, surfaces: std::collections::BTreeMap::new(), frame: GraphicsFrame::default(), warned_opaque: false, quant: QuantStats::default() }
     }
 
     /// Calls the sink and adds the time it took to the frame's composition time.
@@ -336,6 +339,9 @@ impl GraphicsPipelineHandler for SinkAdapter {
     fn on_avc420_picture(&mut self, update: &Avc420Update<'_>) {
         let surface = update.surface_id;
         let view = &update.view;
+        if QuantStats::enabled() {
+            self.quant.avc420(Instant::now(), rect_quants(view));
+        }
         let picture = match (view.picture, passed(view.picture)) {
             (_, Ok(picture)) => picture,
             (DecodedPicture::Rgba(frame), _) => {
@@ -356,6 +362,9 @@ impl GraphicsPipelineHandler for SinkAdapter {
 
     fn on_avc444_picture(&mut self, update: &Avc444Update<'_>) {
         let surface = update.surface_id;
+        if QuantStats::enabled() {
+            self.quant.avc444(Instant::now(), update.main.as_ref().map(rect_quants), update.auxiliary.as_ref().map(rect_quants));
+        }
         let variant = match update.layout {
             Avc444Layout::V1 => Avc444Variant::V1,
             Avc444Layout::V2 => Avc444Variant::V2,
@@ -389,6 +398,9 @@ impl GraphicsPipelineHandler for SinkAdapter {
     fn on_frame_complete(&mut self, _frame_id: u32) {
         self.timed(|sink| sink.end_frame());
         let frame = std::mem::take(&mut self.frame);
+        if QuantStats::enabled() {
+            self.quant.end_frame_and_log(Instant::now());
+        }
         if let Some(frames) = &self.frames {
             // The session loop may have ended; the frame then has nobody to tell.
             let _ = frames.send(frame);
@@ -403,6 +415,17 @@ impl GraphicsPipelineHandler for SinkAdapter {
     fn on_unhandled_pdu(&mut self, pdu: &GfxPdu) {
         tracing::debug!(pdu = pdu_name(pdu), "graphics command not composed");
     }
+}
+
+/// A view's region rectangles with their quantization and quality values, paired in order.
+fn rect_quants<'a>(view: &H264View<'a>) -> impl Iterator<Item = RectQuant> + 'a {
+    view.region_rectangles.iter().zip(view.quant_quality).map(|(r, q)| RectQuant {
+        width: r.right.saturating_sub(r.left),
+        height: r.bottom.saturating_sub(r.top),
+        qp: q.quantization_parameter,
+        progressive: q.progressive,
+        quality: q.quality,
+    })
 }
 
 /// An AVC444 view's picture and regions, if it is present.

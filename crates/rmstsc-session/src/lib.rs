@@ -8,6 +8,7 @@ mod input;
 mod link;
 mod network;
 mod pointer;
+mod quant_stats;
 mod supervisor;
 
 pub use clipboard::ClipboardFactory;

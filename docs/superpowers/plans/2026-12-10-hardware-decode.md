@@ -390,9 +390,37 @@ Steps:
 
 ## Task 5: AVC444 merge in a shader, and mstsc's deblock filter
 
-Doc 03, 2.2 and 2.3. The deblock filter is wanted, not optional (the user, 2026-12-10, after
-seeing the refinement waves). It needs the per-region QP values from the AVC420 metablock, which
-IronRDP parses but does not hand on. Until then AVC444 stays on the CPU path or is not advertised.
+The deblock filter is wanted, not optional (the user, 2026-12-10, after seeing the refinement
+waves).
+
+- [x] AVC444 merge in a shader: done in task 4 (the compositor), exact against IronRDP's CPU
+  implementation.
+- [x] What mstsc's filter is (static analysis of `mstscax.dll` 10.0.28000.3779 ARM64,
+  SHA-256 `d18411ff…e969b8`, 2026-12-11; shaders read in full, native code read as ARM64
+  disassembly, no decompiler). This corrects doc 03, sections 2.3 and 5:
+  - The threshold is fixed: `InputQpScale` is the constant 18.0 in an immutable buffer, so a
+    channel is smoothed when the range of its 8 taps is below 36/255. It is not derived from QP.
+  - Two passes on the BGRA picture after colour conversion and the AVC444 merge: horizontal
+    (taps x-4..x+3) into an intermediate texture, then vertical (y-4..y+3). Per channel: mean of
+    the 8 taps if `max - min < threshold`, else the centre tap; alpha untouched. A 4-pixel
+    border of the rectangle is passed through.
+  - What switches it on: the first rectangle of the frame whose luma-stream `qualityVal` has
+    bit 0 set and whose QP is 30 or more. Only that rectangle is filtered, all of it, not only
+    block edges. Under 16 x 16 mstsc fails the frame. Nothing is kept between frames.
+  - Only in the AVC444 hardware-decode path. No registry or policy switch, no CPU equivalent,
+    no other post-processing shader.
+- [x] What the host sends (2026-12-11, test VM, testufo full screen 2880 x 1800, 23 s, 1983
+  AVC444v2 pictures, 13,299 luma rectangles; `rmstsc_frames` line `Quant quality`, new):
+  QP 22 to 38, 93 % of rectangles at 30 or more; `qualityVal` only 44, 72, 86 and 100, never
+  odd; the progressive bit on 13 % of rectangles. **Rectangles meeting mstsc's condition: 0.**
+  So a faithful copy of mstsc's filter would never run on this content. Not tried: video
+  playback, where the host may behave differently. Open in the measurement: the line reported
+  no auxiliary-stream rectangles at all, which needs checking against how AVC444v2 PDUs with
+  only a chroma stream are counted.
+- What the values do show: the refinement itself. A changed area arrives at quality 44 (QP 38)
+  and is re-sent at 72 and then 100 (QP 22), which is the "wave". A filter of our own could use
+  exactly that: smooth a rectangle while its quality is below 100, stop when it reaches 100.
+- [ ] Decision for the user: no filter, or our own filter keyed on quality below 100.
 
 ## Task 6: Fallbacks and device loss
 
