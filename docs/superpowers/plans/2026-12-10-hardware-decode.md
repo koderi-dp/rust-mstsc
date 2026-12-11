@@ -462,6 +462,10 @@ waves).
     tried offline) reduces them a little and does not remove them.
   - Without `--h264` (the default: Progressive and ClearCodec) the same background is clean
     mid-scroll; there the coarse stage shows as blurred text that sharpens, not as blocks.
+  - The same scroll with `--gpu-decode` (DirectX 12, all pictures from the GPU decoder) shows
+    the same kind of block patches mid-scroll as CPU decode; they are in the stream, not made
+    by either decoder. (Different moments of the scroll, so compared by kind, not pixel by
+    pixel.)
   So the blocks are the H.264 encoder's coarse first pass on the host, and a client-side
   filter does not hide them. mstsc always takes H.264 from this host, which fits the user
   having seen the same waves there.
