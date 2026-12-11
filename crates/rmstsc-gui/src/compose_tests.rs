@@ -395,7 +395,7 @@ fn check_equal(gpu: &Gpu, seed: u64) {
         pixels: Vec::new(),
     };
     let output = ComposedOutput::default();
-    let sink = GpuSink::new(&gpu.device, &gpu.queue, output.clone());
+    let sink = GpuSink::new(&gpu.device, &gpu.queue, output.clone(), false);
     let mut composed = GraphicsPipelineClient::new(rmstsc_session::test_support::graphics_handler(Box::new(sink)), Some(Box::new(PlanesDecoder)))
         .with_external_composition();
     reference.client.start(0).unwrap();
@@ -462,7 +462,7 @@ fn a_new_connection_keeps_the_old_picture_until_its_first_frame() {
     let Some((_turn, gpu)) = gpu("a_new_connection_keeps_the_old_picture_until_its_first_frame") else { return };
     let output = ComposedOutput::default();
     let mut shown = Shown::default();
-    let mut first = GpuSink::new(&gpu.device, &gpu.queue, output.clone());
+    let mut first = GpuSink::new(&gpu.device, &gpu.queue, output.clone(), false);
     let news = output.take_news(&mut shown);
     assert!(news.show.is_none() && !shown.composing, "nothing composed yet: the framebuffer shows");
     use rmstsc_session::GraphicsSink as _;
@@ -480,7 +480,7 @@ fn a_new_connection_keeps_the_old_picture_until_its_first_frame() {
     assert!(news.show.is_none() && news.frames == 1, "same texture, one more frame");
     // A reconnect: the window goes back to the framebuffer, which keeps the old picture shown
     // until something new arrives.
-    let mut second = GpuSink::new(&gpu.device, &gpu.queue, output.clone());
+    let mut second = GpuSink::new(&gpu.device, &gpu.queue, output.clone(), false);
     drop(first);
     let news = output.take_news(&mut shown);
     assert!(news.show.is_none() && !shown.composing);
@@ -497,7 +497,7 @@ fn refused_commands_and_gpu_errors_do_not_panic() {
     use rmstsc_session::GraphicsSink as _;
     use rmstsc_session::graphics::{Color as SinkColor, Rect};
     let output = ComposedOutput::default();
-    let mut sink = GpuSink::new(&gpu.device, &gpu.queue, output.clone());
+    let mut sink = GpuSink::new(&gpu.device, &gpu.queue, output.clone(), false);
     sink.reset(8, 8);
     // Unknown surfaces and short data are refused and logged, as IronRDP ignores them.
     sink.solid_fill(9, SinkColor { r: 1, g: 2, b: 3 }, &[Rect { left: 0, top: 0, right: 2, bottom: 2 }]);
@@ -531,5 +531,200 @@ fn equal_on_every_hardware_adapter() {
     }
     if tested == 0 {
         println!("SKIPPED equal_on_every_hardware_adapter: no hardware adapter");
+    }
+}
+
+/// Real H.264 through the whole path on DirectX 12: the Windows decoder keeps its pictures on the
+/// GPU (shared textures and fence), the session's adapter passes them on, the sink opens them and
+/// the compositor converts them. The output must equal that of the same stream decoded on the CPU
+/// and composed from planes, after every frame, for AVC420 and for AVC444v2 pairs of pictures.
+/// Skipped without a DirectX 12 hardware adapter with NV12 textures whose GPU decodes H.264.
+#[cfg(windows)]
+mod gpu_pictures {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use ironrdp_egfx::decode::DecodedPicture;
+    use ironrdp_egfx_native::test_support::encode_test_stream;
+    use ironrdp_egfx_native::{AdapterLuid, HardwareDecode, MediaFoundationH264Decoder, MediaFoundationOptions, PictureOutput, YuvMatrix};
+
+    use super::*;
+
+    /// A wgpu device on a DirectX 12 hardware adapter with NV12 textures, as the window opens it
+    /// for `--gpu-compose --gpu-decode`.
+    fn dx12_gpu() -> Option<Gpu> {
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = wgpu::Backends::DX12;
+        let instance = wgpu::Instance::new(descriptor);
+        let options = wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() };
+        let adapter = pollster::block_on(instance.request_adapter(&options)).ok()?;
+        let nv12 = wgpu::Features::TEXTURE_FORMAT_NV12;
+        if adapter.get_info().device_type == wgpu::DeviceType::Cpu || !adapter.features().contains(nv12) {
+            return None;
+        }
+        let descriptor = wgpu::DeviceDescriptor { required_features: nv12, ..Default::default() };
+        let (device, queue) = pollster::block_on(adapter.request_device(&descriptor)).ok()?;
+        let info = adapter.get_info();
+        Some(Gpu { device, queue, name: format!("{} ({:?})", info.name, info.backend) })
+    }
+
+    /// Counts the decoder's pictures that stayed on the GPU and those that came as planes.
+    struct Counting {
+        inner: Box<dyn H264Decoder>,
+        on_gpu: Arc<AtomicUsize>,
+        planes: Arc<AtomicUsize>,
+    }
+
+    impl H264Decoder for Counting {
+        fn decode(&mut self, data: &[u8]) -> DecoderResult<DecodedFrame> {
+            self.inner.decode(data)
+        }
+        fn decode_yuv420(&mut self, data: &[u8]) -> DecoderResult<Yuv420Frame> {
+            self.planes.fetch_add(1, Ordering::SeqCst);
+            self.inner.decode_yuv420(data)
+        }
+        fn decode_yuv420_into(&mut self, data: &[u8], out: &mut Yuv420Frame) -> DecoderResult<()> {
+            self.planes.fetch_add(1, Ordering::SeqCst);
+            self.inner.decode_yuv420_into(data, out)
+        }
+        fn supports_yuv420(&self) -> bool {
+            self.inner.supports_yuv420()
+        }
+        fn decode_picture(&mut self, data: &[u8]) -> DecoderResult<DecodedPicture> {
+            let picture = self.inner.decode_picture(data)?;
+            let counter = if matches!(picture, DecodedPicture::Opaque(_)) { &self.on_gpu } else { &self.planes };
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok(picture)
+        }
+        fn supports_opaque_pictures(&self) -> bool {
+            self.inner.supports_opaque_pictures()
+        }
+        fn reset(&mut self) {
+            self.inner.reset();
+        }
+    }
+
+    /// Composes `frames` on a `width` x `height` surface mapped at the output's corner, returning
+    /// the output after each frame.
+    fn compose(gpu: &Gpu, decoder: Box<dyn H264Decoder>, gpu_pictures: bool, (width, height): (u16, u16), frames: &[Vec<GfxPdu>]) -> Vec<Vec<u8>> {
+        let output = ComposedOutput::default();
+        let sink = GpuSink::new(&gpu.device, &gpu.queue, output.clone(), gpu_pictures);
+        let mut client =
+            GraphicsPipelineClient::new(rmstsc_session::test_support::graphics_handler(Box::new(sink)), Some(decoder)).with_external_composition();
+        client.start(0).unwrap();
+        send(&mut client, &[confirm(), reset(width, height), create(1, width, height), map(1, 0, 0)]);
+        let mut shown = Shown::default();
+        let mut texture = None;
+        let mut outputs = Vec::new();
+        for pdus in frames {
+            send(&mut client, pdus);
+            if let Some(new) = output.take_news(&mut shown).show {
+                texture = Some(new);
+            }
+            outputs.push(read_texture(gpu, texture.as_ref().expect("a composed output")));
+        }
+        outputs
+    }
+
+    fn whole(width: u16, height: u16) -> Avc420Region {
+        Avc420Region { left: 0, top: 0, right: width, bottom: height, quantization_parameter: 22, quality: 100 }
+    }
+
+    /// One frame per access unit, each an AVC420 update of the whole surface.
+    fn avc420_frames(units: &[Vec<u8>], (width, height): (u16, u16)) -> Vec<Vec<GfxPdu>> {
+        units
+            .iter()
+            .enumerate()
+            .map(|(index, unit)| {
+                let stream = encode_avc420_bitmap_stream(&[whole(width, height)], unit);
+                frame(index as u32 + 1, vec![wire(1, Codec1Type::Avc420, r(0, 0, width, height), stream)])
+            })
+            .collect()
+    }
+
+    /// One frame per pair of access units, each an AVC444v2 update with both views (LC 0): the main
+    /// view from the first, the auxiliary from the second, which are consecutive pictures of one
+    /// stream showing two different contents, as AVC444 sends them.
+    fn avc444_frames(units: &[Vec<u8>], (width, height): (u16, u16)) -> Vec<Vec<GfxPdu>> {
+        units
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .enumerate()
+            .map(|(index, pair)| {
+                let regions = vec![r(0, 0, width, height)];
+                let view = |data| Avc420BitmapStream { quant_qual_vals: quality(1), rectangles: regions.clone(), data };
+                let stream = Avc444BitmapStream { encoding: Encoding::LUMA_AND_CHROMA, stream1: view(&pair[0]), stream2: Some(view(&pair[1])) };
+                frame(index as u32 + 1, vec![wire(1, Codec1Type::Avc444v2, r(0, 0, width, height), encode_vec(&stream).unwrap())])
+            })
+            .collect()
+    }
+
+    /// The stream composed from pictures on the GPU and from CPU-decoded planes; returns the
+    /// largest colour difference over all frames, after checking every picture stayed on the GPU.
+    fn compare(gpu: &Gpu, units: &[Vec<u8>], size: (u16, u16), frames: &[Vec<GfxPdu>], what: &str) {
+        let luid = rmstsc_platform::adapter_luid(&gpu.device).expect("a DirectX 12 device");
+        let options = MediaFoundationOptions {
+            hardware: HardwareDecode::Auto,
+            output: PictureOutput::SharedTexture,
+            adapter: Some(AdapterLuid { low_part: luid.low_part, high_part: luid.high_part }),
+        };
+        let shared = MediaFoundationH264Decoder::with_options(YuvMatrix::Bt709Full, options).unwrap();
+        assert!(shared.supports_opaque_pictures(), "{what}: the decoder shares pictures on {}", gpu.name);
+        let (on_gpu, in_memory) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let counting = Counting { inner: Box::new(shared), on_gpu: on_gpu.clone(), planes: in_memory.clone() };
+        let from_gpu = compose(gpu, Box::new(counting), true, size, frames);
+        assert_eq!((on_gpu.load(Ordering::SeqCst), in_memory.load(Ordering::SeqCst)), (units.len(), 0), "{what}: every picture stayed on the GPU");
+
+        let cpu = MediaFoundationH264Decoder::new(YuvMatrix::Bt709Full).unwrap();
+        let from_planes = compose(gpu, Box::new(cpu), false, size, frames);
+        assert_eq!(from_gpu.len(), frames.len());
+        let mut max = 0u8;
+        for (index, (got, want)) in from_gpu.iter().zip(&from_planes).enumerate() {
+            let difference = got.iter().zip(want).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+            max = max.max(difference);
+            assert_same(got, want, usize::from(size.0), &format!("{what} on {}: frame {index}", gpu.name));
+        }
+        // The pictures differ from frame to frame, so a stale picture would have been noticed.
+        assert!(from_planes.windows(2).all(|pair| pair[0] != pair[1]), "{what}: consecutive frames differ");
+        println!("{what} on {}: {} frames from pictures on the GPU equal the CPU-decoded planes, largest difference {max}", gpu.name, frames.len());
+    }
+
+    fn setup(test: &str) -> Option<(MutexGuard<'static, ()>, Gpu)> {
+        let turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(gpu) = dx12_gpu() else {
+            println!("SKIPPED {test}: no DirectX 12 hardware adapter with NV12 textures");
+            return None;
+        };
+        let luid = rmstsc_platform::adapter_luid(&gpu.device)?;
+        let probe = MediaFoundationOptions {
+            hardware: HardwareDecode::Auto,
+            output: PictureOutput::SharedTexture,
+            adapter: Some(AdapterLuid { low_part: luid.low_part, high_part: luid.high_part }),
+        };
+        if !MediaFoundationH264Decoder::with_options(YuvMatrix::Bt709Full, probe).is_ok_and(|d| d.supports_opaque_pictures()) {
+            println!("SKIPPED {test}: the GPU of {} does not decode H.264 into shared textures", gpu.name);
+            return None;
+        }
+        Some((turn, gpu))
+    }
+
+    #[test]
+    fn avc420_from_pictures_on_the_gpu_equals_the_planes_path() {
+        let Some((_turn, gpu)) = setup("avc420_from_pictures_on_the_gpu_equals_the_planes_path") else { return };
+        // 1366 columns are not whole macroblocks: the surface is smaller than the pictures.
+        let size = (1366, 768);
+        let units = encode_test_stream(u32::from(size.0), u32::from(size.1), 12).unwrap();
+        compare(&gpu, &units, size, &avc420_frames(&units, size), "AVC420 1366 x 768");
+    }
+
+    #[test]
+    fn avc444v2_from_pairs_of_pictures_on_the_gpu_equals_the_planes_path() {
+        let Some((_turn, gpu)) = setup("avc444v2_from_pairs_of_pictures_on_the_gpu_equals_the_planes_path") else { return };
+        // Whole macroblocks: the auxiliary view's chroma comes from all of its picture, and the
+        // padding of a picture is not defined, so decoders may differ there.
+        let size = (1280, 720);
+        let units = encode_test_stream(u32::from(size.0), u32::from(size.1), 12).unwrap();
+        compare(&gpu, &units, size, &avc444_frames(&units, size), "AVC444v2 1280 x 720");
     }
 }

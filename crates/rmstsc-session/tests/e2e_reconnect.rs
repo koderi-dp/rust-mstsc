@@ -133,8 +133,8 @@ impl rmstsc_session::GraphicsSink for CountedSink {
     fn surface_to_cache(&mut self, _: u16, _: graphics::Rect, _: u16) {}
     fn cache_to_surface(&mut self, _: u16, _: u16, _: &[graphics::Point]) {}
     fn evict(&mut self, _: u16) {}
-    fn avc420(&mut self, _: u16, _: graphics::YuvPicture<'_>, _: &[graphics::Rect]) {}
-    fn avc420_at(&mut self, _: u16, _: graphics::YuvPicture<'_>, _: graphics::Rect) {}
+    fn avc420(&mut self, _: u16, _: graphics::Picture<'_>, _: &[graphics::Rect]) {}
+    fn avc420_at(&mut self, _: u16, _: graphics::Picture<'_>, _: graphics::Rect) {}
     fn avc444(&mut self, _: u16, _: graphics::Avc444Variant, _: Option<graphics::Avc444View<'_>>, _: Option<graphics::Avc444View<'_>>) {}
     fn start_frame(&mut self) {}
     fn end_frame(&mut self) {}

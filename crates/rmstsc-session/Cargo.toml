@@ -51,5 +51,9 @@ ironrdp-egfx.workspace = true
 ironrdp-dvc.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
+[target.'cfg(windows)'.dev-dependencies]
+# The Windows decoder's shared GPU pictures, made from handles of a test.
+ironrdp-egfx-native = { workspace = true, features = ["test-support"] }
+
 [lints]
 workspace = true

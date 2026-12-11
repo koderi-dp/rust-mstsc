@@ -16,18 +16,32 @@
 //! texture": the window then keeps the picture it has until either the framebuffer (bitmaps outside
 //! the graphics pipeline) or the new connection's first composed frame replaces it.
 //!
+//! # Pictures on the GPU
+//!
+//! With `--gpu-compose` and `--gpu-decode` on DirectX 12, H.264 pictures can arrive as textures the
+//! decoder shares ([`rmstsc_session::graphics::GpuPicture`]). The sink opens each texture once
+//! through `rmstsc_platform`'s [`Nv12Importer`] and gives the compositor views of its planes. Before
+//! the compositor records anything that reads a picture, the sink makes the queue's next
+//! submission wait for the picture's fence on the GPU; that submission is the frame's or an earlier
+//! one (the window's), and a queue runs its work in order, so the frame's reads come after the
+//! decoder's write. The sink keeps every picture it used until the GPU has finished the frame
+//! (`on_submitted_work_done`), since the decoder writes the next picture into a texture as soon as
+//! nothing holds it.
+//!
 //! # Failures
 //!
 //! A command the compositor refuses (unknown surface, short data) changes nothing and is logged at
-//! debug level, as IronRDP's compositor ignores it. Every call runs inside wgpu error scopes on this
+//! debug level, as IronRDP's compositor ignores it. A GPU picture that cannot be opened is logged
+//! once as a warning and its update is left out, which leaves that region showing what it showed. Every call runs inside wgpu error scopes on this
 //! thread; a GPU error (validation, out of memory, internal) stops composing for the connection:
 //! it is logged once at error level, the picture stops changing, the session goes on, and the next
 //! connection starts again with a new compositor.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
+use rmstsc_platform::{ImportedNv12, Nv12Importer};
 use rmstsc_render::compositor::{self as gpu, Compositor, CompositorError, YuvPlanes};
-use rmstsc_session::graphics::{Avc444Variant, Avc444View, Color, GraphicsSink, Point, Rect, YuvPicture};
+use rmstsc_session::graphics::{AdapterLuid, Avc444Variant, Avc444View, Color, GpuPicture, GraphicsSink, Picture, Point, Rect, YuvPicture};
 use rmstsc_session::GraphicsSinkFactory;
 
 #[derive(Default)]
@@ -99,9 +113,16 @@ impl ComposedOutput {
     }
 }
 
-/// A factory for the session: each connection gets a sink with a new compositor on `device`.
-pub fn sink_factory(device: wgpu::Device, queue: wgpu::Queue, output: ComposedOutput) -> GraphicsSinkFactory {
-    GraphicsSinkFactory::new(move || Box::new(GpuSink::new(&device, &queue, output.clone())))
+/// A factory for the session: each connection gets a sink with a new compositor on `device`. With
+/// `gpu_pictures`, the adapter of a device that can import them, the sinks take pictures that stay
+/// on the GPU.
+pub fn sink_factory(device: wgpu::Device, queue: wgpu::Queue, output: ComposedOutput, gpu_pictures: Option<AdapterLuid>) -> GraphicsSinkFactory {
+    let imports = gpu_pictures.is_some();
+    let factory = GraphicsSinkFactory::new(move || Box::new(GpuSink::new(&device, &queue, output.clone(), imports)));
+    match gpu_pictures {
+        Some(adapter) => factory.with_gpu_pictures(adapter),
+        None => factory,
+    }
 }
 
 /// Rows of a [`YuvPicture`] copied into contiguous planes, which the compositor uploads.
@@ -146,9 +167,60 @@ fn points(ps: &[Point]) -> Vec<gpu::Point> {
     ps.iter().map(|p| gpu::Point { x: p.x, y: p.y }).collect()
 }
 
+/// The pictures a sink takes on the GPU.
+struct GpuPictures {
+    /// `None` when the sink takes none (or could not open an importer).
+    importer: Option<Nv12Importer>,
+    /// Pictures used since the last submitted frame, kept until the GPU has read them.
+    held: Vec<GpuPicture>,
+    /// A picture could not be used, which was logged once.
+    warned: bool,
+}
+
+impl GpuPictures {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue, imports: bool) -> Self {
+        let importer = imports.then(|| Nv12Importer::new(device, queue)).and_then(|importer| {
+            importer.map_err(|error| tracing::warn!(%error, "pictures on the GPU cannot be opened; such updates are left out")).ok()
+        });
+        Self { importer, held: Vec::new(), warned: false }
+    }
+
+    fn refuse(&mut self, why: impl std::fmt::Display) -> CompositorError {
+        if !self.warned {
+            self.warned = true;
+            tracing::warn!(%why, "an H.264 picture on the GPU cannot be composed; such updates are left out");
+        }
+        CompositorError::InvalidPicture("GPU picture not opened")
+    }
+
+    /// `picture` for the compositor: planes packed into `planes`, or a GPU picture opened into
+    /// `opened` after its fence wait is staged; the GPU picture is then held.
+    fn picture<'p>(&mut self, picture: &Picture<'_>, planes: &'p mut Planes, opened: &'p mut Option<ImportedNv12>) -> Result<gpu::Picture<'p>, CompositorError> {
+        let gpu_picture = match picture {
+            Picture::Planes(yuv) => return Ok(gpu::Picture::Planes(planes.pack(yuv))),
+            Picture::Gpu(gpu_picture) => *gpu_picture,
+        };
+        let Some(importer) = &mut self.importer else {
+            return Err(self.refuse("this sink does not take pictures on the GPU"));
+        };
+        if gpu_picture.adapter() != importer.adapter() {
+            let why = format!("the picture is on adapter {:?}, the window on {:?}", gpu_picture.adapter(), importer.adapter());
+            return Err(self.refuse(why));
+        }
+        let imported = match importer.import(&gpu_picture.texture()).and_then(|imported| importer.wait_before_next_submit(&gpu_picture.fence()).map(|()| imported)) {
+            Ok(imported) => imported,
+            Err(error) => return Err(self.refuse(error)),
+        };
+        self.held.push(gpu_picture.clone());
+        let imported = opened.insert(imported);
+        Ok(gpu::Picture::Nv12(gpu::Nv12Views { width: gpu_picture.width(), height: gpu_picture.height(), luma: &imported.luma, chroma: &imported.chroma }))
+    }
+}
+
 /// One connection's graphics, composed on the GPU.
 pub struct GpuSink {
     device: wgpu::Device,
+    queue: wgpu::Queue,
     compositor: Compositor,
     output: ComposedOutput,
     /// The output was reset and its new texture not yet published.
@@ -157,19 +229,23 @@ pub struct GpuSink {
     failed: bool,
     main: Planes,
     aux: Planes,
+    gpu: GpuPictures,
 }
 
 impl GpuSink {
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, output: ComposedOutput) -> Self {
+    /// A sink composing on `device`; with `imports`, it takes pictures on the GPU too.
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, output: ComposedOutput, imports: bool) -> Self {
         output.connection_started();
         Self {
             device: device.clone(),
+            queue: queue.clone(),
             compositor: Compositor::new(device, queue),
             output,
             reset_pending: false,
             failed: false,
             main: Planes::default(),
             aux: Planes::default(),
+            gpu: GpuPictures::new(device, queue, imports),
         }
     }
 
@@ -267,17 +343,19 @@ impl GraphicsSink for GpuSink {
         });
     }
 
-    fn avc420(&mut self, surface: u16, picture: YuvPicture<'_>, regions: &[Rect]) {
+    fn avc420(&mut self, surface: u16, picture: Picture<'_>, regions: &[Rect]) {
         self.run("AVC420", |s| {
-            let planes = s.main.pack(&picture);
-            s.compositor.avc420(surface, &gpu::Picture::Planes(planes), &rects(regions))
+            let mut opened = None;
+            let picture = s.gpu.picture(&picture, &mut s.main, &mut opened)?;
+            s.compositor.avc420(surface, &picture, &rects(regions))
         });
     }
 
-    fn avc420_at(&mut self, surface: u16, picture: YuvPicture<'_>, dest: Rect) {
+    fn avc420_at(&mut self, surface: u16, picture: Picture<'_>, dest: Rect) {
         self.run("AVC420", |s| {
-            let planes = s.main.pack(&picture);
-            s.compositor.avc420_at(surface, &gpu::Picture::Planes(planes), rect(dest))
+            let mut opened = None;
+            let picture = s.gpu.picture(&picture, &mut s.main, &mut opened)?;
+            s.compositor.avc420_at(surface, &picture, rect(dest))
         });
     }
 
@@ -289,14 +367,26 @@ impl GraphicsSink for GpuSink {
         let main_regions = main.map(|v| rects(v.regions));
         let aux_regions = aux.map(|v| rects(v.regions));
         self.run("AVC444", |s| {
-            let main = main.zip(main_regions.as_deref()).map(|(v, regions)| gpu::View { picture: gpu::Picture::Planes(s.main.pack(&v.picture)), regions });
-            let aux = aux.zip(aux_regions.as_deref()).map(|(v, regions)| gpu::View { picture: gpu::Picture::Planes(s.aux.pack(&v.picture)), regions });
+            let (mut main_opened, mut aux_opened) = (None, None);
+            let main = match main.zip(main_regions.as_deref()) {
+                Some((v, regions)) => Some(gpu::View { picture: s.gpu.picture(&v.picture, &mut s.main, &mut main_opened)?, regions }),
+                None => None,
+            };
+            let aux = match aux.zip(aux_regions.as_deref()) {
+                Some((v, regions)) => Some(gpu::View { picture: s.gpu.picture(&v.picture, &mut s.aux, &mut aux_opened)?, regions }),
+                None => None,
+            };
             s.compositor.avc444(surface, variant, main, aux)
         });
     }
 
     fn start_frame(&mut self) {
         self.run("start frame", |s| {
+            if s.gpu.importer.is_some() {
+                // Runs the callbacks of finished frames, which release their pictures to the
+                // decoder; submissions do that too, but the window may not have drawn since.
+                let _ = s.device.poll(wgpu::PollType::Poll);
+            }
             s.compositor.start_frame();
             Ok(())
         });
@@ -305,6 +395,12 @@ impl GraphicsSink for GpuSink {
     fn end_frame(&mut self) {
         self.run("end frame", |s| {
             s.compositor.end_frame();
+            // The frame is submitted: its pictures go back once the GPU has finished it (the
+            // callback follows the queue's latest submission, this one or a later one).
+            let held = std::mem::take(&mut s.gpu.held);
+            if !held.is_empty() {
+                s.queue.on_submitted_work_done(move || drop(held));
+            }
             let texture = std::mem::take(&mut s.reset_pending).then(|| s.compositor.output_texture().cloned()).flatten();
             s.output.frame_done(texture);
             Ok(())

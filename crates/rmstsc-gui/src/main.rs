@@ -76,8 +76,9 @@ pub struct Args {
     /// Ask the server for H.264 (as mstsc does). Experimental: the picture has not been checked yet.
     #[arg(long)]
     h264: bool,
-    /// Decode H.264 on the GPU. Experimental: the picture is copied back to memory, which is slower
-    /// than CPU decode for desktop content (measured 2026-12-10).
+    /// Decode H.264 on the GPU. Experimental. With --gpu-compose on Windows the pictures stay on the
+    /// GPU (the window then runs on DirectX 12); otherwise they are copied back to memory, which is
+    /// slower than CPU decode for desktop content (measured 2026-12-10).
     #[arg(long)]
     gpu_decode: bool,
     /// Compose the remote desktop on the GPU: colour conversion and the H.264 merge run in shaders.

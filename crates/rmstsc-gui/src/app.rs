@@ -60,6 +60,13 @@ pub struct Settings {
     pub env_password: Option<Secret>,
 }
 
+impl Settings {
+    /// H.264 pictures should stay on the GPU: decoded there and composed there.
+    pub fn wants_gpu_pictures(&self) -> bool {
+        self.gpu_compose && self.decode == rmstsc_session::H264Decode::Gpu
+    }
+}
+
 /// The egui context and its winit glue.
 struct Egui {
     ctx: egui::Context,
@@ -283,7 +290,7 @@ impl App {
         let composed = s.gpu_compose.then(crate::compose::ComposedOutput::default);
         let graphics = composed.as_ref().zip(self.gpu.as_ref()).map(|(output, gpu)| {
             let (device, queue) = gpu.device_and_queue();
-            crate::compose::sink_factory(device, queue, output.clone())
+            crate::compose::sink_factory(device, queue, output.clone(), gpu.gpu_pictures())
         });
         let composed = composed.filter(|_| graphics.is_some());
         self.composed_shown = crate::compose::Shown::default();
@@ -784,7 +791,7 @@ impl ApplicationHandler<UserEvent> for App {
             .with_resizable(false);
         let started = event_loop.create_window(attributes).map_err(anyhow::Error::from).and_then(|w| {
             let window = Arc::new(w);
-            let gpu = Gpu::new(window.clone())?;
+            let gpu = Gpu::new(window.clone(), self.settings.wants_gpu_pictures())?;
             Ok((window, gpu))
         });
         match started {

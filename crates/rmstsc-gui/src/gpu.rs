@@ -22,30 +22,73 @@ pub struct Gpu {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     renderer: Renderer,
+    /// The adapter on which the device takes H.264 pictures that stay on the GPU, if it does.
+    gpu_pictures: Option<rmstsc_platform::AdapterLuid>,
+}
+
+/// A surface for the window and an adapter that can draw into it, from `backends` (wgpu's
+/// default choice when `None`).
+fn surface_and_adapter(window: Arc<Window>, backends: Option<wgpu::Backends>) -> anyhow::Result<(wgpu::Surface<'static>, wgpu::Adapter)> {
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+    if let Some(backends) = backends {
+        descriptor.backends = backends;
+    }
+    let instance = wgpu::Instance::new(descriptor);
+    let surface = instance.create_surface(window).context("cannot create a surface for the window")?;
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: Some(&surface),
+        force_fallback_adapter: false,
+        ..Default::default()
+    }))
+    .context("no graphics adapter can draw into the window")?;
+    Ok((surface, adapter))
 }
 
 impl Gpu {
-    pub fn new(window: Arc<Window>) -> anyhow::Result<Self> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    /// The window's device. With `gpu_pictures` (Windows: GPU composition and GPU decode), on
+    /// DirectX 12 with NV12 textures, so H.264 pictures can stay on the GPU: only DirectX 12 can
+    /// open the decoder's shared textures here. When that is not possible, one warning, and the
+    /// pictures are copied to memory.
+    pub fn new(window: Arc<Window>, gpu_pictures: bool) -> anyhow::Result<Self> {
         let size = window.inner_size();
-        let surface = instance.create_surface(window).context("cannot create a surface for the window")?;
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: Some(&surface),
-            force_fallback_adapter: false,
-            ..Default::default()
-        }))
-        .context("no graphics adapter can draw into the window")?;
+        let dx12 = cfg!(windows) && gpu_pictures;
+        let (surface, adapter) = if dx12 {
+            match surface_and_adapter(window.clone(), Some(wgpu::Backends::DX12)) {
+                Ok(found) => found,
+                Err(error) => {
+                    tracing::warn!(error = %format!("{error:#}"), "no DirectX 12 adapter for the window; H.264 pictures decoded on the GPU are copied to memory");
+                    surface_and_adapter(window, None)?
+                }
+            }
+        } else {
+            surface_and_adapter(window, None)?
+        };
         let info = adapter.get_info();
         tracing::info!(adapter = %info.name, backend = ?info.backend, "graphics adapter");
+        let nv12 = wgpu::Features::TEXTURE_FORMAT_NV12;
+        let with_nv12 = dx12 && info.backend == wgpu::Backend::Dx12 && adapter.features().contains(nv12);
+        if dx12 && info.backend == wgpu::Backend::Dx12 && !with_nv12 {
+            tracing::warn!("the DirectX 12 adapter has no NV12 textures; H.264 pictures decoded on the GPU are copied to memory");
+        }
         // The adapter's texture size, not WebGPU's default of 8192: a composed desktop (and the
         // desktop texture) may be larger than that.
         let descriptor = wgpu::DeviceDescriptor {
             required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+            required_features: if with_nv12 { nv12 } else { wgpu::Features::empty() },
             ..Default::default()
         };
         let (device, queue) =
             pollster::block_on(adapter.request_device(&descriptor)).context("cannot open the graphics device")?;
+        let gpu_pictures = with_nv12
+            .then(|| rmstsc_platform::Nv12Importer::new(&device, &queue))
+            .and_then(|importer| match importer {
+                Ok(importer) => Some(importer.adapter()),
+                Err(error) => {
+                    tracing::warn!(%error, "pictures on the GPU cannot be opened; H.264 pictures decoded on the GPU are copied to memory");
+                    None
+                }
+            });
         device.set_device_lost_callback(|reason, message| {
             tracing::error!(?reason, %message, "the graphics device was lost; the window can no longer draw");
         });
@@ -67,7 +110,12 @@ impl Gpu {
         );
         let renderer = Renderer::new(&device, config.format);
         let egui = egui_wgpu::Renderer::new(&device, config.format, egui_wgpu::RendererOptions::default());
-        Ok(Self { egui, surface, device, queue, config, renderer })
+        Ok(Self { egui, surface, device, queue, config, renderer, gpu_pictures })
+    }
+
+    /// The adapter on which H.264 pictures can stay on the GPU, when they can.
+    pub fn gpu_pictures(&self) -> Option<rmstsc_platform::AdapterLuid> {
+        self.gpu_pictures
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {

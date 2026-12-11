@@ -6,7 +6,8 @@
 //! `ironrdp_egfx::client` (`Avc420Update`, `Avc444Update`, `AlphaUpdate`) and are restated on
 //! [`GraphicsSink`]. What the sink cannot take as it comes (RGBA pictures from a decoder without
 //! YUV output, pixel data shorter than its rectangle) is put into that shape here, the way
-//! IronRDP's CPU compositor would paint it.
+//! IronRDP's CPU compositor would paint it. A picture the decoder kept on the GPU (Windows: the
+//! Media Foundation decoder's `SharedNv12Picture`) becomes a plain-data [`GpuPicture`].
 
 use std::borrow::Cow;
 use std::time::{Duration, Instant};
@@ -14,19 +15,85 @@ use std::time::{Duration, Instant};
 use ironrdp_client::config::{
     AlphaUpdate, Avc420Update, Avc444Layout, Avc444Update, BitmapUpdate, CacheToSurfacePdu, CapabilitySet, DecodedFrame,
     DecodedPicture, EvictCacheEntryPdu, ExclusiveRectangle, GfxPdu, GraphicsPipelineHandler, H264View,
-    MapSurfaceToScaledOutputPdu, MapSurfaceToScaledWindowPdu, MapSurfaceToWindowPdu, SolidFillPdu, Surface,
+    MapSurfaceToScaledOutputPdu, MapSurfaceToScaledWindowPdu, MapSurfaceToWindowPdu, OpaquePicture, SolidFillPdu, Surface,
     SurfaceToCachePdu, SurfaceToSurfacePdu, Timestamp,
 };
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::graphics::{Avc444Variant, Avc444View, Color, GraphicsSink, Point, Rect, YuvPicture};
+use crate::graphics::{Avc444Variant, Avc444View, Color, GpuPicture, GraphicsSink, Picture, Point, Rect, YuvPicture};
 
 /// One graphics frame the sink completed, for the session's frame notifications and statistics.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct GraphicsFrame {
     /// Time spent in the sink's methods for this frame, `end_frame` included: the composition's
     /// cost on the session thread.
     pub compose: Duration,
+    /// H.264 pictures the sink got on the GPU in this frame.
+    pub gpu_pictures: u32,
+    /// H.264 pictures the sink got as planes in memory in this frame.
+    pub plane_pictures: u32,
+}
+
+/// A decoder's GPU picture as plain data, or `None` for a kind of picture this session does not
+/// know.
+fn gpu_picture(picture: &OpaquePicture) -> Option<GpuPicture> {
+    #[cfg(windows)]
+    if let Some(shared) = picture.downcast_ref::<ironrdp_client::h264::SharedNv12Picture>() {
+        return shared_picture(shared);
+    }
+    let _ = picture;
+    None
+}
+
+/// The Media Foundation decoder's shared texture. The handles' values stay valid while the
+/// `GpuPicture` holds the decoder's picture.
+#[cfg(windows)]
+fn shared_picture(shared: &ironrdp_client::h264::SharedNv12Picture) -> Option<GpuPicture> {
+    use std::os::windows::io::AsRawHandle as _;
+
+    use crate::graphics::{AdapterLuid, SharedFenceValue, SharedNv12Texture};
+
+    let texture = SharedNv12Texture {
+        handle: shared.texture_handle().as_raw_handle().addr(),
+        id: shared.texture_id(),
+        width: shared.width(),
+        height: shared.height(),
+    };
+    let fence = SharedFenceValue { handle: shared.fence_handle().as_raw_handle().addr(), id: shared.fence_id(), value: shared.fence_value() };
+    let luid = shared.adapter_luid();
+    GpuPicture::new(texture, fence, AdapterLuid { low_part: luid.low_part, high_part: luid.high_part }, shared.clone())
+}
+
+/// A decoded picture the adapter passes on: planes borrowed from IronRDP, or a GPU picture made
+/// here.
+enum Passed<'a> {
+    Planes(YuvPicture<'a>),
+    Gpu(GpuPicture),
+}
+
+impl Passed<'_> {
+    fn picture(&self) -> Picture<'_> {
+        match self {
+            Passed::Planes(planes) => Picture::Planes(*planes),
+            Passed::Gpu(gpu) => Picture::Gpu(gpu),
+        }
+    }
+}
+
+/// Why a decoded picture is not passed on.
+enum NotPassed {
+    /// A GPU picture of a kind this session does not know.
+    UnknownGpuPicture,
+    /// RGBA, which AVC444 cannot use.
+    NotYuv,
+}
+
+fn passed(picture: &DecodedPicture) -> Result<Passed<'_>, NotPassed> {
+    match picture {
+        DecodedPicture::Yuv420(frame) => Ok(Passed::Planes(YuvPicture::new(frame))),
+        DecodedPicture::Opaque(opaque) => gpu_picture(opaque).map(Passed::Gpu).ok_or(NotPassed::UnknownGpuPicture),
+        _ => Err(NotPassed::NotYuv),
+    }
 }
 
 fn rect(r: &ExclusiveRectangle) -> Rect {
@@ -94,22 +161,30 @@ pub(crate) struct SinkAdapter {
     frames: Option<UnboundedSender<GraphicsFrame>>,
     /// Surface sizes, for the pictures clipped here.
     surfaces: std::collections::BTreeMap<u16, (u16, u16)>,
-    /// Time spent in the sink since the last completed frame.
-    compose: Duration,
-    /// An opaque (GPU) picture was reported once already.
+    /// Time spent in the sink and pictures passed since the last completed frame.
+    frame: GraphicsFrame,
+    /// An opaque (GPU) picture of an unknown kind was reported once already.
     warned_opaque: bool,
 }
 
 impl SinkAdapter {
     pub(crate) fn new(sink: Box<dyn GraphicsSink>, frames: Option<UnboundedSender<GraphicsFrame>>) -> Self {
-        Self { sink, frames, surfaces: std::collections::BTreeMap::new(), compose: Duration::ZERO, warned_opaque: false }
+        Self { sink, frames, surfaces: std::collections::BTreeMap::new(), frame: GraphicsFrame::default(), warned_opaque: false }
     }
 
     /// Calls the sink and adds the time it took to the frame's composition time.
     fn timed(&mut self, call: impl FnOnce(&mut dyn GraphicsSink)) {
         let started = Instant::now();
         call(self.sink.as_mut());
-        self.compose += started.elapsed();
+        self.frame.compose += started.elapsed();
+    }
+
+    /// Counts a picture passed to the sink.
+    fn count(&mut self, picture: &Passed<'_>) {
+        match picture {
+            Passed::Planes(_) => self.frame.plane_pictures += 1,
+            Passed::Gpu(_) => self.frame.gpu_pictures += 1,
+        }
     }
 
     fn surface_size(&self, surface: u16) -> Option<(u16, u16)> {
@@ -134,7 +209,7 @@ impl SinkAdapter {
     fn skip_opaque(&mut self) {
         if !self.warned_opaque {
             self.warned_opaque = true;
-            tracing::warn!("the H.264 decoder returned a GPU picture, which GPU composition cannot take yet; such updates are skipped");
+            tracing::warn!("the H.264 decoder returned a GPU picture of a kind this client does not know; such updates are skipped");
         }
     }
 
@@ -261,22 +336,21 @@ impl GraphicsPipelineHandler for SinkAdapter {
     fn on_avc420_picture(&mut self, update: &Avc420Update<'_>) {
         let surface = update.surface_id;
         let view = &update.view;
-        match view.picture {
-            DecodedPicture::Yuv420(frame) => {
-                let picture = YuvPicture::new(frame);
-                if view.region_rectangles.is_empty() {
-                    let dest = rect(update.destination_rectangle);
-                    self.timed(|sink| sink.avc420_at(surface, picture, dest));
-                } else {
-                    let regions = rects(view.region_rectangles);
-                    self.timed(|sink| sink.avc420(surface, picture, &regions));
-                }
+        let picture = match (view.picture, passed(view.picture)) {
+            (_, Ok(picture)) => picture,
+            (DecodedPicture::Rgba(frame), _) => {
+                return self.avc420_rgba(surface, update.destination_rectangle, view.region_rectangles, frame);
             }
-            DecodedPicture::Rgba(frame) => {
-                self.avc420_rgba(surface, update.destination_rectangle, view.region_rectangles, frame);
-            }
-            DecodedPicture::Opaque(_) => self.skip_opaque(),
-            _ => tracing::debug!(surface, "AVC420 picture of an unknown kind; skipped"),
+            (_, Err(NotPassed::UnknownGpuPicture)) => return self.skip_opaque(),
+            (_, Err(NotPassed::NotYuv)) => return tracing::debug!(surface, "AVC420 picture of an unknown kind; skipped"),
+        };
+        self.count(&picture);
+        if view.region_rectangles.is_empty() {
+            let dest = rect(update.destination_rectangle);
+            self.timed(|sink| sink.avc420_at(surface, picture.picture(), dest));
+        } else {
+            let regions = rects(view.region_rectangles);
+            self.timed(|sink| sink.avc420(surface, picture.picture(), &regions));
         }
     }
 
@@ -291,17 +365,20 @@ impl GraphicsPipelineHandler for SinkAdapter {
                 return;
             }
         };
-        // Both views must be YUV planes: the merge works on the planes.
-        let (main, aux) = match (view_planes(update.main.as_ref()), view_planes(update.auxiliary.as_ref())) {
+        // Both views must be YUV pictures, planes or on the GPU: the merge works on the planes.
+        let (main, aux) = match (view_picture(update.main.as_ref()), view_picture(update.auxiliary.as_ref())) {
             (Ok(main), Ok(aux)) => (main, aux),
-            (Err(ViewError::Opaque), _) | (_, Err(ViewError::Opaque)) => return self.skip_opaque(),
+            (Err(NotPassed::UnknownGpuPicture), _) | (_, Err(NotPassed::UnknownGpuPicture)) => return self.skip_opaque(),
             _ => {
                 tracing::debug!(surface, "AVC444 view without YUV planes; skipped");
                 return;
             }
         };
-        let main = main.as_ref().map(|(picture, regions)| Avc444View { picture: *picture, regions });
-        let aux = aux.as_ref().map(|(picture, regions)| Avc444View { picture: *picture, regions });
+        for (picture, _) in main.iter().chain(&aux) {
+            self.count(picture);
+        }
+        let main = main.as_ref().map(|(picture, regions)| Avc444View { picture: picture.picture(), regions });
+        let aux = aux.as_ref().map(|(picture, regions)| Avc444View { picture: picture.picture(), regions });
         self.timed(|sink| sink.avc444(surface, variant, main, aux));
     }
 
@@ -311,7 +388,7 @@ impl GraphicsPipelineHandler for SinkAdapter {
 
     fn on_frame_complete(&mut self, _frame_id: u32) {
         self.timed(|sink| sink.end_frame());
-        let frame = GraphicsFrame { compose: std::mem::take(&mut self.compose) };
+        let frame = std::mem::take(&mut self.frame);
         if let Some(frames) = &self.frames {
             // The session loop may have ended; the frame then has nobody to tell.
             let _ = frames.send(frame);
@@ -328,19 +405,10 @@ impl GraphicsPipelineHandler for SinkAdapter {
     }
 }
 
-enum ViewError {
-    Opaque,
-    NotYuv,
-}
-
-/// An AVC444 view's planes and regions, if it is present.
-fn view_planes<'a>(view: Option<&H264View<'a>>) -> Result<Option<(YuvPicture<'a>, Vec<Rect>)>, ViewError> {
+/// An AVC444 view's picture and regions, if it is present.
+fn view_picture<'a>(view: Option<&H264View<'a>>) -> Result<Option<(Passed<'a>, Vec<Rect>)>, NotPassed> {
     let Some(view) = view else { return Ok(None) };
-    match view.picture {
-        DecodedPicture::Yuv420(frame) => Ok(Some((YuvPicture::new(frame), rects(view.region_rectangles)))),
-        DecodedPicture::Opaque(_) => Err(ViewError::Opaque),
-        _ => Err(ViewError::NotYuv),
-    }
+    Ok(Some((passed(view.picture)?, rects(view.region_rectangles))))
 }
 
 fn pdu_name(pdu: &GfxPdu) -> &'static str {
@@ -385,12 +453,19 @@ mod tests {
     // -----------------------------------------------------------------------------------------
     // Recording sink
 
-    /// A picture as far as a test can tell: size and first luma sample.
+    /// A picture as far as a test can tell: planes by size and first luma sample, a GPU picture by
+    /// its plain data.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    struct Pic(u16, u16, u8);
+    enum Pic {
+        Yuv(u16, u16, u8),
+        Gpu(u16, u16, crate::graphics::SharedNv12Texture, crate::graphics::SharedFenceValue, crate::graphics::AdapterLuid),
+    }
 
-    fn pic(p: &YuvPicture<'_>) -> Pic {
-        Pic(p.width(), p.height(), p.luma_row(0).unwrap()[0])
+    fn pic(p: &Picture<'_>) -> Pic {
+        match p {
+            Picture::Planes(p) => Pic::Yuv(p.width(), p.height(), p.luma_row(0).unwrap()[0]),
+            Picture::Gpu(p) => Pic::Gpu(p.width(), p.height(), p.texture(), p.fence(), p.adapter()),
+        }
     }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -475,10 +550,10 @@ mod tests {
         fn evict(&mut self, slot: u16) {
             self.push(Call::Evict(slot));
         }
-        fn avc420(&mut self, surface: u16, picture: YuvPicture<'_>, regions: &[Rect]) {
+        fn avc420(&mut self, surface: u16, picture: Picture<'_>, regions: &[Rect]) {
             self.push(Call::Avc420(surface, pic(&picture), regions.to_vec()));
         }
-        fn avc420_at(&mut self, surface: u16, picture: YuvPicture<'_>, dest: Rect) {
+        fn avc420_at(&mut self, surface: u16, picture: Picture<'_>, dest: Rect) {
             self.push(Call::Avc420At(surface, pic(&picture), dest));
         }
         fn avc444(&mut self, surface: u16, variant: Avc444Variant, main: Option<Avc444View<'_>>, aux: Option<Avc444View<'_>>) {
@@ -726,8 +801,8 @@ mod tests {
             recording.take(),
             vec![
                 Call::Start,
-                Call::Avc420(SURFACE, Pic(PICTURE_W, PICTURE_H, 41), vec![rr(2, 2, 10, 6), rr(30, 20, 50, 40)]),
-                Call::Avc420At(SURFACE, Pic(PICTURE_W, PICTURE_H, 42), rr(8, 4, 24, 20)),
+                Call::Avc420(SURFACE, Pic::Yuv(PICTURE_W, PICTURE_H, 41), vec![rr(2, 2, 10, 6), rr(30, 20, 50, 40)]),
+                Call::Avc420At(SURFACE, Pic::Yuv(PICTURE_W, PICTURE_H, 42), rr(8, 4, 24, 20)),
                 Call::End,
             ]
         );
@@ -749,7 +824,7 @@ mod tests {
                 avc444(Codec1Type::Avc444v2, Encoding::CHROMA, (&aux, 53), None),
             ],
         );
-        let p = |tag| Pic(PICTURE_W, PICTURE_H, tag);
+        let p = |tag| Pic::Yuv(PICTURE_W, PICTURE_H, tag);
         let main_rects = vec![rr(0, 0, 16, 16)];
         let aux_rects = vec![rr(8, 8, 40, 30), rr(0, 0, 2, 2)];
         assert_eq!(
@@ -829,7 +904,7 @@ mod tests {
     }
 
     #[test]
-    fn gpu_pictures_are_skipped_and_the_frame_still_completes() {
+    fn gpu_pictures_of_an_unknown_kind_are_skipped_and_the_frame_still_completes() {
         let (mut client, recording, mut rx, _) = pipeline(Some(Box::new(GpuDecoder)));
         let main = [r(0, 0, 16, 16)];
         send(
@@ -837,7 +912,29 @@ mod tests {
             &[start(1), avc420(r(0, 0, 16, 16), &main, 1), avc444(Codec1Type::Avc444v2, Encoding::LUMA, (&main, 2), None), end(1)],
         );
         assert_eq!(recording.take(), vec![Call::Start, Call::End]);
-        assert!(rx.try_recv().is_ok());
+        let frame = rx.try_recv().unwrap();
+        assert_eq!((frame.gpu_pictures, frame.plane_pictures), (0, 0), "nothing reached the sink");
+    }
+
+    #[test]
+    fn each_frame_counts_the_pictures_passed_as_planes() {
+        let (mut client, _recording, mut rx, _) = pipeline(Some(Box::new(YuvDecoder)));
+        let main = [r(0, 0, 16, 16)];
+        send(
+            &mut client,
+            &[
+                start(1),
+                avc420(r(0, 0, 16, 16), &main, 1),
+                avc444(Codec1Type::Avc444v2, Encoding::LUMA_AND_CHROMA, (&main, 2), Some((&main, 3))),
+                end(1),
+                start(2),
+                end(2),
+            ],
+        );
+        let first = rx.try_recv().unwrap();
+        assert_eq!((first.gpu_pictures, first.plane_pictures), (0, 3));
+        let second = rx.try_recv().unwrap();
+        assert_eq!((second.gpu_pictures, second.plane_pictures), (0, 0), "counts start over each frame");
     }
 
     #[test]
@@ -906,5 +1003,186 @@ mod tests {
         // Enough data is passed on untouched.
         let data = [1u8; 16];
         assert!(matches!(fit_rgba(rr(0, 0, 2, 2), surface, &data), Some((_, Cow::Borrowed(_)))));
+    }
+
+    /// The Media Foundation decoder's shared pictures, made from handles of this test: what the
+    /// sink gets is their plain data, and it keeps the decoder's picture alive.
+    #[cfg(windows)]
+    mod shared {
+        use std::os::windows::io::OwnedHandle;
+
+        use ironrdp_client::h264::{AdapterLuid as DecoderLuid, SharedNv12Picture};
+
+        use super::*;
+        use crate::graphics::{AdapterLuid, SharedFenceValue, SharedNv12Texture};
+
+        fn handle() -> OwnedHandle {
+            OwnedHandle::from(std::fs::File::open(std::env::current_exe().unwrap()).unwrap())
+        }
+
+        /// Shared pictures from a pool of two textures, alternating, or planes on every
+        /// `planes_every`-th call (as when every shared texture is in use).
+        struct SharedDecoder {
+            calls: u64,
+            planes_every: Option<u64>,
+        }
+
+        impl SharedDecoder {
+            fn new(planes_every: Option<u64>) -> Self {
+                Self { calls: 0, planes_every }
+            }
+        }
+
+        impl H264Decoder for SharedDecoder {
+            fn decode(&mut self, _data: &[u8]) -> DecoderResult<DecodedFrame> {
+                Err(DecoderError::msg("GPU pictures only"))
+            }
+            fn decode_yuv420(&mut self, data: &[u8]) -> DecoderResult<Yuv420Frame> {
+                tagged(data)
+            }
+            fn supports_yuv420(&self) -> bool {
+                true
+            }
+            fn decode_picture(&mut self, data: &[u8]) -> DecoderResult<DecodedPicture> {
+                self.calls += 1;
+                if self.planes_every.is_some_and(|n| self.calls.is_multiple_of(n)) {
+                    return tagged(data).map(DecodedPicture::Yuv420);
+                }
+                let (texture, fence) = (handle(), handle());
+                let luid = DecoderLuid { low_part: 0xABCD, high_part: -1 };
+                let picture = SharedNv12Picture::from_parts(texture, 100 + self.calls % 2, fence, 7, self.calls, u32::from(PICTURE_W), u32::from(PICTURE_H), luid);
+                Ok(OpaquePicture::new(Box::new(picture), u32::from(PICTURE_W), u32::from(PICTURE_H)).into())
+            }
+            fn supports_opaque_pictures(&self) -> bool {
+                true
+            }
+        }
+
+        fn gpu(texture: (u64, usize), fence: (u64, usize, u64)) -> Pic {
+            Pic::Gpu(
+                PICTURE_W,
+                PICTURE_H,
+                SharedNv12Texture { handle: texture.1, id: texture.0, width: u32::from(PICTURE_W), height: u32::from(PICTURE_H) },
+                SharedFenceValue { handle: fence.1, id: fence.0, value: fence.2 },
+                AdapterLuid { low_part: 0xABCD, high_part: -1 },
+            )
+        }
+
+        /// Records what reaches it and keeps every GPU picture, as a sink waiting for its GPU does.
+        #[derive(Clone, Default)]
+        struct Keeping(Recording, Arc<Mutex<Vec<crate::graphics::GpuPicture>>>);
+
+        impl Keeping {
+            fn keep(&self, picture: &Picture<'_>) {
+                if let Picture::Gpu(p) = picture {
+                    self.1.lock().unwrap().push((*p).clone());
+                }
+            }
+        }
+
+        impl GraphicsSink for Keeping {
+            fn reset(&mut self, w: u16, h: u16) { self.0.reset(w, h) }
+            fn restart(&mut self) { self.0.restart() }
+            fn create_surface(&mut self, s: u16, w: u16, h: u16) { self.0.create_surface(s, w, h) }
+            fn delete_surface(&mut self, s: u16) { self.0.delete_surface(s) }
+            fn map_surface(&mut self, s: u16, x: u32, y: u32) { self.0.map_surface(s, x, y) }
+            fn map_surface_scaled(&mut self, s: u16, x: u32, y: u32, w: u32, h: u32) { self.0.map_surface_scaled(s, x, y, w, h) }
+            fn upload_rgba(&mut self, s: u16, d: Rect, rgba: &[u8]) { self.0.upload_rgba(s, d, rgba) }
+            fn invalidate(&mut self, s: u16, r: Rect) { self.0.invalidate(s, r) }
+            fn write_alpha(&mut self, s: u16, d: Rect, a: &[u8]) { self.0.write_alpha(s, d, a) }
+            fn solid_fill(&mut self, s: u16, c: Color, r: &[Rect]) { self.0.solid_fill(s, c, r) }
+            fn surface_to_surface(&mut self, s: u16, r: Rect, d: u16, p: &[Point]) { self.0.surface_to_surface(s, r, d, p) }
+            fn surface_to_cache(&mut self, s: u16, r: Rect, slot: u16) { self.0.surface_to_cache(s, r, slot) }
+            fn cache_to_surface(&mut self, slot: u16, s: u16, p: &[Point]) { self.0.cache_to_surface(slot, s, p) }
+            fn evict(&mut self, slot: u16) { self.0.evict(slot) }
+            fn avc420(&mut self, s: u16, p: Picture<'_>, r: &[Rect]) {
+                self.keep(&p);
+                self.0.avc420(s, p, r)
+            }
+            fn avc420_at(&mut self, s: u16, p: Picture<'_>, d: Rect) {
+                self.keep(&p);
+                self.0.avc420_at(s, p, d)
+            }
+            fn avc444(&mut self, s: u16, v: Avc444Variant, main: Option<Avc444View<'_>>, aux: Option<Avc444View<'_>>) {
+                main.iter().chain(&aux).for_each(|view| self.keep(&view.picture));
+                self.0.avc444(s, v, main, aux)
+            }
+            fn start_frame(&mut self) { self.0.start_frame() }
+            fn end_frame(&mut self) { self.0.end_frame() }
+        }
+
+        fn shared_pipeline(decoder: SharedDecoder) -> (GraphicsPipelineClient, Keeping, mpsc::UnboundedReceiver<GraphicsFrame>) {
+            let sink = Keeping::default();
+            let (tx, rx) = mpsc::unbounded_channel();
+            let adapter = SinkAdapter::new(Box::new(sink.clone()), Some(tx));
+            let mut client = GraphicsPipelineClient::new(Box::new(adapter), Some(Box::new(decoder))).with_external_composition();
+            client.start(0).unwrap();
+            send(
+                &mut client,
+                &[
+                    confirm(),
+                    reset(64, 48),
+                    create(SURFACE, SURFACE_W, SURFACE_H),
+                    GfxPdu::MapSurfaceToOutput(MapSurfaceToOutputPdu { surface_id: SURFACE, output_origin_x: 0, output_origin_y: 0 }),
+                ],
+            );
+            sink.0.take();
+            (client, sink, rx)
+        }
+
+        #[test]
+        fn shared_pictures_reach_the_sink_as_their_plain_data() {
+            let (mut client, sink, mut rx) = shared_pipeline(SharedDecoder::new(None));
+            let main = [r(0, 0, 16, 16)];
+            let aux = [r(8, 8, 40, 30)];
+            send(
+                &mut client,
+                &[
+                    start(1),
+                    avc420(r(0, 0, 16, 16), &main, 1),
+                    avc420(r(2, 2, 18, 18), &[], 2),
+                    avc444(Codec1Type::Avc444v2, Encoding::LUMA_AND_CHROMA, (&main, 3), Some((&aux, 4))),
+                    end(1),
+                ],
+            );
+            let calls = sink.0.take();
+            let kept = sink.1.lock().unwrap().clone();
+            assert_eq!(kept.len(), 4, "four pictures, each kept");
+            let seen: Vec<Pic> = kept.iter().map(|p| pic(&Picture::Gpu(p))).collect();
+            // Texture ids alternate between the pool's two; the fence value counts the pictures.
+            let ids = [(101, 1), (100, 2), (101, 3), (100, 4)];
+            for (index, ((texture_id, value), seen)) in ids.into_iter().zip(&seen).enumerate() {
+                let Pic::Gpu(_, _, texture, fence, _) = *seen else { panic!("{seen:?}") };
+                assert_eq!(*seen, gpu((texture_id, texture.handle), (7, fence.handle, value)), "picture {index}");
+                assert_ne!(texture.handle, 0);
+            }
+            assert_eq!(
+                calls,
+                vec![
+                    Call::Start,
+                    Call::Avc420(SURFACE, seen[0], vec![rr(0, 0, 16, 16)]),
+                    Call::Avc420At(SURFACE, seen[1], rr(2, 2, 18, 18)),
+                    Call::Avc444(SURFACE, Avc444Variant::V2, Some((seen[2], vec![rr(0, 0, 16, 16)])), Some((seen[3], vec![rr(8, 8, 40, 30)]))),
+                    Call::End,
+                ]
+            );
+            let frame = rx.try_recv().unwrap();
+            assert_eq!((frame.gpu_pictures, frame.plane_pictures), (4, 0));
+        }
+
+        /// With every shared texture in use the decoder gives planes, also for just one view of
+        /// an AVC444 update; the sink gets both kinds as they come.
+        #[test]
+        fn views_may_mix_gpu_pictures_and_planes() {
+            let (mut client, sink, mut rx) = shared_pipeline(SharedDecoder::new(Some(2)));
+            let main = [r(0, 0, 16, 16)];
+            send(&mut client, &[start(1), avc444(Codec1Type::Avc444, Encoding::LUMA_AND_CHROMA, (&main, 3), Some((&main, 4))), end(1)]);
+            let calls = sink.0.take();
+            let Call::Avc444(_, Avc444Variant::V1, Some((main_seen, _)), Some((aux_seen, _))) = calls[1] else { panic!("{calls:?}") };
+            assert!(matches!(main_seen, Pic::Gpu(..)), "{main_seen:?}");
+            assert_eq!(aux_seen, Pic::Yuv(PICTURE_W, PICTURE_H, 4));
+            let frame = rx.try_recv().unwrap();
+            assert_eq!((frame.gpu_pictures, frame.plane_pictures), (1, 1));
+        }
     }
 }

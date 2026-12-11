@@ -11,6 +11,8 @@ zeroize = "1"
 ironrdp-cliprdr.workspace = true
 # winit's key codes are the interface for captured system keys.
 winit.workspace = true
+# Shared GPU pictures are opened as wgpu textures (DirectX 12 on Windows).
+wgpu.workspace = true
 # Socket options for noticing a dead link; `all` adds the keepalive and timeout options.
 socket2 = { version = "=0.6.5", features = ["all"] }
 
@@ -33,16 +35,23 @@ windows = { workspace = true, features = [
     "Win32_System_Threading",
     "Win32_Networking_WinSock",
     "Win32_System_IO",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi_Common",
 ] }
 
 [target.'cfg(windows)'.dev-dependencies]
-# Tests inject a key with SendInput to check the hook.
+# Tests inject a key with SendInput to check the hook, and make shared NV12 pictures with Direct3D 11.
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_System_Threading",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_Security",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
 ] }
+pollster = "0.4"
 
 # This crate does not inherit the workspace lints, because a crate that inherits them cannot
 # override one of them, and the workspace forbids `unsafe`. It is the one exception (see CLAUDE.md):

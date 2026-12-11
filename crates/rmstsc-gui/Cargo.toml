@@ -43,3 +43,7 @@ ironrdp-egfx.workspace = true
 ironrdp-dvc.workspace = true
 ironrdp-graphics.workspace = true
 ironrdp-pdu.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+# Real H.264 pictures that stay on the GPU, from the Windows decoder, and its test streams.
+ironrdp-egfx-native = { workspace = true, features = ["test-support"] }

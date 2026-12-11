@@ -90,6 +90,10 @@ pub struct SessionFrames {
     /// Graphics frames a graphics sink completed (`Target::graphics`); their pixels are not in
     /// `updates`.
     pub graphics_frames: u64,
+    /// Of those, frames with H.264 pictures the sink got on the GPU, and frames with pictures it
+    /// got as planes in memory (a frame can have both).
+    pub gpu_picture_frames: u64,
+    pub plane_picture_frames: u64,
     /// Time spent in the graphics sink per completed frame, on the session thread.
     pub compose: Timing,
     /// `FrameReady` notifications the engine could not deliver to the supervisor.

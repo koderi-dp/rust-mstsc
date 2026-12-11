@@ -181,23 +181,32 @@ pub struct Target {
 /// read-back took 12.0 ms per frame, CPU decode 6.3 ms (2880 x 1800, measured 2026-12-10).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum H264Decode {
-    /// On the GPU when it can decode H.264, otherwise on the CPU. Experimental: the picture is
-    /// copied back to memory.
+    /// On the GPU when it can decode H.264, otherwise on the CPU. Experimental. The picture is
+    /// copied back to memory, unless the graphics sink takes pictures on the GPU
+    /// ([`GraphicsSinkFactory::with_gpu_pictures`]); then it stays there, on the sink's adapter.
     Gpu,
     /// On the CPU.
     #[default]
     Cpu,
 }
 
-/// The settings of the Windows decoder (Media Foundation) for `decode`.
+/// The settings of the Windows decoder (Media Foundation) for the target: on the GPU with
+/// `Gpu`, and then with pictures that stay on the GPU when a graphics sink takes them, on the
+/// sink's adapter. Otherwise pictures are copied to memory.
 #[cfg(windows)]
-fn media_foundation_options(decode: H264Decode) -> ironrdp_client::h264::MediaFoundationOptions {
-    use ironrdp_client::h264::{HardwareDecode, MediaFoundationOptions};
-    let hardware = match decode {
-        H264Decode::Gpu => HardwareDecode::Auto,
-        H264Decode::Cpu => HardwareDecode::Off,
-    };
-    MediaFoundationOptions { hardware }
+fn media_foundation_options(target: &Target) -> ironrdp_client::h264::MediaFoundationOptions {
+    use ironrdp_client::h264::{AdapterLuid, HardwareDecode, MediaFoundationOptions, PictureOutput};
+    match target.decode {
+        H264Decode::Cpu => MediaFoundationOptions::default(),
+        H264Decode::Gpu => match target.graphics.as_ref().and_then(GraphicsSinkFactory::gpu_pictures) {
+            None => MediaFoundationOptions { hardware: HardwareDecode::Auto, ..Default::default() },
+            Some(luid) => MediaFoundationOptions {
+                hardware: HardwareDecode::Auto,
+                output: PictureOutput::SharedTexture,
+                adapter: Some(AdapterLuid { low_part: luid.low_part, high_part: luid.high_part }),
+            },
+        },
+    }
 }
 
 /// The highest RDP-UDP protocol version offered when the UDP side channel is on.
@@ -337,7 +346,7 @@ impl IronRdpEngine {
         // On the GPU, Media Foundation falls back to the CPU by itself when the GPU cannot decode.
         #[cfg(windows)]
         {
-            let decoder = ironrdp_client::h264::H264DecoderFactory::media_foundation_with(media_foundation_options(target.decode));
+            let decoder = ironrdp_client::h264::H264DecoderFactory::media_foundation_with(media_foundation_options(target));
             builder = builder.with_h264_decoder(Some(decoder));
         }
         if let Some(domain) = &target.domain {
@@ -657,6 +666,8 @@ fn record_frames(frames: &mut EverySecond<SessionFrames>, now: std::time::Instan
             apply_us_total = summary.apply.total_us(),
             apply_us_max = summary.apply.max_us(),
             graphics_frames = summary.graphics_frames,
+            gpu_picture_frames = summary.gpu_picture_frames,
+            plane_picture_frames = summary.plane_picture_frames,
             compose_us_total = summary.compose.total_us(),
             compose_us_max = summary.compose.max_us(),
             frame_ready_dropped = summary.frame_ready_dropped,
@@ -680,6 +691,8 @@ fn record_update(frames: &mut EverySecond<SessionFrames>, now: std::time::Instan
 fn record_graphics_frame(frames: &mut EverySecond<SessionFrames>, now: std::time::Instant, frame: GraphicsFrame, delivered: bool) {
     record_frames(frames, now, |s| {
         s.graphics_frames += 1;
+        s.gpu_picture_frames += u64::from(frame.gpu_pictures > 0);
+        s.plane_picture_frames += u64::from(frame.plane_pictures > 0);
         s.compose.add(frame.compose);
         s.frame_ready_dropped += u64::from(!delivered);
     });
@@ -1066,8 +1079,8 @@ mod tests {
         fn surface_to_cache(&mut self, _: u16, _: crate::graphics::Rect, _: u16) {}
         fn cache_to_surface(&mut self, _: u16, _: u16, _: &[crate::graphics::Point]) {}
         fn evict(&mut self, _: u16) {}
-        fn avc420(&mut self, _: u16, _: crate::graphics::YuvPicture<'_>, _: &[crate::graphics::Rect]) {}
-        fn avc420_at(&mut self, _: u16, _: crate::graphics::YuvPicture<'_>, _: crate::graphics::Rect) {}
+        fn avc420(&mut self, _: u16, _: crate::graphics::Picture<'_>, _: &[crate::graphics::Rect]) {}
+        fn avc420_at(&mut self, _: u16, _: crate::graphics::Picture<'_>, _: crate::graphics::Rect) {}
         fn avc444(&mut self, _: u16, _: crate::graphics::Avc444Variant, _: Option<crate::graphics::Avc444View<'_>>, _: Option<crate::graphics::Avc444View<'_>>) {}
         fn start_frame(&mut self) {}
         fn end_frame(&mut self) {}
@@ -1092,8 +1105,53 @@ mod tests {
     #[cfg(windows)]
     #[test] fn gpu_decode_asks_media_foundation_for_hardware_and_cpu_decode_does_not() {
         use ironrdp_client::h264::{HardwareDecode, MediaFoundationOptions};
-        assert_eq!(media_foundation_options(H264Decode::Gpu), MediaFoundationOptions { hardware: HardwareDecode::Auto });
-        assert_eq!(media_foundation_options(H264Decode::Cpu), MediaFoundationOptions { hardware: HardwareDecode::Off });
+        let with = |decode| {
+            let mut t = secure_target();
+            t.decode = decode;
+            media_foundation_options(&t)
+        };
+        assert_eq!(with(H264Decode::Gpu), MediaFoundationOptions { hardware: HardwareDecode::Auto, ..Default::default() });
+        assert_eq!(with(H264Decode::Cpu), MediaFoundationOptions { hardware: HardwareDecode::Off, ..Default::default() });
+    }
+    /// Pictures stay on the GPU only with GPU decode, a graphics sink, and a sink that takes GPU
+    /// pictures; then on the sink's adapter.
+    #[cfg(windows)]
+    #[test] fn the_decoder_keeps_pictures_on_the_gpu_only_for_a_sink_that_takes_them() {
+        use ironrdp_client::h264::{AdapterLuid as DecoderLuid, HardwareDecode, MediaFoundationOptions, PictureOutput};
+        let luid = crate::graphics::AdapterLuid { low_part: 0x1234, high_part: -2 };
+        let plain = || crate::GraphicsSinkFactory::new(|| Box::new(NoSink));
+        let options = |decode, graphics: Option<crate::GraphicsSinkFactory>| {
+            let mut t = secure_target();
+            t.decode = decode;
+            t.graphics = graphics;
+            media_foundation_options(&t)
+        };
+        let shared = MediaFoundationOptions {
+            hardware: HardwareDecode::Auto,
+            output: PictureOutput::SharedTexture,
+            adapter: Some(DecoderLuid { low_part: 0x1234, high_part: -2 }),
+        };
+        assert_eq!(options(H264Decode::Gpu, Some(plain().with_gpu_pictures(luid))), shared);
+        // Missing any one of the three: pictures in memory.
+        assert_eq!(options(H264Decode::Cpu, Some(plain().with_gpu_pictures(luid))).hardware, HardwareDecode::Off);
+        assert_eq!(options(H264Decode::Cpu, Some(plain().with_gpu_pictures(luid))).output, PictureOutput::Memory);
+        assert_eq!(options(H264Decode::Gpu, None), MediaFoundationOptions { hardware: HardwareDecode::Auto, ..Default::default() });
+        assert_eq!(options(H264Decode::Gpu, Some(plain())), MediaFoundationOptions { hardware: HardwareDecode::Auto, ..Default::default() });
+    }
+    #[test] fn the_frame_summary_counts_frames_with_gpu_pictures_and_with_planes() {
+        let mut frames = EverySecond::<SessionFrames>::new();
+        let now = std::time::Instant::now();
+        for (gpu_pictures, plane_pictures) in [(2, 0), (0, 1), (1, 1), (0, 0)] {
+            record_graphics_frame(&mut frames, now, GraphicsFrame { gpu_pictures, plane_pictures, ..Default::default() }, true);
+        }
+        let (summary, _) = frames.take_due(now + Duration::from_secs(1)).unwrap();
+        assert_eq!((summary.graphics_frames, summary.gpu_picture_frames, summary.plane_picture_frames), (4, 2, 2));
+    }
+    #[test] fn a_sink_factory_takes_gpu_pictures_only_when_it_says_so() {
+        let luid = crate::graphics::AdapterLuid { low_part: 7, high_part: 0 };
+        let factory = crate::GraphicsSinkFactory::new(|| Box::new(NoSink));
+        assert_eq!(factory.gpu_pictures(), None);
+        assert_eq!(factory.clone().with_gpu_pictures(luid).gpu_pictures(), Some(luid));
     }
     #[test] fn engine_offers_the_chosen_udp_version() {
         use ironrdp_client::config::UdpVersion;

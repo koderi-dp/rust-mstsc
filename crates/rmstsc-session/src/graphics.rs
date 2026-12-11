@@ -3,7 +3,8 @@
 //! framebuffer.
 //!
 //! Plain data only, so a sink needs nothing from IronRDP: rectangles with exclusive right and
-//! bottom edges, decoded H.264 pictures as rows of YUV 4:2:0 planes. The sink reproduces IronRDP's
+//! bottom edges, decoded H.264 pictures as rows of YUV 4:2:0 planes or, from a hardware decoder that
+//! keeps them on the GPU, as a shared texture ([`GpuPicture`]). The sink reproduces IronRDP's
 //! built-in compositor; each method says what that compositor does with the command, and
 //! `rmstsc_render::compositor::Compositor` implements all of it on the GPU.
 //!
@@ -14,10 +15,12 @@
 //!
 //! [MS-RDPEGFX]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/da5c75f9-cd99-450c-98c4-014a496942b0
 
+use std::any::Any;
 use std::fmt;
 use std::sync::Arc;
 
 use ironrdp_client::config::Yuv420Frame;
+pub use rmstsc_platform::{AdapterLuid, SharedFenceValue, SharedNv12Texture};
 
 /// A rectangle with exclusive right and bottom edges, in pixels, as the server sent it: it may be
 /// empty, inverted, or reach past its surface.
@@ -94,10 +97,96 @@ impl fmt::Debug for YuvPicture<'_> {
     }
 }
 
+/// A decoded H.264 picture that stays on the GPU: an NV12 texture another device opens by its NT
+/// handle (luma in plane 0, U and V interleaved in plane 1, the picture at the top left corner),
+/// and the value of a shared fence after which the texture holds the picture. The picture's pixel
+/// (x, y) is the surface's pixel (x, y), unless the method says otherwise.
+///
+/// Clones share one reference to the decoder's picture. While any clone lives, the handles stay
+/// open and the decoder writes no other picture into the texture; a sink that reads the texture
+/// on its GPU keeps a clone until that work has finished, not just until it is submitted.
+#[derive(Clone)]
+pub struct GpuPicture {
+    texture: SharedNv12Texture,
+    fence: SharedFenceValue,
+    adapter: AdapterLuid,
+    width: u16,
+    height: u16,
+    _hold: Arc<dyn Any + Send + Sync>,
+}
+
+impl GpuPicture {
+    /// A picture in `texture`, written once `fence` is reached, on `adapter`; `hold` keeps the
+    /// handles open and the texture reserved while the picture lives. `None` when the picture is
+    /// larger than a surface can be (65535 pixels on an edge).
+    pub fn new(texture: SharedNv12Texture, fence: SharedFenceValue, adapter: AdapterLuid, hold: impl Any + Send + Sync) -> Option<Self> {
+        let (width, height) = (u16::try_from(texture.width).ok()?, u16::try_from(texture.height).ok()?);
+        Some(Self { texture, fence, adapter, width, height, _hold: Arc::new(hold) })
+    }
+
+    pub fn texture(&self) -> SharedNv12Texture {
+        self.texture
+    }
+
+    pub fn fence(&self) -> SharedFenceValue {
+        self.fence
+    }
+
+    /// The adapter the texture is on.
+    pub fn adapter(&self) -> AdapterLuid {
+        self.adapter
+    }
+
+    pub fn width(&self) -> u16 {
+        self.width
+    }
+
+    pub fn height(&self) -> u16 {
+        self.height
+    }
+}
+
+impl fmt::Debug for GpuPicture {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GpuPicture")
+            .field("texture", &self.texture)
+            .field("fence", &self.fence)
+            .field("adapter", &self.adapter)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A decoded H.264 picture, borrowed for the duration of a sink call: planes in memory, or a
+/// texture on the GPU when the sink's factory accepts those ([`GraphicsSinkFactory::with_gpu_pictures`]).
+/// A sink accepting GPU pictures still gets planes at times (the decoder's textures are all in
+/// use, or it could not keep pictures on the GPU), also for one view of an AVC444 update and not
+/// the other; both have the same size then.
+#[derive(Clone, Copy, Debug)]
+pub enum Picture<'a> {
+    Planes(YuvPicture<'a>),
+    Gpu(&'a GpuPicture),
+}
+
+impl Picture<'_> {
+    pub fn width(&self) -> u16 {
+        match self {
+            Picture::Planes(p) => p.width(),
+            Picture::Gpu(p) => p.width(),
+        }
+    }
+
+    pub fn height(&self) -> u16 {
+        match self {
+            Picture::Planes(p) => p.height(),
+            Picture::Gpu(p) => p.height(),
+        }
+    }
+}
+
 /// One view of an AVC444 update: its picture and its region rectangles as the server sent them.
 #[derive(Clone, Copy, Debug)]
 pub struct Avc444View<'a> {
-    pub picture: YuvPicture<'a>,
+    pub picture: Picture<'a>,
     pub regions: &'a [Rect],
 }
 
@@ -168,12 +257,12 @@ pub trait GraphicsSink: Send {
     /// An AVC420 update with region rectangles: each region, clipped to the surface and to the
     /// picture (an empty one is skipped), converted to RGB from the same coordinates of the picture
     /// with the BT.709 full-range transform of MS-RDPEGFX 3.3.8.3.1.
-    fn avc420(&mut self, surface: u16, picture: YuvPicture<'_>, regions: &[Rect]);
+    fn avc420(&mut self, surface: u16, picture: Picture<'_>, regions: &[Rect]);
 
     /// An AVC420 update without region rectangles: `dest`, clipped to the surface, converted from
     /// the picture's top left corner (surface pixel (x, y) from picture pixel (x - dest.left,
     /// y - dest.top)). The picture is at least as large as `dest`.
-    fn avc420_at(&mut self, surface: u16, picture: YuvPicture<'_>, dest: Rect);
+    fn avc420_at(&mut self, surface: u16, picture: Picture<'_>, dest: Rect);
 
     /// An AVC444 (`V1`) or AVC444v2 (`V2`) update. The sink keeps a full-resolution YUV 4:4:4
     /// picture per surface (IronRDP's `Yuv444Frame`), created black on the first update with a
@@ -192,15 +281,32 @@ pub trait GraphicsSink: Send {
 
 /// Creates the [`GraphicsSink`] of each connection, a reconnect included.
 #[derive(Clone)]
-pub struct GraphicsSinkFactory(Arc<dyn Fn() -> Box<dyn GraphicsSink> + Send + Sync>);
+pub struct GraphicsSinkFactory {
+    create: Arc<dyn Fn() -> Box<dyn GraphicsSink> + Send + Sync>,
+    gpu_pictures: Option<AdapterLuid>,
+}
 
 impl GraphicsSinkFactory {
+    /// Sinks that take pictures as planes only.
     pub fn new(create: impl Fn() -> Box<dyn GraphicsSink> + Send + Sync + 'static) -> Self {
-        Self(Arc::new(create))
+        Self { create: Arc::new(create), gpu_pictures: None }
+    }
+
+    /// The sinks also take [`Picture::Gpu`] pictures whose texture is on `adapter`. With H.264
+    /// decoded on the GPU ([`crate::H264Decode::Gpu`]), the session then has the decoder keep its
+    /// pictures on the GPU, on that adapter.
+    pub fn with_gpu_pictures(mut self, adapter: AdapterLuid) -> Self {
+        self.gpu_pictures = Some(adapter);
+        self
+    }
+
+    /// The adapter on which the sinks take GPU pictures, if they do.
+    pub fn gpu_pictures(&self) -> Option<AdapterLuid> {
+        self.gpu_pictures
     }
 
     pub fn create(&self) -> Box<dyn GraphicsSink> {
-        (self.0)()
+        (self.create)()
     }
 }
 
