@@ -28,8 +28,9 @@ There is also a headless client for tests and measurements. It reads the passwor
 cargo run --release -p rmstsc -- <host> --user <name>
 ```
 
-A server with a self-signed certificate needs `--cert-sha256 <fingerprint>`; the client logs the
-fingerprint when it rejects the certificate.
+When the server's certificate is not trusted (self-signed, for example), the window shows it and
+asks; the headless client needs `--cert-sha256 <fingerprint>` and logs the fingerprint when it
+rejects the certificate.
 
 ## Build
 
