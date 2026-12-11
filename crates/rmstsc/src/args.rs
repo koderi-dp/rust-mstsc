@@ -69,6 +69,8 @@ pub fn target_from(args: &Args, password: String) -> Target {
         accept_invalid_certificate: args.insecure_accept_any_certificate,
         allow_tls_only: args.allow_tls_only,
         pinned_cert_sha256: args.cert_sha256,
+        // Nobody to ask: a rejected certificate is a TLS failure (exit code 3).
+        ask_about_certificate: false,
         silence_timeout: (args.silence_timeout > 0).then(|| std::time::Duration::from_secs(args.silence_timeout)),
         // Headless: there is no display whose scale the server could match, no speakers to play
         // to and no user whose clipboard to share.

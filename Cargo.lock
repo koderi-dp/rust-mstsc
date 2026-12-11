@@ -5183,6 +5183,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "x509-cert",
  "zeroize",
 ]
 

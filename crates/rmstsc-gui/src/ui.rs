@@ -5,6 +5,7 @@
 use egui::{Align2, Color32, Context, CornerRadius, FontFamily, Id, RichText, Sense, Stroke, Vec2};
 use rmstsc_render::ScaleMode;
 
+use crate::certificate::{CertificatePrompt, PromptKind};
 use crate::dialog::{ConnectionForm, DisplayChoice};
 use crate::icons;
 use crate::scrollbar::{pan_after_drag, thumb};
@@ -27,6 +28,10 @@ fn field_label(ui: &mut egui::Ui, text: &str) {
 pub enum UiAction {
     Connect,
     Cancel,
+    /// The certificate prompt's "Connect": trust the certificate (the checkbox says for how long).
+    CertificateConnect,
+    /// The certificate prompt's "Cancel", also Escape and Enter.
+    CertificateCancel,
     TryNow,
     Disconnect,
     ToggleSmartSizing,
@@ -75,6 +80,8 @@ pub struct Scrollbars {
 /// What to draw this frame.
 pub struct Overlay<'a> {
     pub form: Option<&'a mut ConnectionForm>,
+    /// The question about an untrusted server certificate; shown instead of the dialog.
+    pub certificate_prompt: Option<&'a mut CertificatePrompt>,
     /// "Remember password" is offered only where a credential store exists.
     pub can_remember: bool,
     /// The monitor's resolution, for the dialog's "Full screen" choice.
@@ -114,7 +121,8 @@ pub fn draw(ctx: &Context, overlay: Overlay<'_>) -> UiOutput {
 
     let dialog_size = overlay
         .form
-        .map(|form| dialog(ctx, form, overlay.can_remember, overlay.monitor, overlay.certificate, &mut actions));
+        .map(|form| dialog(ctx, form, overlay.can_remember, overlay.monitor, overlay.certificate, &mut actions))
+        .or_else(|| overlay.certificate_prompt.map(|prompt| certificate_prompt(ctx, prompt, &mut actions)));
 
     if let Some((title, detail)) = overlay.card {
         // The frozen picture behind the card is dimmed by the desktop renderer (app.rs).
@@ -241,6 +249,63 @@ fn dialog(
                     actions.push(UiAction::Cancel);
                 }
             });
+        });
+    });
+    shown.response.rect.size()
+}
+
+/// Width of the certificate prompt's text.
+const PROMPT_WIDTH: f32 = LABEL_WIDTH + 12.0 + FIELD_WIDTH + 40.0;
+
+/// The question about an untrusted certificate. Drawn like the dialog (the whole window, which is
+/// sized to it). "Cancel" is the default: it is the accented button, and Escape and Enter choose it
+/// (Enter only while no button has the keyboard focus, so a focused "Connect" still works).
+fn certificate_prompt(ctx: &Context, prompt: &mut CertificatePrompt, actions: &mut Vec<UiAction>) -> Vec2 {
+    let surface = style::surface(ctx);
+    let palette = style::current(ctx);
+    let secondary = style::secondary(ctx);
+    let shown = egui::Area::new(Id::unique("certificate-prompt")).fixed_pos(egui::Pos2::ZERO).show(ctx, |ui| {
+        egui::Frame::new().fill(surface).inner_margin(egui::Margin::symmetric(22, 20)).show(ui, |ui| {
+            ui.set_max_width(PROMPT_WIDTH);
+            let title = RichText::new(prompt.title()).heading();
+            let title = if matches!(prompt.kind, PromptKind::Changed { .. }) { title.color(palette.danger) } else { title };
+            ui.add(egui::Label::new(title).wrap());
+            ui.add_space(8.0);
+            ui.add(egui::Label::new(prompt.intro()).wrap());
+            ui.add_space(6.0);
+            for reason in prompt.reasons() {
+                ui.add(egui::Label::new(format!("•  {reason}")).wrap());
+            }
+            ui.add_space(8.0);
+            egui::Grid::new("certificate-rows").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                for (label, value) in prompt.rows() {
+                    ui.allocate_ui_with_layout(egui::vec2(LABEL_WIDTH + 20.0, 18.0), egui::Layout::left_to_right(egui::Align::Min), |ui| {
+                        ui.set_min_width(LABEL_WIDTH + 20.0);
+                        ui.label(RichText::new(label).color(secondary));
+                    });
+                    let text = if label.contains("SHA-256") { RichText::new(value).monospace() } else { RichText::new(value) };
+                    ui.add(egui::Label::new(text).wrap());
+                    ui.end_row();
+                }
+            });
+            ui.add_space(8.0);
+            ui.checkbox(&mut prompt.remember, "Don't ask again for this computer");
+            ui.add_space(14.0);
+            let mut chosen = None;
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add(style::primary_button(ui.ctx(), "Cancel")).clicked() {
+                    chosen = Some(UiAction::CertificateCancel);
+                }
+                if ui.button("Connect").clicked() {
+                    chosen = Some(UiAction::CertificateConnect);
+                }
+            });
+            let (escape, enter) = ui.input(|i| (i.key_pressed(egui::Key::Escape), i.key_pressed(egui::Key::Enter)));
+            let nothing_focused = ui.ctx().memory(|m| m.focused().is_none());
+            if chosen.is_none() && (escape || enter && nothing_focused) {
+                chosen = Some(UiAction::CertificateCancel);
+            }
+            actions.extend(chosen);
         });
     });
     shown.response.rect.size()

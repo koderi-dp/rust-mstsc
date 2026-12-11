@@ -198,6 +198,8 @@ pub fn target(addr: SocketAddr, password: &str) -> Target {
         accept_invalid_certificate: true,
         allow_tls_only: false,
         pinned_cert_sha256: None,
+        // As the headless client: a rejected certificate is an ordinary TLS failure.
+        ask_about_certificate: false,
         silence_timeout: None,
         scale_factor: None,
         sound: false,

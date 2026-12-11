@@ -85,19 +85,47 @@ pub struct ConnectRequest {
     pub scale: ScaleMode,
 }
 
+impl ConnectRequest {
+    /// The same request again, password included, for a second attempt the user asked for (after
+    /// accepting the server's certificate).
+    pub fn duplicate(&self) -> Self {
+        Self {
+            host: self.host.clone(),
+            port: self.port,
+            user: self.user.clone(),
+            domain: self.domain.clone(),
+            password: Secret::new(self.password.expose().to_owned()),
+            remember: self.remember,
+            display: self.display,
+            scale: self.scale,
+        }
+    }
+}
+
+/// "host" or "host:port" as host and port (3389 by default).
+fn parse_computer(computer: &str) -> Result<(&str, u16), FormError> {
+    let computer = computer.trim();
+    if computer.is_empty() {
+        return Err(FormError::MissingComputer);
+    }
+    let (host, port) = match computer.rsplit_once(':') {
+        Some((host, port)) => (host, port.parse::<u16>().ok().filter(|p| *p > 0).ok_or(FormError::BadPort)?),
+        None => (computer, 3389),
+    };
+    if host.is_empty() {
+        return Err(FormError::MissingComputer);
+    }
+    Ok((host, port))
+}
+
 impl ConnectionForm {
+    /// The computer as typed so far, if it is one: host and port.
+    pub fn endpoint(&self) -> Option<(String, u16)> {
+        parse_computer(&self.computer).ok().map(|(host, port)| (host.to_owned(), port))
+    }
+
     pub fn validate(&self) -> Result<ConnectRequest, FormError> {
-        let computer = self.computer.trim();
-        if computer.is_empty() {
-            return Err(FormError::MissingComputer);
-        }
-        let (host, port) = match computer.rsplit_once(':') {
-            Some((host, port)) => (host, port.parse::<u16>().ok().filter(|p| *p > 0).ok_or(FormError::BadPort)?),
-            None => (computer, 3389),
-        };
-        if host.is_empty() {
-            return Err(FormError::MissingComputer);
-        }
+        let (host, port) = parse_computer(&self.computer)?;
         let user = self.user.trim();
         let (domain, user) = match user.split_once('\\') {
             Some((domain, user)) => (Some(domain.to_owned()), user),
@@ -163,6 +191,27 @@ mod tests {
         assert_eq!((request.host.as_str(), request.port), ("rdp.example.com", 3390));
         let request = filled().validate().unwrap();
         assert_eq!((request.host.as_str(), request.port), ("nuck10.lan", 3389));
+    }
+
+    #[test]
+    fn the_dialog_knows_its_computer_while_it_is_typed() {
+        let mut form = filled();
+        assert_eq!(form.endpoint(), Some(("nuck10.lan".to_owned(), 3389)));
+        form.computer = " rdp.example.com:3390 ".into();
+        assert_eq!(form.endpoint(), Some(("rdp.example.com".to_owned(), 3390)));
+        form.computer = "rdp.example.com:".into();
+        assert_eq!(form.endpoint(), None);
+        form.computer = String::new();
+        assert_eq!(form.endpoint(), None);
+    }
+
+    #[test]
+    fn a_request_can_be_repeated_with_the_same_password() {
+        let request = filled().validate().unwrap();
+        let again = request.duplicate();
+        assert_eq!(again.password.expose(), "hunter2");
+        assert_eq!((again.host.as_str(), again.port, again.user.as_str(), again.remember), ("nuck10.lan", 3389, "test", true));
+        assert!(!format!("{again:?}").contains("hunter2"));
     }
 
     #[test]

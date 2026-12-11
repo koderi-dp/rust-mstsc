@@ -1,7 +1,8 @@
 //! TCP fault-injection proxy for tests.
 //!
 //! `ChaosProxy` listens on a loopback port and forwards every connection to an
-//! upstream address, with switches to kill, refuse or blackhole traffic.
+//! upstream address, with switches to kill, refuse or blackhole traffic. It can move to another
+//! upstream for new connections, and records what each client sent.
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -20,7 +21,17 @@ struct Shared {
     shutdown: CancellationToken,
     /// Token for connections accepted from now on; replaced by `kill_connections`.
     generation: Mutex<CancellationToken>,
+    /// Where new connections go.
+    upstream: Mutex<SocketAddr>,
+    /// What each forwarded client sent, in the order the connections were accepted.
+    recorded: Mutex<Vec<Recording>>,
 }
+
+/// The bytes one client sent, up to `RECORD_LIMIT`.
+type Recording = Arc<Mutex<Vec<u8>>>;
+
+/// At most this much is recorded per connection; tests look at the start of a connection.
+const RECORD_LIMIT: usize = 1 << 20;
 
 /// A TCP proxy that forwards to an upstream address and can inject faults.
 #[derive(Debug)]
@@ -41,8 +52,10 @@ impl ChaosProxy {
             accepted: AtomicU64::new(0),
             generation: Mutex::new(shutdown.child_token()),
             shutdown,
+            upstream: Mutex::new(upstream),
+            recorded: Mutex::new(Vec::new()),
         });
-        tokio::spawn(accept_loop(listener, upstream, Arc::clone(&shared)));
+        tokio::spawn(accept_loop(listener, Arc::clone(&shared)));
         Ok(Self { addr, shared })
     }
 
@@ -72,6 +85,17 @@ impl ChaosProxy {
     pub fn connections_accepted(&self) -> u64 {
         self.shared.accepted.load(Ordering::SeqCst)
     }
+
+    /// Sends connections accepted from now on to `upstream`; open connections stay where they are.
+    pub fn set_upstream(&self, upstream: SocketAddr) {
+        *lock(&self.shared.upstream) = upstream;
+    }
+
+    /// What each forwarded client has sent so far (the first MiB of each), one entry per
+    /// connection in the order they were accepted. Refused connections are not listed.
+    pub fn client_bytes(&self) -> Vec<Vec<u8>> {
+        lock(&self.shared.recorded).iter().map(|r| lock(r).clone()).collect()
+    }
 }
 
 impl Drop for ChaosProxy {
@@ -81,11 +105,11 @@ impl Drop for ChaosProxy {
     }
 }
 
-fn lock(m: &Mutex<CancellationToken>) -> MutexGuard<'_, CancellationToken> {
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-async fn accept_loop(listener: TcpListener, upstream: SocketAddr, shared: Arc<Shared>) {
+async fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
     loop {
         let client = tokio::select! {
             () = shared.shutdown.cancelled() => return,
@@ -100,11 +124,15 @@ async fn accept_loop(listener: TcpListener, upstream: SocketAddr, shared: Arc<Sh
             continue;
         }
         let token = lock(&shared.generation).clone();
+        let upstream = *lock(&shared.upstream);
+        let recording = Recording::default();
+        lock(&shared.recorded).push(Arc::clone(&recording));
         tokio::spawn(handle_connection(
             client,
             upstream,
             Arc::clone(&shared),
             token,
+            recording,
         ));
     }
 }
@@ -114,6 +142,7 @@ async fn handle_connection(
     upstream: SocketAddr,
     shared: Arc<Shared>,
     token: CancellationToken,
+    recording: Recording,
 ) {
     let Ok(server) = TcpStream::connect(upstream).await else {
         return;
@@ -124,8 +153,8 @@ async fn handle_connection(
         () = token.cancelled() => {}
         () = async {
             tokio::join!(
-                pump(&mut client_read, &mut server_write, &shared, &token),
-                pump(&mut server_read, &mut client_write, &shared, &token),
+                pump(&mut client_read, &mut server_write, &shared, &token, Some(&recording)),
+                pump(&mut server_read, &mut client_write, &shared, &token, None),
             );
         } => {}
     }
@@ -139,9 +168,9 @@ async fn handle_connection(
     }
 }
 
-/// Copies bytes from `reader` to `writer` until EOF, error or cancellation.
-/// While the blackhole is on, bytes are read and discarded.
-async fn pump<R, W>(mut reader: R, mut writer: W, shared: &Shared, token: &CancellationToken)
+/// Copies bytes from `reader` to `writer` until EOF, error or cancellation, adding what was read
+/// to `recording` if given. While the blackhole is on, bytes are read and discarded.
+async fn pump<R, W>(mut reader: R, mut writer: W, shared: &Shared, token: &CancellationToken, recording: Option<&Recording>)
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -155,6 +184,11 @@ where
                 Ok(n) => n,
             },
         };
+        if let Some(recording) = recording {
+            let mut recorded = lock(recording);
+            let room = RECORD_LIMIT.saturating_sub(recorded.len());
+            recorded.extend_from_slice(&buf[..n.min(room)]);
+        }
         if shared.blackhole.load(Ordering::SeqCst) {
             continue;
         }

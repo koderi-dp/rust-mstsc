@@ -52,7 +52,8 @@ impl Metrics {
 
     pub fn record(&mut self, event: &SessionEvent, elapsed_since_start: Duration) {
         match event {
-            SessionEvent::Connecting { .. } | SessionEvent::InputReset | SessionEvent::Pointer(_) => {}
+            // The headless client does not ask about certificates, so none is reported.
+            SessionEvent::Connecting { .. } | SessionEvent::InputReset | SessionEvent::Pointer(_) | SessionEvent::CertificateRejected(_) => {}
             SessionEvent::Connected => {
                 self.connects += 1;
                 if self.first_connect_ms.is_none() {

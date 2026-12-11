@@ -144,3 +144,52 @@ async fn kill_connections_resets_instead_of_closing_cleanly() {
     let result = timeout(Duration::from_secs(2), client.read(&mut buf)).await.unwrap();
     assert!(result.is_err(), "expected a connection reset, got {result:?}");
 }
+
+/// Starts a server that answers every connection with `greeting` and then echoes nothing.
+async fn greeting_server(greeting: &'static [u8]) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let _ = sock.write_all(greeting).await;
+                let mut buf = [0u8; 1024];
+                while matches!(sock.read(&mut buf).await, Ok(n) if n > 0) {}
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn new_connections_go_to_the_new_upstream() {
+    let first = greeting_server(b"first").await;
+    let second = greeting_server(b"second").await;
+    let proxy = ChaosProxy::start(first).await.unwrap();
+    let mut buf = [0u8; 6];
+    let mut a = TcpStream::connect(proxy.addr()).await.unwrap();
+    timeout(Duration::from_secs(1), a.read_exact(&mut buf[..5])).await.unwrap().unwrap();
+    assert_eq!(&buf[..5], b"first");
+    proxy.set_upstream(second);
+    let mut b = TcpStream::connect(proxy.addr()).await.unwrap();
+    timeout(Duration::from_secs(1), b.read_exact(&mut buf)).await.unwrap().unwrap();
+    assert_eq!(&buf, b"second");
+}
+
+#[tokio::test]
+async fn records_what_each_client_sent() {
+    let upstream = echo_server().await;
+    let proxy = ChaosProxy::start(upstream).await.unwrap();
+    let mut buf = [0u8; 5];
+    let mut a = TcpStream::connect(proxy.addr()).await.unwrap();
+    a.write_all(b"hello").await.unwrap();
+    timeout(Duration::from_secs(1), a.read_exact(&mut buf)).await.unwrap().unwrap();
+    let mut b = TcpStream::connect(proxy.addr()).await.unwrap();
+    b.write_all(b"world").await.unwrap();
+    timeout(Duration::from_secs(1), b.read_exact(&mut buf)).await.unwrap().unwrap();
+    // Only the client's side is recorded, per connection in the order they were accepted.
+    assert_eq!(proxy.client_bytes(), vec![b"hello".to_vec(), b"world".to_vec()]);
+}

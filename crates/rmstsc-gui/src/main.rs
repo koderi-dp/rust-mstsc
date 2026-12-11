@@ -7,6 +7,7 @@
 #![windows_subsystem = "windows"]
 
 mod app;
+mod certificate;
 mod dialog;
 mod dump;
 mod frame_log;
@@ -165,7 +166,7 @@ fn exit_code(reason: StopReason) -> u8 {
     match reason {
         StopReason::UserClosed => 0,
         StopReason::AuthFailed => 2,
-        StopReason::NegotiationFailed | StopReason::ConnectRejected => 3,
+        StopReason::NegotiationFailed | StopReason::ConnectRejected | StopReason::CertificateRejected => 3,
         StopReason::ServerClosed => 4,
         StopReason::AttemptsExhausted | StopReason::OutageTooLong => 5,
     }
@@ -252,6 +253,18 @@ mod tests {
         assert!(!args.no_sound && !args.no_clipboard);
         let args = Args::try_parse_from(["rmstsc-gui", "--no-sound", "--no-clipboard"]).unwrap();
         assert!(args.no_sound && args.no_clipboard);
+    }
+
+    #[test]
+    fn the_certificate_options_are_unchanged_in_the_gui_args() {
+        let args = Args::try_parse_from(["rmstsc-gui"]).unwrap();
+        assert!(args.cert_sha256.is_none() && !args.insecure_accept_any_certificate);
+        let hex = "ab".repeat(32);
+        let args = Args::try_parse_from(["rmstsc-gui", "--cert-sha256", &hex]).unwrap();
+        assert_eq!(args.cert_sha256, Some([0xAB; 32]));
+        assert!(Args::try_parse_from(["rmstsc-gui", "--insecure-accept-any-certificate"]).unwrap().insecure_accept_any_certificate);
+        assert!(Args::try_parse_from(["rmstsc-gui", "--cert-sha256", &hex, "--insecure-accept-any-certificate"]).is_err());
+        assert!(Args::try_parse_from(["rmstsc-gui", "--cert-sha256", "abcd"]).is_err());
     }
 
     #[test]

@@ -6,6 +6,7 @@ use tokio::sync::{Notify, mpsc};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use crate::certificate::ServerCertificate;
 use crate::engine::{Engine, EngineEvent, offer_frame};
 use crate::frame_stats::{EverySecond, FRAMES_TARGET, ForwardedFrames};
 use crate::input::{InputSource, SessionInput, input_channel};
@@ -35,6 +36,9 @@ pub enum SessionEvent {
     FrameReady,
     /// The server changed or moved the pointer. Shape changes are never dropped; positions may be.
     Pointer(PointerEvent),
+    /// The server's certificate was rejected (see `Target::ask_about_certificate`); the session
+    /// then stops with `StopReason::CertificateRejected`, and the user decides.
+    CertificateRejected(ServerCertificate),
     Stopped(StopReason),
 }
 
@@ -195,6 +199,9 @@ impl<E: Engine> Supervisor<E> {
                         } else {
                             drop(out.send(SessionEvent::Pointer(pointer)).await);
                         }
+                    }
+                    Some(EngineEvent::CertificateRejected(certificate)) => {
+                        drop(out.send(SessionEvent::CertificateRejected(certificate)).await);
                     }
                     Some(EngineEvent::FrameReady) => {
                         // Droppable: never let a slow consumer delay control events.

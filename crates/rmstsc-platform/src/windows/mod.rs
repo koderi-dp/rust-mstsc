@@ -1,6 +1,7 @@
 //! Windows implementations.
 
 pub mod accent;
+pub mod certificates;
 pub mod clipboard;
 pub mod console;
 pub mod credentials;

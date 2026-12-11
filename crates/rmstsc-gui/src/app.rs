@@ -11,7 +11,7 @@ use rmstsc_input::{Events, InputTranslator, LockKeys};
 use rmstsc_platform::{CredentialKey, CredentialStore};
 use rmstsc_render::{Layout, ScaleMode, Viewport, layout};
 use rmstsc_resilience::StopReason;
-use rmstsc_session::{PointerEvent, Secret, SessionEvent, SessionInput, Target};
+use rmstsc_session::{PointerEvent, Secret, ServerCertificate, SessionEvent, SessionInput, Target};
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, KeyEvent, WindowEvent};
@@ -19,6 +19,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{CursorIcon, CustomCursor, Fullscreen, Window, WindowId};
 
+use crate::certificate::{CertificateMode, CertificatePrompt, CertificateTrust, Decision, command_line_mode};
 use crate::compose::DisplaySlot;
 use crate::dialog::{ConnectRequest, ConnectionForm, DisplayChoice};
 use crate::display::{DisplayLadder, LossAction, Mode, REPEAT_LIMIT};
@@ -134,6 +135,12 @@ struct Egui {
 struct Current {
     key: CredentialKey,
     host: String,
+    port: u16,
+    /// The request again, for a second attempt the user asks for after accepting the server's
+    /// certificate. The password is held as long as the session's own configuration holds it.
+    request: ConnectRequest,
+    /// Whether the user may be asked about the server's certificate (the command line did not decide).
+    asks_about_certificate: bool,
     /// The password to save once the login succeeds, if "Remember password" was ticked.
     remember: Option<Secret>,
     /// Whether the password came from the credential store (forgotten if the server rejects it).
@@ -142,9 +149,22 @@ struct Current {
     scale_factor: Option<u32>,
 }
 
+/// The question about an untrusted certificate, with what to connect with if the user accepts.
+struct Asking {
+    prompt: CertificatePrompt,
+    request: ConnectRequest,
+    from_store: bool,
+}
+
 pub struct App {
     settings: Settings,
     store: Box<dyn CredentialStore>,
+    /// The certificates the user accepted, for this run and remembered.
+    trust: CertificateTrust,
+    /// Shown instead of the dialog while the user decides on a certificate.
+    asking: Option<Asking>,
+    /// The certificate the running session reported as rejected, until it stops.
+    rejected: Option<ServerCertificate>,
     /// The OS clipboard, created once on this (the event loop's) thread; each session gets a
     /// backend factory from it.
     clipboard: Box<dyn rmstsc_platform::ClipboardAdapter>,
@@ -240,6 +260,9 @@ impl App {
         Self {
             settings,
             store: rmstsc_platform::credential_store(),
+            trust: CertificateTrust::new(rmstsc_platform::certificate_store()),
+            asking: None,
+            rejected: None,
             clipboard,
             clipboard_target,
             system_keys,
@@ -286,8 +309,16 @@ impl App {
         CredentialKey { host: host.to_owned(), port, user: user.to_owned() }
     }
 
+    /// How the server's certificate is checked for this computer: as the command line says, or
+    /// with the exception the user made, if any.
+    fn certificate_mode(&mut self, host: &str, port: u16) -> CertificateMode {
+        command_line_mode(self.settings.pinned_cert_sha256, self.settings.accept_invalid_certificate)
+            .unwrap_or_else(|| self.trust.mode(host, port))
+    }
+
     /// The dialog, prefilled from the command line and any saved password.
     fn open_dialog(&mut self, error: Option<String>) {
+        self.asking = None;
         let s = &self.settings;
         let mut form = ConnectionForm {
             computer: match (&s.host, s.port) {
@@ -379,6 +410,8 @@ impl App {
         let composed = composed.filter(|_| graphics.is_some());
         self.composed_shown = crate::compose::Shown::default();
         self.recovering = None;
+        let certificate = self.certificate_mode(&request.host, request.port);
+        let s = &self.settings;
         let target = Target {
             host: request.host.clone(),
             port: request.port,
@@ -389,7 +422,8 @@ impl App {
             height,
             accept_invalid_certificate: s.accept_invalid_certificate,
             allow_tls_only: s.allow_tls_only,
-            pinned_cert_sha256: s.pinned_cert_sha256,
+            pinned_cert_sha256: certificate.pin(),
+            ask_about_certificate: certificate.asks(),
             silence_timeout: None,
             scale_factor,
             sound: s.sound,
@@ -399,9 +433,13 @@ impl App {
             decode: s.decode,
             graphics,
         };
+        self.rejected = None;
         self.current = Some(Current {
             key: Self::credential_key(&request.host, request.port, &request.user),
             host: request.host.clone(),
+            port: request.port,
+            request: request.duplicate(),
+            asks_about_certificate: certificate.asks(),
             remember: request.remember.then(|| Secret::new(request.password.expose().to_owned())),
             from_store,
             scale_factor,
@@ -551,6 +589,8 @@ impl App {
                 }
             }
             SessionEvent::Pointer(pointer) => self.pointer_event(event_loop, pointer),
+            // The session stops right after; then the user is asked.
+            SessionEvent::CertificateRejected(certificate) => self.rejected = Some(certificate),
             SessionEvent::Connecting { .. } => {}
             SessionEvent::Connected => {
                 tracing::info!("connected");
@@ -597,7 +637,9 @@ impl App {
                 self.clipboard_target.set(None);
                 self.session = None;
                 self.recovering = None;
-                if let Some(current) = self.current.take()
+                let current = self.current.take();
+                let rejected = self.rejected.take();
+                if let Some(current) = &current
                     && reason == StopReason::AuthFailed
                     && current.from_store
                 {
@@ -621,6 +663,22 @@ impl App {
                     window.set_cursor(CursorIcon::Default);
                     window.set_cursor_visible(true);
                 }
+                // A certificate the user has to decide on: ask, and connect again only if told to.
+                // Nothing was sent to the server but its TLS handshake, so this is no password retry.
+                if reason == StopReason::CertificateRejected
+                    && let (Some(current), Some(certificate)) = (current, rejected)
+                    && current.asks_about_certificate
+                {
+                    let mode = self.certificate_mode(&current.host, current.port);
+                    let prompt = CertificatePrompt::new(&current.host, current.port, certificate, mode);
+                    self.asking = Some(Asking { prompt, request: current.request, from_store: current.from_store });
+                    self.form = None;
+                    self.status = Status::Connecting;
+                    self.set_title("rmstsc");
+                    self.apply_size_cap();
+                    self.request_redraw();
+                    return;
+                }
                 let message = (reason != StopReason::UserClosed).then(|| stop_message(reason).to_owned());
                 self.open_dialog(message);
                 self.apply_size_cap();
@@ -640,6 +698,19 @@ impl App {
             UiAction::Cancel => {
                 self.closing = true;
                 event_loop.exit();
+            }
+            UiAction::CertificateConnect | UiAction::CertificateCancel => {
+                let Some(asking) = self.asking.take() else { return };
+                match asking.prompt.decide(action == UiAction::CertificateConnect) {
+                    Decision::Accept { sha256, remember } => {
+                        self.trust.accept(&asking.prompt.host, asking.prompt.port, sha256, remember);
+                        self.connect(asking.request, asking.from_store);
+                    }
+                    Decision::Cancel => {
+                        tracing::info!(host = %asking.prompt.host, port = asking.prompt.port, "server certificate not accepted");
+                        self.open_dialog(None);
+                    }
+                }
             }
             UiAction::TryNow => {
                 if let Some(session) = &self.session {
@@ -1026,14 +1097,17 @@ impl App {
         let fullscreen = window.fullscreen().is_some();
         let host = self.current.as_ref().map_or(String::new(), |c| c.host.clone());
         let monitor = window.current_monitor().map_or((1920, 1080), |m| clamp_size(m.size().width, m.size().height));
-        let certificate = if self.settings.accept_invalid_certificate {
-            "Not checked (insecure)".to_owned()
-        } else if let Some(pin) = self.settings.pinned_cert_sha256 {
-            let hex = rmstsc_session::format_sha256(&pin);
-            format!("Pinned · {}…{}", &hex[..4], &hex[hex.len() - 4..])
-        } else {
-            "Checked against the system's trusted roots".to_owned()
+        // The dialog's row follows the computer being typed; the info panel's is the session's.
+        let endpoint = match &self.form {
+            Some(form) => form.endpoint(),
+            None => self.current.as_ref().map(|c| (c.host.clone(), c.port)),
         };
+        let certificate = match endpoint {
+            Some((host, port)) => self.certificate_mode(&host, port),
+            None => command_line_mode(self.settings.pinned_cert_sha256, self.settings.accept_invalid_certificate)
+                .unwrap_or(CertificateMode::System),
+        }
+        .row_text();
         let show_pin_bar =
             fullscreen && self.session.is_some() && (self.pin_bar_pinned || self.pin_bar_shown || self.info_open);
         let link = if matches!(self.status, Status::Reconnecting { .. }) { Link::Reconnecting } else { Link::Connected };
@@ -1066,6 +1140,7 @@ impl App {
                 root.ctx(),
                 Overlay {
                     form: self.form.as_mut(),
+                    certificate_prompt: self.asking.as_mut().map(|a| &mut a.prompt),
                     can_remember,
                     monitor,
                     certificate: &certificate,
@@ -1097,7 +1172,7 @@ impl App {
         }
         // While the dialog is shown the window is exactly the dialog, like mstsc's connection dialog.
         let mut resized = false;
-        if let Some(size) = dialog_size.filter(|_| self.form.is_some()) {
+        if let Some(size) = dialog_size.filter(|_| self.form.is_some() || self.asking.is_some()) {
             let ppp = f64::from(output.pixels_per_point);
             let wanted = PhysicalSize::new((f64::from(size.x) * ppp).ceil() as u32, (f64::from(size.y) * ppp).ceil() as u32);
             let current = window.inner_size();
@@ -1240,7 +1315,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             _ => false,
         };
-        let to_session = !used_by_ui && self.form.is_none();
+        let to_session = !used_by_ui && self.form.is_none() && self.asking.is_none();
         match event {
             WindowEvent::CloseRequested => {
                 self.closing = true;

@@ -4,6 +4,7 @@
 //! window never calls an OS API itself.
 
 mod accent;
+mod certificates;
 mod clipboard;
 pub mod console;
 mod credentials;
@@ -17,6 +18,7 @@ mod linux;
 #[cfg(windows)]
 mod windows;
 
+pub use certificates::{CertificateKey, CertificateStore, MemoryCertificateStore};
 pub use credentials::{CredentialKey, CredentialStore};
 pub use accent::AccentColours;
 pub use clipboard::ClipboardAdapter;
@@ -121,6 +123,20 @@ pub fn credential_store() -> Box<dyn CredentialStore> {
     #[cfg(not(windows))]
     {
         fallback_credential_store()
+    }
+}
+
+/// Where certificates the user chose to trust are remembered ("Don't ask again for this
+/// computer"): Windows Credential Manager on Windows, like saved passwords (per user, closed to
+/// other users); elsewhere, for now, memory for the life of the process.
+pub fn certificate_store() -> Box<dyn CertificateStore> {
+    #[cfg(windows)]
+    {
+        Box::new(windows::certificates::CredentialManagerCertificates)
+    }
+    #[cfg(not(windows))]
+    {
+        Box::new(MemoryCertificateStore::default())
     }
 }
 

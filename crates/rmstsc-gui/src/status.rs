@@ -73,6 +73,7 @@ pub fn stop_message(reason: StopReason) -> &'static str {
             "Couldn't connect securely. Check the computer name, or the certificate it presents."
         }
         StopReason::ConnectRejected => "The remote computer refused the connection.",
+        StopReason::CertificateRejected => "The remote computer's certificate was not accepted.",
         StopReason::ServerClosed => "The remote computer ended the session.",
         StopReason::AttemptsExhausted | StopReason::OutageTooLong => "Couldn't reconnect to the computer.",
     }
@@ -112,6 +113,7 @@ mod tests {
         assert_eq!(stop_message(StopReason::OutageTooLong), "Couldn't reconnect to the computer.");
         assert_eq!(stop_message(StopReason::ServerClosed), "The remote computer ended the session.");
         assert!(stop_message(StopReason::NegotiationFailed).contains("certificate"));
+        assert_eq!(stop_message(StopReason::CertificateRejected), "The remote computer's certificate was not accepted.");
     }
 
     #[test]
