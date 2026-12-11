@@ -13,9 +13,9 @@
 //! A device lost [`REPEAT_LIMIT`] times within [`REPEAT_WINDOW`] is not rebuilt the same way
 //! again. The display steps down one rung per such run of losses, with one warning per step:
 //!
-//! 1. H.264 pictures no longer stay on the GPU (`--gpu-decode` with `--gpu-compose`): decoded on
-//!    the CPU and uploaded as planes.
-//! 2. The software adapter only. With `--gpu-compose` this is composition on the CPU, through
+//! 1. H.264 pictures no longer stay on the GPU (GPU decode with GPU composition, the default on
+//!    Windows): decoded on the CPU and uploaded as planes, for the rest of the run.
+//! 2. The software adapter only. With GPU composition this is composition on the CPU, through
 //!    wgpu's software rasterizer: the client cannot switch a running session to IronRDP's own CPU
 //!    compositor (its graphics handler is fixed when the session starts), and logging in again
 //!    would be a new authentication.
@@ -35,7 +35,8 @@ pub const REPEAT_WINDOW: Duration = Duration::from_secs(60);
 pub struct Mode {
     /// H.264 pictures stay on the GPU (DirectX 12 import of the decoder's textures).
     pub gpu_pictures: bool,
-    /// The desktop is composed on the GPU (`--gpu-compose`). Fixed for the session.
+    /// The desktop is composed on the GPU (unless `--no-gpu-compose`, or the compositor cannot be
+    /// created). Fixed for the run.
     pub gpu_compose: bool,
     /// Only the software adapter.
     pub software: bool,
@@ -121,6 +122,13 @@ impl DisplayLadder {
     /// A build did not give GPU pictures although the mode asked for them (no DirectX 12 adapter
     /// with NV12, or the import cannot be set up): the mode follows what was built.
     pub fn without_gpu_pictures(&mut self) {
+        self.mode.gpu_pictures = false;
+    }
+
+    /// The compositor cannot be created (checked at start-up): the framebuffer composes, so the
+    /// pictures cannot stay on the GPU and a lost device needs no new connection.
+    pub fn without_gpu_compose(&mut self) {
+        self.mode.gpu_compose = false;
         self.mode.gpu_pictures = false;
     }
 
@@ -258,6 +266,15 @@ mod tests {
             ladder.on_loss(t + s(2)),
             LossAction::Rebuild { mode: Mode { software: true, ..COMPOSE }, step: Some(StepDown::SoftwareAdapter), reconnect: true }
         );
+    }
+
+    #[test]
+    fn without_gpu_composition_a_loss_keeps_the_framebuffer_and_needs_no_reconnect() {
+        let t = Instant::now();
+        let mut ladder = DisplayLadder::new(ALL);
+        ladder.without_gpu_compose();
+        assert_eq!(ladder.mode(), PLAIN);
+        assert_eq!(ladder.on_loss(t), LossAction::Rebuild { mode: PLAIN, step: None, reconnect: false });
     }
 
     #[test]

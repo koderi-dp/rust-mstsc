@@ -1,6 +1,6 @@
-//! The remote desktop composed on the GPU (`--gpu-compose`): a [`GraphicsSink`] that drives
-//! `rmstsc_render`'s [`Compositor`] on the session thread, and the hand-over of its output to the
-//! window.
+//! The remote desktop composed on the GPU (the default; `--no-gpu-compose` turns it off): a
+//! [`GraphicsSink`] that drives `rmstsc_render`'s [`Compositor`] on the session thread, and the
+//! hand-over of its output to the window.
 //!
 //! # Threads
 //!
@@ -18,8 +18,9 @@
 //!
 //! # Pictures on the GPU
 //!
-//! With `--gpu-compose` and `--gpu-decode` on DirectX 12, H.264 pictures can arrive as textures the
-//! decoder shares ([`rmstsc_session::graphics::GpuPicture`]). The sink opens each texture once
+//! With GPU composition and GPU decode on DirectX 12 (the default on Windows), H.264 pictures can
+//! arrive as textures the decoder shares ([`rmstsc_session::graphics::GpuPicture`]). A sink whose
+//! importer cannot be set up reports that at once (see "Failures"). The sink opens each texture once
 //! through `rmstsc_platform`'s [`Nv12Importer`] and gives the compositor views of its planes. Before
 //! the compositor records anything that reads a picture, the sink makes the queue's next
 //! submission wait for the picture's fence on the GPU; that submission is the frame's or an earlier
@@ -50,8 +51,10 @@
 //! # Failures
 //!
 //! A command the compositor refuses (unknown surface, short data) changes nothing and is logged at
-//! debug level, as IronRDP's compositor ignores it. A GPU picture that cannot be opened is logged
-//! once as a warning and its update is left out, which leaves that region showing what it showed. Every call runs inside wgpu error scopes on this
+//! debug level, as IronRDP's compositor ignores it. A GPU picture that cannot be opened is reported
+//! once and its update is left out, which leaves that region showing what it showed; the window
+//! learns of it ([`ComposedOutput::gpu_pictures_failure`]) and resumes the connection with H.264
+//! decoded on the CPU, as after a lost device. Every call runs inside wgpu error scopes on this
 //! thread; a GPU error (validation, out of memory, internal) stops composing for the connection:
 //! it is logged once at error level, the picture stops changing, the session goes on, and the next
 //! connection starts again with a new compositor.
@@ -77,6 +80,8 @@ struct Published {
     frames: u64,
     /// The latest sink: its number (one per connection) and its device's loss.
     sink: Option<(u64, DeviceLoss)>,
+    /// Why the latest sink could not use the decoder's pictures on the GPU, if it could not.
+    gpu_failure: Option<String>,
 }
 
 /// The composed desktop as the window sees it. Clones share it.
@@ -107,13 +112,32 @@ impl ComposedOutput {
     }
 
     /// A connection started, composing on the device `loss` watches: no composed texture until
-    /// its first frame.
-    fn connection_started(&self, loss: DeviceLoss) {
+    /// its first frame. Returns the new sink's number.
+    fn connection_started(&self, loss: DeviceLoss) -> u64 {
         let mut p = self.lock();
         p.texture = None;
         p.serial += 1;
         let number = p.sink.as_ref().map_or(1, |(n, _)| n + 1);
         p.sink = Some((number, loss));
+        p.gpu_failure = None;
+        number
+    }
+
+    /// Sink `number` could not use a picture the decoder kept on the GPU (the first reason is kept).
+    /// Only the latest sink's failure counts.
+    fn gpu_pictures_failed(&self, number: u64, why: String) {
+        let mut p = self.lock();
+        if p.sink.as_ref().is_some_and(|(n, _)| *n == number) && p.gpu_failure.is_none() {
+            p.gpu_failure = Some(why);
+        }
+    }
+
+    /// The latest connection's sink number and why, when it could not use the decoder's pictures
+    /// on the GPU: that connection must be resumed with H.264 decoded on the CPU.
+    pub fn gpu_pictures_failure(&self) -> Option<(u64, String)> {
+        let p = self.lock();
+        let (number, _) = p.sink.as_ref()?;
+        p.gpu_failure.clone().map(|why| (*number, why))
     }
 
     /// The window's device was lost: the output (on that device) is never shown again. The window
@@ -124,11 +148,13 @@ impl ComposedOutput {
         p.serial += 1;
     }
 
-    /// The number of the latest connection's sink when its device is lost: that connection draws
-    /// into nothing and must be replaced. `None` while it composes (or before any connection).
+    /// The number of the latest connection's sink when its device is lost (it draws into nothing)
+    /// or it could not use the decoder's pictures on the GPU (its H.264 updates are left out): that
+    /// connection must be replaced. `None` while it composes (or before any connection).
     pub fn stale_sink(&self) -> Option<u64> {
         let p = self.lock();
-        p.sink.as_ref().filter(|(_, loss)| loss.is_lost()).map(|(number, _)| *number)
+        let failed = p.gpu_failure.is_some();
+        p.sink.as_ref().filter(|(_, loss)| failed || loss.is_lost()).map(|(number, _)| *number)
     }
 
     /// A frame was composed; `texture` is a new output to show from now on.
@@ -198,6 +224,36 @@ pub fn sink_factory(display: DisplaySlot, output: ComposedOutput, smoothing: Opt
     if gpu_pictures { factory.with_current_gpu_pictures(move || display.current().gpu_pictures) } else { factory }
 }
 
+/// Whether the compositor works on `device`: one is created (which compiles its shaders and
+/// pipelines) and composes a small frame, inside wgpu error scopes. The window checks this once at
+/// start-up; when it fails, the framebuffer composes on the CPU instead.
+pub fn probe_compositor(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<(), String> {
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+    let composed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut compositor = Compositor::new(device, queue);
+        let whole = gpu::Rect { left: 0, top: 0, right: 16, bottom: 16 };
+        compositor.reset(16, 16);
+        compositor.start_frame();
+        compositor.create_surface(1, 16, 16)?;
+        compositor.map_surface(1, 0, 0)?;
+        compositor.solid_fill(1, gpu::Color { r: 1, g: 2, b: 3 }, &[whole])?;
+        compositor.end_frame();
+        Ok::<(), CompositorError>(())
+    }));
+    // Popped in reverse order; on native backends the futures are ready at once.
+    let errors = [pollster::block_on(internal.pop()), pollster::block_on(memory.pop()), pollster::block_on(validation.pop())];
+    if let Some(error) = errors.into_iter().flatten().next() {
+        return Err(error.to_string());
+    }
+    match composed {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(_) => Err("the compositor panicked while it was set up".to_owned()),
+    }
+}
+
 /// Rows of a [`YuvPicture`] copied into contiguous planes, which the compositor uploads.
 #[derive(Default)]
 struct Planes {
@@ -251,22 +307,38 @@ struct GpuPictures {
     importer: Option<Nv12Importer>,
     /// Pictures used since the last submitted frame, kept until the GPU has read them.
     held: Vec<GpuPicture>,
-    /// A picture could not be used, which was logged once.
+    /// A picture could not be used, which was reported once.
     warned: bool,
+    /// Where a failure is reported, as this sink's.
+    output: ComposedOutput,
+    number: u64,
 }
 
 impl GpuPictures {
-    fn new(device: &wgpu::Device, queue: &wgpu::Queue, imports: bool) -> Self {
-        let importer = imports.then(|| Nv12Importer::new(device, queue)).and_then(|importer| {
-            importer.map_err(|error| tracing::warn!(%error, "pictures on the GPU cannot be opened; such updates are left out")).ok()
-        });
-        Self { importer, held: Vec::new(), warned: false }
+    /// With `imports`, an importer for the device; one that cannot be made is reported at once as
+    /// a failure of this sink, since the connection's decoder then keeps its pictures on the GPU
+    /// for nothing.
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue, imports: bool, output: ComposedOutput, number: u64) -> Self {
+        let mut pictures = Self { importer: None, held: Vec::new(), warned: false, output, number };
+        if imports {
+            match Nv12Importer::new(device, queue) {
+                Ok(importer) => pictures.importer = Some(importer),
+                Err(error) => {
+                    pictures.refuse(format!("cannot open pictures on this device: {error}"));
+                }
+            }
+        }
+        pictures
     }
 
+    /// A picture on the GPU cannot be used: its update is left out, and the window learns (once)
+    /// that this connection must be resumed with H.264 decoded on the CPU. The window logs it.
     fn refuse(&mut self, why: impl std::fmt::Display) -> CompositorError {
         if !self.warned {
             self.warned = true;
-            tracing::warn!(%why, "an H.264 picture on the GPU cannot be composed; such updates are left out");
+            let why = why.to_string();
+            tracing::debug!(%why, sink = self.number, "an H.264 picture on the GPU cannot be composed; such updates are left out until the connection is resumed");
+            self.output.gpu_pictures_failed(self.number, why);
         }
         CompositorError::InvalidPicture("GPU picture not opened")
     }
@@ -343,7 +415,8 @@ impl GpuSink {
     }
 
     fn with_loss(device: &wgpu::Device, queue: &wgpu::Queue, loss: DeviceLoss, output: ComposedOutput, imports: bool) -> Self {
-        output.connection_started(loss.clone());
+        let number = output.connection_started(loss.clone());
+        let gpu = GpuPictures::new(device, queue, imports, output.clone(), number);
         Self {
             device: device.clone(),
             queue: queue.clone(),
@@ -354,7 +427,7 @@ impl GpuSink {
             loss,
             main: Planes::default(),
             aux: Planes::default(),
-            gpu: GpuPictures::new(device, queue, imports),
+            gpu,
             smoothing_log: None,
         }
     }

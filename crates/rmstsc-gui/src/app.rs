@@ -22,9 +22,10 @@ use winit::window::{CursorIcon, CustomCursor, Fullscreen, Window, WindowId};
 use crate::certificate::{CertificateMode, CertificatePrompt, CertificateTrust, Decision, command_line_mode};
 use crate::compose::DisplaySlot;
 use crate::dialog::{ConnectRequest, ConnectionForm, DisplayChoice};
-use crate::display::{DisplayLadder, LossAction, Mode, REPEAT_LIMIT};
+use crate::display::{DisplayLadder, LossAction, Mode, REPEAT_LIMIT, StepDown};
 use crate::frame_log::{FrameLog, Redraw};
 use crate::gpu::{Gpu, UiFrame};
+use crate::path::{CpuDecode, Path};
 use crate::remember;
 use crate::resize::{clamp_size, scale_percent};
 use crate::session::{self, SessionHandle, UserEvent};
@@ -67,14 +68,10 @@ pub struct Settings {
     pub clipboard: bool,
     /// Also use RDP's UDP side channel when the server offers it (on unless `--no-udp`).
     pub udp: bool,
-    /// Ask the server for H.264 with the graphics capability sets mstsc advertises (off by default;
-    /// experimental).
-    pub h264: bool,
-    /// Where H.264 pictures are decoded (the CPU unless `--gpu-decode`).
-    pub decode: rmstsc_session::H264Decode,
-    /// Compose the desktop on the GPU (off by default; experimental).
-    pub gpu_compose: bool,
-    /// With `gpu_compose`: smooth coarse H.264 areas until their final picture (`--smooth-coarse`).
+    /// The display path asked for: H.264, GPU composition and GPU decode, each on unless turned
+    /// off (`crate::path`). What the window then gets is `App::path`.
+    pub asked: crate::path::Asked,
+    /// With GPU composition: smooth coarse H.264 areas until their final picture (`--smooth-coarse`).
     pub smoothing: Option<rmstsc_render::compositor::Smoothing>,
     pub env_password: Option<Secret>,
     /// `--dump-frames`: write the shown picture to files at these times, then close and exit.
@@ -86,25 +83,27 @@ pub struct Settings {
 }
 
 impl Settings {
-    /// H.264 pictures should stay on the GPU: decoded there and composed there.
-    pub fn wants_gpu_pictures(&self) -> bool {
-        self.gpu_compose && self.decode == rmstsc_session::H264Decode::Gpu
-    }
-
-    /// The display the command line asks for.
+    /// The display the command line asks for: H.264 pictures stay on the GPU only on Windows.
     pub fn display_mode(&self) -> Mode {
-        Mode { gpu_pictures: cfg!(windows) && self.wants_gpu_pictures(), gpu_compose: self.gpu_compose, software: false }
+        Mode { gpu_pictures: cfg!(windows) && self.asked.gpu_pictures(), gpu_compose: self.asked.gpu_compose, software: false }
     }
 }
 
-/// A lost device being replaced, while the session composes on the GPU: done once a connection
-/// composing on the new device is up (the server then sends the whole picture again).
+/// A connection composing on the GPU being replaced by a resumed one: done once a connection whose
+/// sink composes is up (the server then sends the whole picture again).
 struct Recovering {
-    /// When the loss was noticed.
+    /// When the problem was noticed.
     since: Instant,
     /// The stale sink the window last asked the session to replace, and when.
     asked: Option<(u64, Instant)>,
+    /// Why: the reconnect card's second line.
+    card: &'static str,
 }
+
+/// The reconnect card while a lost graphics device is replaced.
+const DEVICE_RESET_CARD: &str = "The graphics device was reset · restoring the remote desktop";
+/// The reconnect card while the connection is resumed with H.264 decoded on the CPU.
+const DECODER_FAILED_CARD: &str = "The video decoder failed · restoring the remote desktop";
 
 /// The egui context and its winit glue for `window`, with the style installed. Also whether the
 /// system icon font was found.
@@ -187,8 +186,18 @@ pub struct App {
     display: Option<DisplaySlot>,
     /// Counts the devices built, so news of an earlier device's loss is ignored.
     device_number: u64,
-    /// A lost device was replaced and the session's GPU-composed picture is not back yet.
+    /// A lost device was replaced, or GPU decode failed, and the session's GPU-composed picture is
+    /// not back yet.
     recovering: Option<Recovering>,
+    /// The display path in use, updated with every device the window builds.
+    path: Path,
+    /// Whether the compositor works, checked once on the first device (with GPU composition asked for).
+    compositor: Option<Result<(), String>>,
+    /// Why pictures no longer stay on the GPU for the rest of the run, once that was decided (a
+    /// device without them, a failure during a session, repeated device loss).
+    pictures_off: Option<CpuDecode>,
+    /// The sink whose GPU-picture failure the window has acted on.
+    handled_gpu_failure: Option<u64>,
     /// `--debug-lose-device-at`, taken from the settings.
     lose_device: Option<crate::dump::Schedule>,
     egui: Option<Egui>,
@@ -241,6 +250,8 @@ impl App {
         let remote_keys = settings.remote_keys.take();
         let lose_device = settings.lose_device_at.take();
         let ladder = DisplayLadder::new(settings.display_mode());
+        // Until the first device is built, which decides it.
+        let path = Path::resolve(settings.asked, &Ok(()), &Err(CpuDecode::Unavailable("no graphics device yet".to_owned())));
         let key_proxy = proxy.clone();
         let sink: rmstsc_platform::KeySink = Box::new(move |key, pressed| {
             // Never blocks: the hook must answer Windows quickly.
@@ -276,6 +287,10 @@ impl App {
             display: None,
             device_number: 0,
             recovering: None,
+            path,
+            compositor: None,
+            pictures_off: None,
+            handled_gpu_failure: None,
             lose_device,
             egui: None,
             form: None,
@@ -402,12 +417,17 @@ impl App {
         let scale_factor = Some(scale_percent(window.scale_factor()));
         tracing::info!(width, height, scale_factor, "session size");
         let s = &self.settings;
-        // GPU composition needs the window's device; without one the framebuffer composes.
-        let composed = s.gpu_compose.then(crate::compose::ComposedOutput::default);
+        // GPU composition needs the window's device; without one the framebuffer composes. With
+        // pictures on the GPU, each connection's decoder follows the window's device, and decodes
+        // on the CPU once the device no longer takes them.
+        let gpu_pictures = self.path.gpu_pictures();
+        let composed = self.path.gpu_compose().then(crate::compose::ComposedOutput::default);
         let graphics = composed.as_ref().zip(self.display.as_ref()).map(|(output, display)| {
-            crate::compose::sink_factory(display.clone(), output.clone(), s.smoothing, s.wants_gpu_pictures())
+            crate::compose::sink_factory(display.clone(), output.clone(), s.smoothing, gpu_pictures)
         });
         let composed = composed.filter(|_| graphics.is_some());
+        let decode = if gpu_pictures && graphics.is_some() { rmstsc_session::H264Decode::Gpu } else { rmstsc_session::H264Decode::Cpu };
+        self.handled_gpu_failure = None;
         self.composed_shown = crate::compose::Shown::default();
         self.recovering = None;
         let certificate = self.certificate_mode(&request.host, request.port);
@@ -429,8 +449,8 @@ impl App {
             sound: s.sound,
             clipboard: self.clipboard.backend_factory().map(rmstsc_session::ClipboardFactory::new),
             udp: s.udp.then_some(rmstsc_session::UdpOffer::Default),
-            h264: s.h264,
-            decode: s.decode,
+            h264: self.path.h264,
+            decode,
             graphics,
         };
         self.rejected = None;
@@ -464,6 +484,13 @@ impl App {
             Err(e) => self.open_dialog(Some(format!("Couldn't start the connection: {e}"))),
         }
         self.request_redraw();
+    }
+
+    /// Once per connection: the display path it got, so a log shows what the user saw.
+    fn log_path(&self) {
+        let (h264, composition, decode) = self.path.describe();
+        let (backend, adapter) = self.gpu.as_ref().map_or((None, String::new()), |g| (Some(g.adapter().0), g.adapter().1.to_owned()));
+        tracing::info!(h264 = %h264, composition = %composition, decode = %decode, ?backend, adapter, "display path");
     }
 
     fn set_title(&self, title: &str) {
@@ -594,6 +621,7 @@ impl App {
             SessionEvent::Connecting { .. } => {}
             SessionEvent::Connected => {
                 tracing::info!("connected");
+                self.log_path();
                 self.status = Status::Connected;
                 self.stats.connected(Instant::now());
                 if let Some(dump) = &mut self.dump {
@@ -935,12 +963,32 @@ impl App {
             // Never blocks: wgpu may call this from inside any of its calls.
             let _ = proxy.send_event(UserEvent::DeviceLost { device: number, reason: reason.to_owned() });
         })?;
-        if self.ladder.mode().gpu_pictures && gpu.display_device().gpu_pictures.is_none() {
+        let wanted_pictures = self.ladder.mode().gpu_pictures;
+        if wanted_pictures && gpu.display_device().gpu_pictures.is_none() {
             self.ladder.without_gpu_pictures();
         }
         if gpu.is_software() {
             self.ladder.on_software();
         }
+        // The compositor is checked once, on the first device: without it the framebuffer composes
+        // for the whole run.
+        if self.compositor.is_none() && self.settings.asked.gpu_compose {
+            let probed = gpu.probe_compositor();
+            if let Err(why) = &probed {
+                tracing::warn!(%why, "the GPU compositor cannot be created; the desktop is composed on the CPU");
+                self.ladder.without_gpu_compose();
+            }
+            self.compositor = Some(probed);
+        }
+        let pictures = match &self.pictures_off {
+            Some(why) => Err(why.clone()),
+            None => crate::path::gpu_pictures(cfg!(windows), gpu.adapter().0, gpu.gpu_pictures_status()),
+        };
+        if wanted_pictures && let Err(why) = &pictures {
+            // A later device is not asked for them again (the ladder), so the reason stays.
+            self.pictures_off.get_or_insert_with(|| why.clone());
+        }
+        self.path = Path::resolve(self.settings.asked, self.compositor.as_ref().unwrap_or(&Ok(())), &pictures);
         match &self.display {
             Some(display) => display.set(gpu.display_device()),
             None => self.display = Some(DisplaySlot::new(gpu.display_device())),
@@ -974,6 +1022,9 @@ impl App {
         };
         if let Some(step) = step {
             tracing::warn!("{}", step.describe());
+            if step == StepDown::GpuPicturesOff {
+                self.pictures_off.get_or_insert(CpuDecode::SteppedDown);
+            }
         }
         // Everything on the dead device goes first: the overlay's renderer and textures with it.
         self.gpu = None;
@@ -1002,7 +1053,7 @@ impl App {
                     // Never show a texture of the dead device; the connection is resumed and its
                     // server sends everything again.
                     composed.display_lost();
-                    self.recovering = Some(Recovering { since, asked: None });
+                    self.recovering = Some(Recovering { since, asked: None, card: DEVICE_RESET_CARD });
                 }
                 // The framebuffer has every pixel: the new texture gets all of them.
                 None => session.framebuffer.invalidate(),
@@ -1041,7 +1092,7 @@ impl App {
                 elapsed_ms = now.saturating_duration_since(recovering.since).as_millis(),
                 ?backend,
                 adapter,
-                "display recovered: the session composes on the new graphics device"
+                "display recovered: the resumed connection composes"
             );
             self.recovering = None;
             self.request_redraw();
@@ -1050,9 +1101,35 @@ impl App {
         if recovering.asked.is_some_and(|(asked, at)| asked == sink && now.saturating_duration_since(at) < RESET_RETRY) {
             return;
         }
-        tracing::info!(sink, "asking the session to resume the connection on the new graphics device");
+        tracing::info!(sink, "asking the session to resume the connection");
         session.display_reset.request();
         recovering.asked = Some((sink, now));
+    }
+
+    /// The running connection could not use the decoder's pictures on the GPU (they could not be
+    /// opened on the window's device, or came from another adapter): its H.264 updates are left
+    /// out. From now on H.264 is decoded on the CPU for this run, and the connection is resumed the
+    /// way a lost device resumes it (`resume_stale_connection`): with the reconnect cookie, not
+    /// counted as a reconnect attempt, and never retried after a failed login.
+    fn gpu_pictures_failed(&mut self, now: Instant) {
+        let Some(session) = &self.session else { return };
+        let Some((sink, why)) = session.composed.as_ref().and_then(crate::compose::ComposedOutput::gpu_pictures_failure) else { return };
+        if self.handled_gpu_failure == Some(sink) {
+            return;
+        }
+        self.handled_gpu_failure = Some(sink);
+        tracing::warn!(%why, sink, "the GPU decoder's pictures cannot be used; resuming the connection with H.264 decoded on the CPU");
+        self.pictures_off = Some(CpuDecode::FailedInSession(why.clone()));
+        self.path.cpu_decode = Some(CpuDecode::FailedInSession(why));
+        self.ladder.without_gpu_pictures();
+        // The resumed connection's decoder asks the display which adapter takes pictures.
+        if let Some(display) = &self.display {
+            display.set(crate::compose::DisplayDevice { gpu_pictures: None, ..display.current() });
+        }
+        if self.recovering.is_none() {
+            self.recovering = Some(Recovering { since: now, asked: None, card: DECODER_FAILED_CARD });
+        }
+        self.request_redraw();
     }
 
     /// `--debug-lose-device-at`: destroys the window's device at every time now due.
@@ -1121,9 +1198,7 @@ impl App {
                 pan: self.pan,
             });
         let card = self.status.text(Instant::now()).or_else(|| {
-            self.recovering
-                .as_ref()
-                .map(|_| ("Reconnecting…".to_owned(), "The graphics device was reset · restoring the remote desktop".to_owned()))
+            self.recovering.as_ref().map(|r| ("Reconnecting…".to_owned(), r.card.to_owned()))
         });
         let dim = if card.is_some() { RECONNECT_DIM } else { 0.0 };
         let can_remember = self.store.is_available();
@@ -1371,6 +1446,7 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.lose_device_due();
+        self.gpu_pictures_failed(Instant::now());
         self.resume_stale_connection(Instant::now());
         self.remote_keys_due();
         self.dump_due();

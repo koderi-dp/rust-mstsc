@@ -16,6 +16,7 @@ mod display;
 mod gpu;
 mod icon;
 mod icons;
+mod path;
 mod remember;
 mod remote_keys;
 mod resize;
@@ -92,21 +93,31 @@ pub struct Args {
     /// Accepted for compatibility: the UDP side channel is on by default.
     #[arg(long, hide = true, conflicts_with = "no_udp")]
     udp: bool,
-    /// Ask the server for H.264 (as mstsc does). Experimental: the picture has not been checked yet.
+    /// Do not ask the server for H.264; it then sends ClearCodec and RemoteFX Progressive. By
+    /// default H.264 is asked for, as mstsc does.
     #[arg(long)]
+    no_h264: bool,
+    /// Accepted for compatibility: H.264 is asked for by default.
+    #[arg(long, hide = true, conflicts_with = "no_h264")]
     h264: bool,
-    /// Decode H.264 on the GPU. Experimental. With --gpu-compose on Windows the pictures stay on the
-    /// GPU (the window then runs on DirectX 12); otherwise they are copied back to memory, which is
-    /// slower than CPU decode for desktop content (measured 2026-12-10).
+    /// Decode H.264 on the CPU. By default it is decoded on the GPU where the pictures can stay
+    /// there (Windows, the window on DirectX 12), and on the CPU elsewhere.
     #[arg(long)]
+    no_gpu_decode: bool,
+    /// Accepted for compatibility: GPU decode is on by default where it can work.
+    #[arg(long, hide = true, conflicts_with = "no_gpu_decode")]
     gpu_decode: bool,
-    /// Compose the remote desktop on the GPU: colour conversion and the H.264 merge run in shaders.
-    /// Experimental.
+    /// Compose the remote desktop on the CPU and upload it, as before GPU composition; implies
+    /// --no-gpu-decode. By default it is composed on the GPU (colour conversion and the H.264
+    /// merge in shaders), with the CPU as the fallback when that cannot be set up.
     #[arg(long)]
+    no_gpu_compose: bool,
+    /// Accepted for compatibility: GPU composition is on by default.
+    #[arg(long, hide = true, conflicts_with = "no_gpu_compose")]
     gpu_compose: bool,
     /// Experimental: smooth areas the host has sent only in coarse quality, until the final
     /// picture arrives
-    #[arg(long, requires = "gpu_compose")]
+    #[arg(long, conflicts_with = "no_gpu_compose")]
     smooth_coarse: bool,
     /// Diagnostic: tint the areas --smooth-coarse smooths
     #[arg(long, requires = "smooth_coarse")]
@@ -165,6 +176,11 @@ fn smoothing(args: &Args) -> Option<rmstsc_render::compositor::Smoothing> {
     })
 }
 
+/// The display path the command line asks for (`crate::path`): everything on unless turned off.
+fn asked(args: &Args) -> path::Asked {
+    path::Asked::from_flags(args.no_h264, args.no_gpu_compose, args.no_gpu_decode)
+}
+
 /// Same exit codes as the headless client (docs/reference.md).
 fn exit_code(reason: StopReason) -> u8 {
     match reason {
@@ -204,6 +220,7 @@ fn main() -> ExitCode {
     // Alt+Tab. mstsc registers raw input for the mouse only.
     event_loop.listen_device_events(winit::event_loop::DeviceEvents::Never);
     let smoothing = smoothing(&args);
+    let asked = asked(&args);
     let settings = app::Settings {
         host: args.host,
         port: args.port,
@@ -218,9 +235,7 @@ fn main() -> ExitCode {
         sound: !args.no_sound,
         clipboard: !args.no_clipboard,
         udp: !args.no_udp,
-        h264: args.h264,
-        decode: if args.gpu_decode { rmstsc_session::H264Decode::Gpu } else { rmstsc_session::H264Decode::Cpu },
-        gpu_compose: args.gpu_compose,
+        asked,
         smoothing,
         env_password,
         dump: args.dump_frames.map(|dir| dump::DumpPlan::new(dir, &args.dump_at)),
@@ -286,44 +301,65 @@ mod tests {
     }
 
     #[test]
-    fn h264_is_off_by_default_in_the_gui_args() {
+    fn h264_is_on_by_default_in_the_gui_args() {
         let args = Args::try_parse_from(["rmstsc-gui"]).unwrap();
-        assert!(!args.h264);
-        let args = Args::try_parse_from(["rmstsc-gui", "--h264"]).unwrap();
-        assert!(args.h264);
+        assert!(!args.no_h264);
+        assert!(Args::try_parse_from(["rmstsc-gui", "--no-h264"]).unwrap().no_h264);
+        // `--h264` is still accepted and changes nothing.
+        assert!(!Args::try_parse_from(["rmstsc-gui", "--h264"]).unwrap().no_h264);
+        assert!(Args::try_parse_from(["rmstsc-gui", "--h264", "--no-h264"]).is_err());
     }
 
     #[test]
-    fn h264_decodes_on_the_cpu_unless_gpu_decode_is_given_in_the_gui_args() {
-        assert!(!Args::try_parse_from(["rmstsc-gui"]).unwrap().gpu_decode);
-        assert!(Args::try_parse_from(["rmstsc-gui", "--gpu-decode"]).unwrap().gpu_decode);
+    fn gpu_decode_is_on_by_default_in_the_gui_args() {
+        assert!(!Args::try_parse_from(["rmstsc-gui"]).unwrap().no_gpu_decode);
+        assert!(Args::try_parse_from(["rmstsc-gui", "--no-gpu-decode"]).unwrap().no_gpu_decode);
+        // `--gpu-decode` is still accepted and changes nothing.
+        assert!(!Args::try_parse_from(["rmstsc-gui", "--gpu-decode"]).unwrap().no_gpu_decode);
+        assert!(Args::try_parse_from(["rmstsc-gui", "--gpu-decode", "--no-gpu-decode"]).is_err());
         assert!(Args::try_parse_from(["rmstsc-gui", "--cpu-decode"]).is_err());
     }
 
     #[test]
-    fn gpu_compose_is_off_by_default_in_the_gui_args() {
-        assert!(!Args::try_parse_from(["rmstsc-gui"]).unwrap().gpu_compose);
-        let args = Args::try_parse_from(["rmstsc-gui", "--gpu-compose"]).unwrap();
-        assert!(args.gpu_compose);
-        // Independent of the codec and of where it is decoded.
-        assert!(!args.h264 && !args.gpu_decode);
-        let all = Args::try_parse_from(["rmstsc-gui", "--gpu-compose", "--h264", "--gpu-decode"]).unwrap();
-        assert!(all.gpu_compose && all.h264 && all.gpu_decode);
+    fn gpu_compose_is_on_by_default_in_the_gui_args() {
+        assert!(!Args::try_parse_from(["rmstsc-gui"]).unwrap().no_gpu_compose);
+        assert!(Args::try_parse_from(["rmstsc-gui", "--no-gpu-compose"]).unwrap().no_gpu_compose);
+        // `--gpu-compose` is still accepted and changes nothing.
+        assert!(!Args::try_parse_from(["rmstsc-gui", "--gpu-compose"]).unwrap().no_gpu_compose);
+        assert!(Args::try_parse_from(["rmstsc-gui", "--gpu-compose", "--no-gpu-compose"]).is_err());
+        // The old way of asking for the fast path still parses.
+        assert!(Args::try_parse_from(["rmstsc-gui", "--gpu-compose", "--h264", "--gpu-decode"]).is_ok());
     }
 
     #[test]
-    fn smooth_coarse_is_off_by_default_and_needs_gpu_compose() {
+    fn the_gui_args_ask_for_the_fast_path_unless_turned_off() {
+        use crate::path::Asked;
+
+        let asked = |flags: &[&str]| super::asked(&Args::try_parse_from(["rmstsc-gui"].iter().chain(flags)).unwrap());
+        assert_eq!(asked(&[]), Asked::DEFAULT);
+        assert_eq!(asked(&["--h264", "--gpu-compose", "--gpu-decode"]), Asked::DEFAULT);
+        assert_eq!(asked(&["--no-h264"]), Asked { h264: false, gpu_compose: true, gpu_decode: false });
+        assert_eq!(asked(&["--no-gpu-decode"]), Asked { h264: true, gpu_compose: true, gpu_decode: false });
+        // Rejected as a flag error before; now no composition means no GPU decode.
+        assert_eq!(asked(&["--no-gpu-compose"]), Asked { h264: true, gpu_compose: false, gpu_decode: false });
+        assert_eq!(asked(&["--no-gpu-compose", "--gpu-decode"]), Asked { h264: true, gpu_compose: false, gpu_decode: false });
+    }
+
+    #[test]
+    fn smooth_coarse_is_off_by_default_and_cannot_go_with_no_gpu_compose() {
         use rmstsc_render::compositor::Smoothing;
 
         let args = Args::try_parse_from(["rmstsc-gui"]).unwrap();
         assert!(!args.smooth_coarse && !args.smooth_debug);
         assert_eq!(super::smoothing(&args), None);
-        let error = Args::try_parse_from(["rmstsc-gui", "--smooth-coarse"]).unwrap_err();
-        assert_eq!(error.kind(), clap::error::ErrorKind::MissingRequiredArgument);
-        assert!(error.to_string().contains("--gpu-compose"), "{error}");
-        let args = Args::try_parse_from(["rmstsc-gui", "--gpu-compose", "--smooth-coarse"]).unwrap();
-        assert!(args.smooth_coarse && !args.smooth_debug);
-        assert_eq!(super::smoothing(&args), Some(Smoothing { threshold: 36, debug: false }));
+        let error = Args::try_parse_from(["rmstsc-gui", "--smooth-coarse", "--no-gpu-compose"]).unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        assert!(error.to_string().contains("--no-gpu-compose"), "{error}");
+        for flags in [&["--smooth-coarse"][..], &["--gpu-compose", "--smooth-coarse"]] {
+            let args = Args::try_parse_from(["rmstsc-gui"].iter().chain(flags)).unwrap();
+            assert!(args.smooth_coarse && !args.smooth_debug);
+            assert_eq!(super::smoothing(&args), Some(Smoothing { threshold: 36, debug: false }));
+        }
     }
 
     #[test]

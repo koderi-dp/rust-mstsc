@@ -53,12 +53,20 @@ pub(crate) fn validation_callback(pin: Option<[u8; 32]>, rejected: Option<Reject
             slot.put(ServerCertificate::describe(der, error, std::time::SystemTime::now()));
         }
         let fingerprint = format_sha256(&fingerprint);
-        match pin {
-            Some(_) => tracing::warn!(endpoint, error, sha256 = %fingerprint, "server certificate rejected: it does not match the pinned fingerprint"),
-            None => tracing::warn!(endpoint, error, sha256 = %fingerprint, "server certificate rejected; to trust exactly this certificate, pass --cert-sha256 {fingerprint}"),
-        }
+        let message = rejection_message(pin.is_some(), rejected.is_some(), &fingerprint);
+        tracing::warn!(endpoint, error, sha256 = %fingerprint, "{message}");
         false
     })
+}
+
+/// The warning for a rejected certificate. Only where nobody is asked (the headless client) does
+/// it name `--cert-sha256`; the window asks the user instead (`asks`).
+fn rejection_message(pinned: bool, asks: bool, fingerprint: &str) -> String {
+    match (pinned, asks) {
+        (true, _) => "server certificate rejected: it does not match the pinned fingerprint".to_owned(),
+        (false, true) => "server certificate rejected; the user is asked whether to trust it".to_owned(),
+        (false, false) => format!("server certificate rejected; to trust exactly this certificate, pass --cert-sha256 {fingerprint}"),
+    }
 }
 
 #[cfg(test)]
@@ -104,6 +112,18 @@ mod tests {
     #[test] fn callback_without_a_pin_rejects_everything() {
         let cb = validation_callback(None, None);
         assert!(!cb(b"anything", "h:3389", "UnknownIssuer"));
+    }
+    #[test] fn the_rejection_names_the_flag_only_where_no_one_is_asked() {
+        let fp = "ab".repeat(32);
+        let cli = rejection_message(false, false, &fp);
+        assert!(cli.contains(&format!("--cert-sha256 {fp}")), "{cli}");
+        let window = rejection_message(false, true, &fp);
+        assert!(!window.contains("--cert-sha256"), "{window}");
+        assert!(window.contains("asked"), "{window}");
+        for asks in [false, true] {
+            let pinned = rejection_message(true, asks, &fp);
+            assert!(pinned.contains("does not match the pinned fingerprint") && !pinned.contains("--cert-sha256 "), "{pinned}");
+        }
     }
     #[test] fn a_rejected_certificate_is_left_for_the_run_and_an_accepted_one_is_not() {
         let slot = RejectedSlot::default();

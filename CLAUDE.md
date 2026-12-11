@@ -153,5 +153,11 @@ Left open on purpose: no "TCP + UDP" indicator, connect timeouts unchanged.
 UDP became the default on 2026-12-11 (plan 3).
 
 Plan 3 (hardware decode) is in progress on branch `feat/hardware-decode`.
+Tasks 1 to 6 are in `master`. Since 2026-12-11 the window needs no options:
+it asks about an untrusted certificate, uses UDP, asks for H.264, composes on
+the GPU and decodes on the GPU where DirectX 12 allows, each with a fallback
+(`crates/rmstsc-gui/src/path.rs`); `--no-udp`, `--no-h264`,
+`--no-gpu-compose` and `--no-gpu-decode` turn pieces off. Open: decode slows
+5 to 8 times on battery (seen once, cause not confirmed), task 7.
 The goal to judge it by: 60 frames per second with GPU decode and a 3 to 5 ms
 round trip against the test VM.

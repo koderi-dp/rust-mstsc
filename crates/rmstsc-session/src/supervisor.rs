@@ -55,8 +55,9 @@ impl RetryNow {
 
 /// Asks the supervisor to replace the current connection by a resumed one, because the window lost
 /// what the connection had drawn: its graphics device was lost, and with a desktop composed on the
-/// GPU the surfaces and the cache went with it. Only a new connection makes the server send
-/// everything again.
+/// GPU the surfaces and the cache went with it. The window also asks when the GPU decoder's pictures
+/// cannot be used, so the resumed connection decodes H.264 on the CPU. Only a new connection makes
+/// the server send everything again.
 ///
 /// The supervisor ends the connection as a dropped link would end it, and resumes it the same way:
 /// with the reconnect cookie, through the engine's own prompt. That one resume is answered at once
