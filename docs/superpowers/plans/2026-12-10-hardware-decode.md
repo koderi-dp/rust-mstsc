@@ -422,7 +422,29 @@ waves).
 - What the values do show: the refinement itself. A changed area arrives at quality 44 (QP 38)
   and is re-sent at 72 and then 100 (QP 22), which is the "wave". A filter of our own could use
   exactly that: smooth a rectangle while its quality is below 100, stop when it reaches 100.
-- [ ] Decision for the user: no filter, or our own filter keyed on quality below 100.
+- [x] Decision (the user, 2026-12-11): build our own filter keyed on quality below 100, as an
+  option. No ready-made open-source filter fits (FFmpeg's are CPU and mostly GPL; mpv's and
+  libplacebo's are GLSL for another pipeline and know nothing of RDP's rectangles).
+- [x] `--smooth-coarse` (with `--gpu-compose`; `--smooth-debug` tints where it is active). A
+  per-surface mask marks pixels whose latest H.264 luma picture had quality below 100; their
+  output goes through mstsc's two-pass 8-tap rule in integer arithmetic (average when the range
+  of a channel is below the threshold, default 36; 4-pixel border unfiltered). The stored
+  surface is not changed; uploads, fills and final-quality pictures clear the mask, copies
+  carry it. Exact against a CPU reference in tests. Cost on the Adreno X2-90: about 1.5 ms of
+  GPU time for a fully masked 2880 x 1800 surface, nothing when off.
+- [x] First look against the test VM (2026-12-11, YouTube video in the page, 2880 x 1800):
+  the mask covers the video area and nothing else (about 2 million pixels masked, 60 to 90
+  million pixels filtered per second), no warnings, frame times unchanged. Same frame with and
+  without the filter (the rule applied offline to an unfiltered dump, 640 x 360 crop):
+  - threshold 36 (mstsc's): blocks in flat areas (a car window, a wall) are gone, strong edges
+    and subtitles stay sharp, but fine texture is visibly blurred (masonry joints, a face):
+    81 % of pixels changed, mean change 3.1 of 255;
+  - threshold 14: the blocks in flat areas are still removed and most texture is kept: 64 % of
+    pixels changed, mean change 1.5.
+  Judged by the agent from still pictures, not in motion and not by the user yet.
+- [ ] Open: a threshold option and its default; the user's look in motion; text while
+  scrolling (the "waves"), not looked at yet; the host-side analysis of when the encoder
+  refines (the user is running it on an x64 machine).
 
 ## Task 6: Fallbacks and device loss
 
