@@ -1,6 +1,10 @@
 //! Windowed RDP client (plan 2). Without a host, user and password the connection dialog opens;
 //! the password comes from the dialog, a password saved with "Remember password", or (for scripted
 //! runs) the `RMSTSC_PASSWORD` environment variable. It is never a command-line option.
+//!
+//! On Windows it is a GUI-subsystem program, so a double click opens no console window; started
+//! from a terminal, it writes to that terminal's console (`rmstsc_platform::console`).
+#![windows_subsystem = "windows"]
 
 mod app;
 mod dialog;
@@ -31,7 +35,13 @@ use winit::event_loop::EventLoop;
 
 /// The password is deliberately not an option.
 #[derive(clap::Parser, Debug)]
-#[command(name = "rmstsc-gui", about = "Windowed RDP client")]
+#[command(
+    name = "rmstsc-gui",
+    about = "Windowed RDP client",
+    after_help = "On Windows this is a window program: PowerShell and cmd do not wait for it to end, so \
+                  its output can appear after the prompt has returned. To wait for it and get its exit \
+                  code, use 'Start-Process -Wait -PassThru' (PowerShell) or 'start /wait' (cmd)."
+)]
 pub struct Args {
     /// The computer to connect to; without it the connection dialog opens.
     host: Option<String>,
@@ -161,6 +171,8 @@ fn exit_code(reason: StopReason) -> u8 {
 }
 
 fn main() -> ExitCode {
+    // Before anything writes: give output that has nowhere to go the terminal's console, if any.
+    let console = rmstsc_platform::console::attach_to_parent();
     let args = Args::parse();
     // Optional: lets scripted runs connect without the dialog.
     let env_password = std::env::var("RMSTSC_PASSWORD").ok().map(Secret::new);
@@ -172,6 +184,7 @@ fn main() -> ExitCode {
             .with(rmstsc::logging::log_filter(args.log_graphics))
             .init();
     }
+    tracing::debug!(?console, "console for standard output and error");
     let event_loop = match EventLoop::<session::UserEvent>::with_user_event().build() {
         Ok(event_loop) => event_loop,
         Err(e) => {

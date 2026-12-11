@@ -37,6 +37,10 @@ windows = { workspace = true, features = [
     "Win32_System_IO",
     "Win32_Graphics_Direct3D12",
     "Win32_Graphics_Dxgi_Common",
+    # Console output for the GUI-subsystem window program (`console`).
+    "Win32_System_Console",
+    "Win32_Storage_FileSystem",
+    "Win32_Security",
 ] }
 
 [target.'cfg(windows)'.dev-dependencies]

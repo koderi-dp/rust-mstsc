@@ -5,6 +5,7 @@
 
 mod accent;
 mod clipboard;
+pub mod console;
 mod credentials;
 mod system_keys;
 mod fallback;
