@@ -94,6 +94,10 @@ pub struct Args {
     /// Diagnostic: tint the areas --smooth-coarse smooths
     #[arg(long, requires = "smooth_coarse")]
     smooth_debug: bool,
+    /// Experimental: with --smooth-coarse, average only where a colour channel varies by less
+    /// than N of 255 (default 36; lower keeps more texture)
+    #[arg(long, value_name = "N", requires = "smooth_coarse", value_parser = clap::value_parser!(u8).range(1..=255))]
+    smooth_threshold: Option<u8>,
     /// Diagnostic: write the picture being shown to PNG files in DIR at the times given by
     /// --dump-at, then exit
     #[arg(long, value_name = "DIR")]
@@ -129,9 +133,13 @@ impl From<Scale> for ScaleMode {
     }
 }
 
-/// The compositor's smoothing for `--smooth-coarse` and `--smooth-debug`.
+/// The compositor's smoothing for `--smooth-coarse`, `--smooth-threshold` and `--smooth-debug`.
 fn smoothing(args: &Args) -> Option<rmstsc_render::compositor::Smoothing> {
-    args.smooth_coarse.then(|| rmstsc_render::compositor::Smoothing { debug: args.smooth_debug, ..Default::default() })
+    use rmstsc_render::compositor::Smoothing;
+    args.smooth_coarse.then(|| {
+        let default = Smoothing::default();
+        Smoothing { threshold: args.smooth_threshold.unwrap_or(default.threshold), debug: args.smooth_debug }
+    })
 }
 
 /// Same exit codes as the headless client (docs/reference.md).
@@ -285,6 +293,33 @@ mod tests {
         assert!(error.to_string().contains("--smooth-coarse"), "{error}");
         let args = Args::try_parse_from(["rmstsc-gui", "--gpu-compose", "--smooth-coarse", "--smooth-debug"]).unwrap();
         assert_eq!(super::smoothing(&args), Some(Smoothing { threshold: 36, debug: true }));
+    }
+
+    #[test]
+    fn smooth_threshold_defaults_to_36_and_takes_1_to_255() {
+        use rmstsc_render::compositor::Smoothing;
+
+        let base = ["rmstsc-gui", "--gpu-compose", "--smooth-coarse"];
+        let args = Args::try_parse_from(base).unwrap();
+        assert_eq!(super::smoothing(&args), Some(Smoothing { threshold: 36, debug: false }));
+        for (value, threshold) in [("14", 14u8), ("1", 1), ("255", 255)] {
+            let args = Args::try_parse_from(base.iter().copied().chain(["--smooth-threshold", value])).unwrap();
+            assert_eq!(super::smoothing(&args), Some(Smoothing { threshold, debug: false }), "{value}");
+        }
+        let args = Args::try_parse_from(base.iter().copied().chain(["--smooth-debug", "--smooth-threshold", "20"])).unwrap();
+        assert_eq!(super::smoothing(&args), Some(Smoothing { threshold: 20, debug: true }));
+        for value in ["0", "256", "-1", "abc"] {
+            let flag = format!("--smooth-threshold={value}");
+            let error = Args::try_parse_from(base.iter().copied().chain([flag.as_str()])).unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation, "{value}: {error}");
+        }
+    }
+
+    #[test]
+    fn smooth_threshold_needs_smooth_coarse() {
+        let error = Args::try_parse_from(["rmstsc-gui", "--gpu-compose", "--smooth-threshold", "14"]).unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+        assert!(error.to_string().contains("--smooth-coarse"), "{error}");
     }
 
     #[test]

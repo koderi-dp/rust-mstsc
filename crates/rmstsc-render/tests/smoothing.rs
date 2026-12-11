@@ -355,6 +355,30 @@ fn range_35_is_smoothed_and_range_36_is_not() {
 }
 
 #[test]
+fn a_threshold_of_14_smooths_range_13_and_keeps_range_14() {
+    let Some((_turn, gpu)) = gpu("a_threshold_of_14_smooths_range_13_and_keeps_range_14") else { return };
+    let (w, h) = (32u16, 16u16);
+    let fourteen = Some(Smoothing { threshold: 14, ..Smoothing::default() });
+    for (range, smoothed) in [(13u8, true), (14, false), (12, true), (15, false)] {
+        // Columns alternating between 100 and 100 + range; every row the same.
+        let pic = Pic::grey(w, h, |x, _| if x % 2 == 0 { 100 } else { 100 + range });
+        let mut compositor = single(gpu, w, h, fourteen);
+        let mut mask = Mask::new(w, h);
+        compositor.avc420(1, &pic.planes(), &[region(rect(0, 0, w, h), 72)]).unwrap();
+        mask.set(rect(0, 0, w, h), true);
+        compositor.end_frame();
+        let stored = surface(gpu, &compositor, 1);
+        let shown = output(gpu, &compositor);
+        let want = reference(&stored, &mask.bits, mask.width, mask.height, 14);
+        assert_same(&shown, &want, mask.width, &format!("threshold 14, range {range}"));
+        let i = (8 * usize::from(w) + 13) * 4;
+        assert_eq!(stored[i], 100 + range, "range {range}: the stored pixel");
+        let expected = if smoothed { ((4 * 100 + 4 * (100 + u32::from(range)) + 4) >> 3) as u8 } else { 100 + range };
+        assert_eq!(shown[i], expected, "threshold 14, range {range}");
+    }
+}
+
+#[test]
 fn the_border_of_a_masked_area_is_left_unfiltered_four_pixels_deep() {
     let Some((_turn, gpu)) = gpu("the_border_of_a_masked_area_is_left_unfiltered_four_pixels_deep") else { return };
     let (w, h) = (40u16, 40u16);
