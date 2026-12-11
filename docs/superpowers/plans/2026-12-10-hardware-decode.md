@@ -465,8 +465,10 @@ waves).
   So the blocks are the H.264 encoder's coarse first pass on the host, and a client-side
   filter does not hide them. mstsc always takes H.264 from this host, which fits the user
   having seen the same waves there.
-- [ ] Open: what to do with `--smooth-coarse` (it removes blocks in video at the cost of
-  texture, does nothing useful for dark flat areas); whether `--h264` should stay off by
+- [x] `--smooth-coarse` stays as an experimental option, off by default (the user,
+  2026-12-11): it removes blocks in video at the cost of texture and does nothing useful for
+  dark flat areas.
+- [ ] Open: whether `--h264` should stay off by
   default for desktop work; whether the host can be made to start at a higher quality (image
   quality policy on the host, or what the client reports for bandwidth; the host-side analysis
   is with the user).
