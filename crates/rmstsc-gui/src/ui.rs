@@ -241,7 +241,7 @@ fn dialog(
                 ui.colored_label(ui.visuals().error_fg_color, error);
             }
             ui.add_space(14.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            button_row(ui, |ui| {
                 if ui.add(style::primary_button(ui.ctx(), "Connect")).clicked() {
                     actions.push(UiAction::Connect);
                 }
@@ -252,6 +252,14 @@ fn dialog(
         });
     });
     shown.response.rect.size()
+}
+
+/// A row of buttons along the right edge, only as tall as a button. `Ui::with_layout` would take all
+/// the height left in the window, and the window is sized to what was drawn, so a window that
+/// was tall once (the session's size) would stay tall.
+fn button_row(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    let size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+    ui.allocate_ui_with_layout(size, egui::Layout::right_to_left(egui::Align::Center), add);
 }
 
 /// Width of the certificate prompt's text.
@@ -292,7 +300,7 @@ fn certificate_prompt(ctx: &Context, prompt: &mut CertificatePrompt, actions: &m
             ui.checkbox(&mut prompt.remember, "Don't ask again for this computer");
             ui.add_space(14.0);
             let mut chosen = None;
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            button_row(ui, |ui| {
                 if ui.add(style::primary_button(ui.ctx(), "Cancel")).clicked() {
                     chosen = Some(UiAction::CertificateCancel);
                 }
@@ -488,4 +496,37 @@ fn info_panel(ctx: &Context, info: &InfoPanel, icons: bool, top: f32, actions: &
             }
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rmstsc_session::ServerCertificate;
+    use std::time::SystemTime;
+
+    /// Draws `draw` twice in a tall window (egui sizes an area on its second pass) and returns the
+    /// size it reports for the window.
+    fn drawn_size(mut draw: impl FnMut(&Context) -> Vec2) -> Vec2 {
+        let ctx = Context::default();
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 1000.0))),
+            ..Default::default()
+        };
+        let mut size = Vec2::ZERO;
+        for _ in 0..3 {
+            let mut output = ctx.run_ui(input(), |root| size = draw(root.ctx()));
+            output.textures_delta.clear();
+        }
+        size
+    }
+
+    #[test]
+    fn the_certificate_prompt_is_as_tall_as_its_content_even_in_a_tall_window() {
+        let mut certificate = ServerCertificate::describe(b"certificate", "invalid peer certificate: UnknownIssuer", SystemTime::UNIX_EPOCH);
+        certificate.subject = "CN=host.lan".into();
+        certificate.issuer = "CN=host.lan".into();
+        let mut prompt = CertificatePrompt::new("host.lan", 3389, certificate, crate::certificate::CertificateMode::System);
+        let size = drawn_size(|ctx| certificate_prompt(ctx, &mut prompt, &mut Vec::new()));
+        assert!(size.y > 150.0 && size.y < 520.0, "prompt height {}", size.y);
+    }
 }
