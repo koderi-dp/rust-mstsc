@@ -451,9 +451,25 @@ waves).
   not blurred at either threshold (their contrast is far above it); the filter only removes the
   faint noise around letters. Threshold 36 changes 31 % of pixels by 1.2 of 255 on average,
   threshold 14 changes 20 % by 0.4. Judged by the agent from still pictures.
-- [ ] Open: the default threshold (36 blurs video texture, 14 looked better on one frame); the
-  user's look in motion; whether the option becomes default with `--gpu-compose`; the host-side
-  analysis of when the encoder refines (the user is running it on an x64 machine).
+- [x] The user's look in motion (2026-12-11): no visible difference with the filter at either
+  threshold; the artefacts are most visible when scrolling Settings in dark mode.
+- [x] That case reproduced unattended (`--remote-keys` now also takes `move:`, `click` and
+  `wheel:`; Settings > Installed apps on the VM, wheel up and down, dumps mid-scroll):
+  - With `--h264` the flat dark background arrives as patches of 16-pixel blocks that differ by
+    1 to 3 levels of 255 (quality 44, QP 38), plus ringing around text. The mask covers the
+    whole scrolling area, so the filter does run, but an 8-tap average only turns each step into
+    a short ramp; the patches stay. A wider flat-area filter (deband style, radius 4 to 16,
+    tried offline) reduces them a little and does not remove them.
+  - Without `--h264` (the default: Progressive and ClearCodec) the same background is clean
+    mid-scroll; there the coarse stage shows as blurred text that sharpens, not as blocks.
+  So the blocks are the H.264 encoder's coarse first pass on the host, and a client-side
+  filter does not hide them. mstsc always takes H.264 from this host, which fits the user
+  having seen the same waves there.
+- [ ] Open: what to do with `--smooth-coarse` (it removes blocks in video at the cost of
+  texture, does nothing useful for dark flat areas); whether `--h264` should stay off by
+  default for desktop work; whether the host can be made to start at a higher quality (image
+  quality policy on the host, or what the client reports for bandwidth; the host-side analysis
+  is with the user).
 
 ## Task 6: Fallbacks and device loss
 
