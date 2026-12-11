@@ -65,7 +65,7 @@ pub struct Settings {
     pub sound: bool,
     /// Share the clipboard with the session.
     pub clipboard: bool,
-    /// Also use RDP's UDP side channel when the server offers it (off by default; experimental).
+    /// Also use RDP's UDP side channel when the server offers it (on unless `--no-udp`).
     pub udp: bool,
     /// Ask the server for H.264 with the graphics capability sets mstsc advertises (off by default;
     /// experimental).

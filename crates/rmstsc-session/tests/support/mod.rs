@@ -107,28 +107,42 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Hybrid (TLS + CredSSP, so wrong credentials fail authentication) with a self-signed certificate, user "user" / password "pass", 800x600 solid desktop.
 pub async fn spawn_test_server() -> anyhow::Result<TestServer> {
-    spawn_server(false, false, false).await
+    spawn_server(false, false, false, None).await
+}
+
+/// Like `spawn_test_server` but offers RDP's UDP side channel (with Soft-Sync), listening for the
+/// client's UDP handshake on the address `udp_bind` picks from the server's TCP address. A client
+/// sends its handshake to the address it reached the server at over TCP, so the TCP address
+/// itself gives a working side channel; any other port leaves the client's datagrams to whatever
+/// listens there.
+pub async fn spawn_udp_test_server(udp_bind: fn(SocketAddr) -> SocketAddr) -> anyhow::Result<TestServer> {
+    spawn_server(false, false, false, Some(udp_bind)).await
 }
 
 /// Like `spawn_test_server` but also issues an auto-reconnect cookie, so a client that loses the
 /// connection can resume the session without sending credentials again.
 pub async fn spawn_cookie_test_server() -> anyhow::Result<TestServer> {
-    spawn_server(false, true, false).await
+    spawn_server(false, true, false, None).await
 }
 
 /// Like `spawn_test_server` but offers plain TLS security only (no CredSSP), so a wrong password is
 /// rejected by the server after the TLS handshake instead of during NLA.
 pub async fn spawn_tls_only_test_server() -> anyhow::Result<TestServer> {
-    spawn_server(true, false, false).await
+    spawn_server(true, false, false, None).await
 }
 
 /// Like `spawn_test_server` but the desktop is static after the first frame: an idle server
 /// that sends nothing, like a real one whose screen does not change.
 pub async fn spawn_static_test_server() -> anyhow::Result<TestServer> {
-    spawn_server(false, false, true).await
+    spawn_server(false, false, true, None).await
 }
 
-async fn spawn_server(tls_only: bool, cookie: bool, static_desktop: bool) -> anyhow::Result<TestServer> {
+async fn spawn_server(
+    tls_only: bool,
+    cookie: bool,
+    static_desktop: bool,
+    udp_bind: Option<fn(SocketAddr) -> SocketAddr>,
+) -> anyhow::Result<TestServer> {
     let dir = std::env::temp_dir().join(format!(
         "rmstsc-e2e-{}-{}",
         std::process::id(),
@@ -149,6 +163,7 @@ async fn spawn_server(tls_only: bool, cookie: bool, static_desktop: bool) -> any
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     drop(listener);
+    let udp_bind = udp_bind.map(|pick| pick(addr));
 
     // `RdpServer::run` is not `Send`, so the server lives on its own thread (as in IronRDP's example,
     // which uses a current-thread runtime).
@@ -162,13 +177,17 @@ async fn spawn_server(tls_only: bool, cookie: bool, static_desktop: bool) -> any
         rt.block_on(async move {
             let builder = RdpServer::builder().with_addr(addr);
             let builder = if tls_only { builder.with_tls(acceptor) } else { builder.with_hybrid(acceptor, pub_key) };
-            let mut server = builder
+            let builder = builder
                 .with_input_handler(Handler { static_desktop, keys: server_keys.clone() })
                 .with_display_handler(Handler { static_desktop, keys: server_keys })
                 .with_cliprdr_factory(None)
                 .with_sound_factory(None)
-                .with_auto_reconnect_cookie(cookie.then_some(ServerAutoReconnect { logon_id: 7, random_bits: [0x5A; 16] }))
-                .build();
+                .with_auto_reconnect_cookie(cookie.then_some(ServerAutoReconnect { logon_id: 7, random_bits: [0x5A; 16] }));
+            let mut server = match udp_bind {
+                Some(udp_bind) => builder.with_udp_transport(udp_bind),
+                None => builder,
+            }
+            .build();
             server.set_credentials(Some(Credentials {
                 username: "user".to_owned(),
                 password: "pass".to_owned(),
@@ -204,7 +223,7 @@ pub fn target(addr: SocketAddr, password: &str) -> Target {
         scale_factor: None,
         sound: false,
         clipboard: None,
-        // What a user gets by default: no UDP.
+        // No UDP, as most tests are about TCP; the UDP tests ask for it.
         udp: None,
         // IronRDP's default graphics sets, as a user gets by default.
         h264: false,

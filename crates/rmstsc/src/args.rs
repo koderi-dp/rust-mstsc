@@ -41,12 +41,16 @@ pub struct Args {
     /// client advertises and the server confirms. Other crates stay at info.
     #[arg(long)]
     pub log_graphics: bool,
-    /// Use RDP's UDP side channel when the server offers it. Experimental: when the UDP setup
-    /// fails, the connection is delayed by about 10 s before it continues on TCP.
+    /// Do not use RDP's UDP side channel; keep the session on TCP alone. By default the side
+    /// channel is used when the server offers it: it is set up alongside the connection, and when
+    /// the setup fails the session stays on TCP without delay.
     #[arg(long)]
+    pub no_udp: bool,
+    /// Accepted for compatibility: the UDP side channel is on by default.
+    #[arg(long, hide = true, conflicts_with = "no_udp")]
     pub udp: bool,
-    /// The highest RDP-UDP protocol version to offer with --udp (1, 2 or 3; default 2).
-    #[arg(long, value_name = "1|2|3", requires = "udp", value_parser = clap::value_parser!(u8).range(1..=3))]
+    /// The highest RDP-UDP protocol version to offer (1, 2 or 3; default 2).
+    #[arg(long, value_name = "1|2|3", conflicts_with = "no_udp", value_parser = clap::value_parser!(u8).range(1..=3))]
     pub udp_version: Option<u8>,
     /// Ask the server for H.264 (as mstsc does). Experimental: the picture has not been checked yet.
     #[arg(long)]
@@ -77,7 +81,7 @@ pub fn target_from(args: &Args, password: String) -> Target {
         scale_factor: None,
         sound: false,
         clipboard: None,
-        udp: args.udp.then_some(match args.udp_version {
+        udp: (!args.no_udp).then_some(match args.udp_version {
             None => UdpOffer::Default,
             Some(1) => UdpOffer::V1,
             Some(2) => UdpOffer::V2,

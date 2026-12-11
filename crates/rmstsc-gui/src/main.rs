@@ -84,9 +84,13 @@ pub struct Args {
     /// Do not share the clipboard with the session (shared by default, as in mstsc).
     #[arg(long)]
     no_clipboard: bool,
-    /// Use RDP's UDP side channel when the server offers it. Experimental: when the UDP setup
-    /// fails, the connection is delayed by about 10 s before it continues on TCP.
+    /// Do not use RDP's UDP side channel; keep the session on TCP alone. By default the side
+    /// channel is used when the server offers it: it is set up alongside the connection, and when
+    /// the setup fails the session stays on TCP without delay.
     #[arg(long)]
+    no_udp: bool,
+    /// Accepted for compatibility: the UDP side channel is on by default.
+    #[arg(long, hide = true, conflicts_with = "no_udp")]
     udp: bool,
     /// Ask the server for H.264 (as mstsc does). Experimental: the picture has not been checked yet.
     #[arg(long)]
@@ -213,7 +217,7 @@ fn main() -> ExitCode {
         allow_tls_only: args.allow_tls_only,
         sound: !args.no_sound,
         clipboard: !args.no_clipboard,
-        udp: args.udp,
+        udp: !args.no_udp,
         h264: args.h264,
         decode: if args.gpu_decode { rmstsc_session::H264Decode::Gpu } else { rmstsc_session::H264Decode::Cpu },
         gpu_compose: args.gpu_compose,
@@ -268,14 +272,17 @@ mod tests {
     }
 
     #[test]
-    fn udp_is_off_by_default_in_the_gui_args() {
+    fn udp_is_on_by_default_in_the_gui_args() {
         let args = Args::try_parse_from(["rmstsc-gui"]).unwrap();
-        assert!(!args.udp);
+        assert!(!args.no_udp);
+        let args = Args::try_parse_from(["rmstsc-gui", "--no-udp"]).unwrap();
+        assert!(args.no_udp);
+        // `--udp` is still accepted and changes nothing.
         let args = Args::try_parse_from(["rmstsc-gui", "--udp"]).unwrap();
-        assert!(args.udp);
-        assert!(Args::try_parse_from(["rmstsc-gui", "--no-udp"]).is_err());
+        assert!(!args.no_udp);
+        assert!(Args::try_parse_from(["rmstsc-gui", "--udp", "--no-udp"]).is_err());
         // The protocol version is a headless-client option only.
-        assert!(Args::try_parse_from(["rmstsc-gui", "--udp", "--udp-version", "2"]).is_err());
+        assert!(Args::try_parse_from(["rmstsc-gui", "--udp-version", "2"]).is_err());
     }
 
     #[test]

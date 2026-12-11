@@ -703,3 +703,118 @@ async fn a_wrong_password_after_accepting_the_certificate_is_not_retried() {
     })
     .await;
 }
+
+/// A supervised session straight to `addr`, without the chaos proxy: a client sends its UDP
+/// handshake to the address it reached the server at over TCP, which must be the server's.
+struct Direct {
+    rx: mpsc::Receiver<SessionEvent>,
+    close: CancellationToken,
+    task: tokio::task::JoinHandle<StopReason>,
+}
+
+fn start_direct(addr: std::net::SocketAddr, udp: Option<UdpOffer>) -> Direct {
+    let mut target = support::target(addr, "pass");
+    target.udp = udp;
+    let engine = IronRdpEngine::new(&target).unwrap();
+    let (tx, rx) = mpsc::channel(256);
+    let close = CancellationToken::new();
+    let supervisor = Supervisor::new(engine, ReconnectController::new(Backoff::default(), Limits::default()));
+    let task = tokio::spawn(supervisor.run(tx, close.clone()));
+    Direct { rx, close, task }
+}
+
+/// How long a session to `addr` takes to connect, closed again afterwards.
+async fn time_to_connect(addr: std::net::SocketAddr, udp: Option<UdpOffer>) -> Duration {
+    let started = std::time::Instant::now();
+    let mut s = start_direct(addr, udp);
+    wait_for(&mut s.rx, |e| matches!(e, SessionEvent::Connected)).await;
+    let elapsed = started.elapsed();
+    s.close.cancel();
+    assert_eq!(s.task.await.unwrap(), StopReason::UserClosed);
+    elapsed
+}
+
+#[tokio::test]
+async fn udp_that_gets_no_answer_does_not_delay_the_connection() {
+    limit(async {
+        // The server offers UDP, but the client's handshake goes to the server's address, where
+        // only this socket listens and answers nothing, as behind a firewall that drops UDP.
+        let server = support::spawn_udp_test_server(|tcp| std::net::SocketAddr::new(tcp.ip(), 0)).await.unwrap();
+        let silent = tokio::net::UdpSocket::bind(server.addr).await.unwrap();
+
+        let without_udp = time_to_connect(server.addr, None).await;
+        let started = std::time::Instant::now();
+        let mut s = start_direct(server.addr, Some(UdpOffer::Default));
+        wait_for(&mut s.rx, |e| matches!(e, SessionEvent::Connected)).await;
+        let with_udp = started.elapsed();
+        assert!(
+            with_udp < without_udp + Duration::from_secs(1),
+            "unanswered UDP delayed the connection: {with_udp:?}, against {without_udp:?} without UDP"
+        );
+
+        // The client did try UDP, alongside the session.
+        let mut datagram = [0u8; 2048];
+        timeout(Duration::from_secs(5), silent.recv_from(&mut datagram))
+            .await
+            .expect("the client's UDP handshake reached the server's address")
+            .unwrap();
+        // Until it gives up: then nothing more comes.
+        while timeout(Duration::from_secs(3), silent.recv_from(&mut datagram)).await.is_ok() {}
+
+        // And the session goes on over TCP, never lost on the way.
+        loop {
+            match s.rx.recv().await.expect("the session goes on") {
+                SessionEvent::FrameReady => break,
+                SessionEvent::Pointer(_) => {}
+                other => panic!("the session must go on over TCP, got {other:?}"),
+            }
+        }
+        let mut seen = Vec::new();
+        while let Ok(event) = s.rx.try_recv() {
+            seen.push(event);
+        }
+        assert!(
+            seen.iter().all(|e| matches!(e, SessionEvent::FrameReady | SessionEvent::Pointer(_))),
+            "got {seen:?}"
+        );
+        s.close.cancel();
+        assert_eq!(s.task.await.unwrap(), StopReason::UserClosed);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_working_udp_side_channel_leaves_the_session_working() {
+    limit(async {
+        // The server listens for the UDP handshake on its own address, so the side channel comes
+        // up, during the session.
+        let server = support::spawn_udp_test_server(|tcp| tcp).await.unwrap();
+        let mut target = support::target(server.addr, "pass");
+        target.udp = Some(UdpOffer::Default);
+        let engine = IronRdpEngine::new(&target).unwrap();
+        let (input, source) = rmstsc_session::input_channel(64);
+        let supervisor =
+            Supervisor::new(engine, ReconnectController::new(Backoff::default(), Limits::default())).with_input(source);
+        let (tx, mut rx) = mpsc::channel(256);
+        let close = CancellationToken::new();
+        let task = tokio::spawn(supervisor.run(tx, close.clone()));
+        wait_for(&mut rx, |e| matches!(e, SessionEvent::Connected)).await;
+        wait_for(&mut rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+
+        // Long enough for the side channel to come up on loopback (about 100 ms), then the session
+        // must still carry input to the server, without having been lost on the way.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let mut db = ironrdp_input::Database::new();
+        let a = ironrdp_input::Scancode::from_u8(false, 0x1E);
+        assert!(input.send(rmstsc_session::SessionInput::FastPath(db.apply([ironrdp_input::Operation::KeyPressed(a)]))));
+        while server.keys.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        while let Ok(event) = rx.try_recv() {
+            assert!(matches!(event, SessionEvent::FrameReady | SessionEvent::Pointer(_)), "got {event:?}");
+        }
+        close.cancel();
+        assert_eq!(task.await.unwrap(), StopReason::UserClosed);
+    })
+    .await;
+}

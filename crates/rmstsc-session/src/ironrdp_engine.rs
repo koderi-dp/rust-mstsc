@@ -168,8 +168,10 @@ pub struct Target {
     /// redirection off.
     pub clipboard: Option<ClipboardFactory>,
     /// Also use RDP's UDP side channel (MS-RDPEUDP) when the server offers it, offering this
-    /// protocol version; `None` (the default) keeps the session on TCP alone. Experimental: when
-    /// the UDP setup fails, the session continues on TCP only after about 10 s.
+    /// protocol version; `None` keeps the session on TCP alone. The UDP setup runs alongside the
+    /// connection and the session (IronRDP's concurrent UDP bootstrap), so a server or network
+    /// where UDP fails connects as fast as without it and the session simply stays on TCP; when
+    /// the setup succeeds, the dynamic channels the server moves (graphics) go over UDP from then on.
     pub udp: Option<UdpOffer>,
     /// Ask the server for H.264 by advertising the graphics capability sets mstsc advertises.
     /// Off: IronRDP's default sets, to which a Windows host answers with ClearCodec and RemoteFX
@@ -350,6 +352,8 @@ impl IronRdpEngine {
             })
             .with_sound(target.sound)
             .with_udp_transport(target.udp.is_some())
+            // The connection does not wait for the UDP setup; see `Target::udp`.
+            .with_concurrent_udp_bootstrap(true)
             .with_clipboard(if target.clipboard.is_some() { ClipboardType::Enable } else { ClipboardType::Disable });
         let udp_version = match target.udp {
             None => None,
@@ -1091,6 +1095,13 @@ mod tests {
         assert!(!IronRdpEngine::new(&t).unwrap().config.udp_transport_enabled());
         t.udp = Some(UdpOffer::Default);
         assert!(IronRdpEngine::new(&t).unwrap().config.udp_transport_enabled());
+    }
+    #[test] fn engine_sets_up_udp_alongside_the_connection() {
+        // A server whose UDP goes unanswered must not hold up the connection: the bootstrap runs
+        // alongside it, and the session stays on TCP when it fails.
+        let mut t = secure_target();
+        t.udp = Some(UdpOffer::Default);
+        assert!(IronRdpEngine::new(&t).unwrap().config.concurrent_udp_bootstrap());
     }
     #[test] fn engine_advertises_the_mstsc_graphics_sets_only_when_h264_is_asked_for() {
         use ironrdp_client::config::{
