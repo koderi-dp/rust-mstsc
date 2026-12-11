@@ -413,8 +413,10 @@ waves).
   AVC444v2 pictures, 13,299 luma rectangles; `rmstsc_frames` line `Quant quality`, new):
   QP 22 to 38, 93 % of rectangles at 30 or more; `qualityVal` only 44, 72, 86 and 100, never
   odd; the progressive bit on 13 % of rectangles. **Rectangles meeting mstsc's condition: 0.**
-  So a faithful copy of mstsc's filter would never run on this content. Not tried: video
-  playback, where the host may behave differently. Open in the measurement: the line reported
+  So a faithful copy of mstsc's filter would never run on this content.
+  With a YouTube video playing in the page (not full screen; the user started it; 22 s, 1282
+  pictures, 159,714 rectangles, 55 frames per second): the same, QP 22 to 38, `qualityVal`
+  44, 72 and 100 only, **0 rectangles meeting the condition**. Not tried: video in full screen. Open in the measurement: the line reported
   no auxiliary-stream rectangles at all, which needs checking against how AVC444v2 PDUs with
   only a chroma stream are counted.
 - What the values do show: the refinement itself. A changed area arrives at quality 44 (QP 38)
