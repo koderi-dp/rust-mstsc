@@ -32,7 +32,7 @@ use crate::session::{self, SessionHandle, UserEvent};
 use crate::stats::{
     SessionStats, format_bit_rate, format_bytes, format_duration, format_rate, format_reconnects, format_round_trip,
 };
-use crate::status::{CARD_TICK, INFO_TICK, Status, next_wake, pin_bar_visible, stop_message};
+use crate::status::{CARD_TICK, INFO_TICK, Status, maximise_to_fullscreen, next_wake, pin_bar_visible, stop_message};
 use crate::ui::{self, InfoPanel, Link, Overlay, PinBar, Scrollbars, UiAction};
 
 /// How dark the frozen picture is drawn behind the reconnect card.
@@ -548,6 +548,21 @@ impl App {
             window.set_fullscreen(on.then_some(Fullscreen::Borderless(None)));
         }
         self.apply_size_cap();
+    }
+
+    /// A session window that was maximised (title-bar button, double click, Win+Up, snapping to the
+    /// top edge; winit has no event for it, only `Resized`) goes to full screen instead, as in
+    /// mstsc. It is restored first: winit's Windows backend saves the window's placement on
+    /// entering full screen and puts it back on leaving, so a placement saved while maximised would
+    /// come back maximised and bounce straight into full screen again. Restored, leaving full
+    /// screen returns the normal window it had before.
+    fn maximised_to_fullscreen(&self) {
+        let Some(window) = &self.window else { return };
+        if maximise_to_fullscreen(self.session.is_some(), window.is_maximized(), window.fullscreen().is_some()) {
+            tracing::info!("maximised: full screen instead");
+            window.set_maximized(false);
+            self.set_fullscreen(true);
+        }
     }
 
     fn disconnect(&mut self) {
@@ -1404,6 +1419,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(gpu) = &mut self.gpu {
                     gpu.resize(size.width, size.height);
                 }
+                self.maximised_to_fullscreen();
                 self.request_redraw();
             }
             WindowEvent::RedrawRequested => {
