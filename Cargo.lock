@@ -5088,6 +5088,7 @@ dependencies = [
  "ironrdp-egfx-native",
  "ironrdp-graphics",
  "ironrdp-pdu",
+ "png",
  "pollster",
  "rmstsc",
  "rmstsc-input",

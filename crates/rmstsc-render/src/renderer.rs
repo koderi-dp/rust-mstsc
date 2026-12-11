@@ -137,6 +137,13 @@ impl Renderer {
         self.desktop.as_ref().map(|d| (d.width, d.height))
     }
 
+    /// The texture `draw` samples, at the desktop's size: the renderer's own (`Bgra8Unorm`, or
+    /// `Bgra8UnormSrgb` for an sRGB target, filled by `upload`) or the one given to
+    /// `show_texture`. Both can be copied from (`COPY_SRC`), for example to read the picture back.
+    pub fn shown_texture(&self) -> Option<&wgpu::Texture> {
+        self.desktop.as_ref().map(|d| &d.texture)
+    }
+
     /// Uploads the `dirty` part of a `width` x `height` framebuffer (`pixels`: row-major,
     /// `0x00RRGGBB`). A new size replaces the texture and uploads all of it, whatever `dirty` says.
     /// Calls with an empty size or too few pixels are ignored.
@@ -232,7 +239,8 @@ impl Renderer {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: self.texture_format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            // COPY_SRC: the picture can be read back (`rmstsc-gui --dump-frames`).
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());

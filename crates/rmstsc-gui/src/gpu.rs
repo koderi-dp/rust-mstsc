@@ -164,6 +164,17 @@ impl Gpu {
         self.renderer.show_texture(&self.device, texture);
     }
 
+    /// Reads back the picture `draw` shows, unscaled and without the overlay (see `crate::dump`).
+    pub fn read_shown(&self) -> anyhow::Result<crate::dump::RgbImage> {
+        let texture = self.renderer.shown_texture().context("no picture is shown yet")?;
+        crate::dump::read_rgb(&self.device, &self.queue, texture)
+    }
+
+    /// The format of the texture `draw` shows, if any.
+    pub fn shown_format(&self) -> Option<wgpu::TextureFormat> {
+        self.renderer.shown_texture().map(wgpu::Texture::format)
+    }
+
     /// The device's largest texture side, for egui's font atlas.
     pub fn max_texture_side(&self) -> usize {
         self.device.limits().max_texture_dimension_2d as usize

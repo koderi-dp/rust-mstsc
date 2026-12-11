@@ -26,6 +26,9 @@ clap = { version = "4", features = ["derive"] }
 pollster = "0.4"
 anyhow = "1"
 zeroize = "1"
+# `--dump-frames` writes PNG files. Already in the lock file through egui-winit (arboard, image)
+# and IronRDP's clipboard formats.
+png = "=0.18.1"
 
 [lints]
 workspace = true

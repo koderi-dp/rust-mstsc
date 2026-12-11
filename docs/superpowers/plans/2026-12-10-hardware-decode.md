@@ -363,11 +363,24 @@ Steps:
   the CPU side; when the GPU has finished a frame is not in these lines (4a measured about
   12 ms per pair of pictures at this pace on this chip, so the picture probably appears later
   than with CPU decode, while the CPU does almost nothing).
-- [ ] 4f, still open: the picture has not been compared yet (screen capture is not possible
-  from the agent's session; a frame dump option in the client is the plan); process CPU time
-  and time to picture on the GPU path; full-screen video; other GPUs (NVIDIA, Intel, AMD: none
-  available here; web research lists driver bugs in D3D11/D3D12 NV12 sharing on some Intel and
-  AMD GPUs).
+- [x] 4f, the picture (2026-12-11). `rmstsc-gui --dump-frames DIR --dump-at SECONDS` writes the
+  texture being shown (session resolution, before scaling and overlay) to PNG and exits. Seven
+  full-screen runs against the test VM with testufo, 2880 x 1800, `--h264`: CPU composition
+  twice, `--gpu-compose` twice, `--gpu-compose --gpu-decode` three times.
+  - Looked at: all three modes show the same, correct desktop (colours, text, no black or stale
+    areas).
+  - Compared pixel by pixel in the still parts (rows 0 to 600 and 1000 to 1700, leaving out the
+    animation strip): **a CPU run and a GPU-decode run are identical, 0 differing pixels.**
+  - The remote screen itself has two states between connections: 1153 pixels in the browser's
+    tab and address bar (rows 16 to 156, at most 15 of 255) and 3 pixels lower down differ, and
+    that difference appears between two runs of the same mode as often as between modes
+    (CPU against CPU: 0; GPU against GPU: 1153; CPU against planes: 0 once, 1153 once). So it
+    is the host's picture, not ours.
+  - Within a run, two dumps three seconds apart are identical outside the animation.
+  Limits: one page, mostly still; the animation strip itself cannot be compared between runs.
+- [ ] 4f, still open: process CPU time and time to picture on the GPU path; full-screen video;
+  other GPUs (NVIDIA, Intel, AMD: none available here; web research lists driver bugs in
+  D3D11/D3D12 NV12 sharing on some Intel and AMD GPUs).
 - Known risks carried: the Adreno decoder decodes one synthetic stream wrongly (4a); on this
   driver a shared texture first opened after its decoder was destroyed held garbage in about 1
   of 12 test runs (the pipeline never does that); with a surface whose width is not a multiple
