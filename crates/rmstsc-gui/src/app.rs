@@ -38,6 +38,15 @@ const RECONNECT_DIM: f32 = 0.45;
 /// How long after asking the session to resume the connection (a lost device with GPU
 /// composition) the window asks again, while the connection still draws on the dead device.
 const RESET_RETRY: Duration = Duration::from_secs(2);
+/// The window is created hidden and shown with its first finished frame (see `crate::reveal`).
+/// Windows only: there a visible window shows a white client area until its first present, and
+/// winit's behaviour for hidden windows is known (no `RedrawRequested` while hidden, so the first
+/// frames are drawn directly). Elsewhere the window is created visible as before: Wayland cannot
+/// hide a window (it maps with its first buffer), and presenting to an unmapped X11 window may wait.
+const START_HIDDEN: bool = cfg!(windows);
+/// At most this many frames are drawn directly while the window is hidden, per try: the dialog
+/// needs two (egui's first layout pass finds its size, the window takes it, the next is final).
+const HIDDEN_PASSES: usize = 4;
 
 /// What the command line set; the dialog starts from it.
 pub struct Settings {
@@ -149,6 +158,8 @@ pub struct App {
     capture_state: std::cell::Cell<Option<rmstsc_platform::CaptureState>>,
     proxy: EventLoopProxy<UserEvent>,
     window: Option<Arc<Window>>,
+    /// When the window is shown (created hidden on Windows until its first finished frame).
+    reveal: crate::reveal::Reveal,
     gpu: Option<Gpu>,
     /// What to rebuild after a lost graphics device, and when to step down.
     ladder: DisplayLadder,
@@ -236,6 +247,7 @@ impl App {
             capture_state: std::cell::Cell::new(None),
             proxy,
             window: None,
+            reveal: crate::reveal::Reveal::visible(Instant::now()),
             gpu: None,
             ladder,
             display: None,
@@ -994,10 +1006,13 @@ impl App {
         self.dump.as_ref().is_some_and(|d| d.failed || !d.finished())
     }
 
-    fn redraw(&mut self, event_loop: &ActiveEventLoop) {
+    /// Draws one frame; what it achieved decides when a hidden window is shown.
+    fn redraw(&mut self, event_loop: &ActiveEventLoop) -> crate::reveal::Frame {
         // Full screen and the session come and go between frames; keep the capture in step.
         self.update_capture();
-        let Some(window) = self.window.clone() else { return };
+        let Some(window) = self.window.clone() else { return crate::reveal::Frame::default() };
+        let window_size = window.inner_size();
+        let at_window_size = self.gpu.as_ref().is_some_and(|g| g.surface_size() == (window_size.width, window_size.height));
         let uploading = Instant::now();
         let (uploaded_pixels, composed_frames) = self.refresh_desktop();
         let upload = uploading.elapsed();
@@ -1041,7 +1056,7 @@ impl App {
         let pinned = self.pin_bar_pinned;
         let smart = self.scale != ScaleMode::Native;
 
-        let Some(egui) = self.egui.as_mut() else { return };
+        let Some(egui) = self.egui.as_mut() else { return crate::reveal::Frame::default() };
         let raw_input = egui.state.take_egui_input(&window);
         let mut actions = Vec::new();
         let mut dialog_size = None;
@@ -1081,6 +1096,7 @@ impl App {
             self.frame_log.redraw(Instant::now(), Redraw { uploaded_pixels, composed_frames, upload, present });
         }
         // While the dialog is shown the window is exactly the dialog, like mstsc's connection dialog.
+        let mut resized = false;
         if let Some(size) = dialog_size.filter(|_| self.form.is_some()) {
             let ppp = f64::from(output.pixels_per_point);
             let wanted = PhysicalSize::new((f64::from(size.x) * ppp).ceil() as u32, (f64::from(size.y) * ppp).ceil() as u32);
@@ -1088,9 +1104,11 @@ impl App {
             if current.width.abs_diff(wanted.width) > 1 || current.height.abs_diff(wanted.height) > 1 {
                 window.set_max_inner_size(None::<PhysicalSize<u32>>);
                 let _ = window.request_inner_size(wanted);
+                resized = true;
             }
             window.set_resizable(false);
         }
+        let drawn = crate::reveal::Frame { presented: present.is_some(), settled: at_window_size && !resized };
         let repaint_delay = output.viewport_output.values().map(|v| v.repaint_delay).min().unwrap_or(Duration::MAX);
         let tick = if matches!(self.status, Status::Reconnecting { .. }) || self.recovering.is_some() {
             Some(CARD_TICK)
@@ -1103,7 +1121,49 @@ impl App {
         for action in actions {
             self.handle_ui_action(event_loop, action);
         }
+        drawn
+    }
 
+    /// While the window is hidden: draws frames directly (Windows sends a hidden window no
+    /// `RedrawRequested`) until one is presented at the window's final size, then shows the window;
+    /// after `REVEAL_TIMEOUT` it shows the window anyway. Does nothing once the window is shown.
+    fn draw_while_hidden(&mut self, event_loop: &ActiveEventLoop) {
+        for _ in 0..HIDDEN_PASSES {
+            if self.reveal.is_shown() || self.closing {
+                break;
+            }
+            // The window takes a new size at once, but its `Resized` event comes only after this
+            // handler returns: follow it here, so the frame is drawn at the size it is shown with.
+            if let (Some(window), Some(gpu)) = (&self.window, &mut self.gpu) {
+                let size = window.inner_size();
+                if gpu.surface_size() != (size.width, size.height) {
+                    gpu.resize(size.width, size.height);
+                }
+            }
+            let frame = self.redraw(event_loop);
+            if let Some(why) = self.reveal.on_frame(Instant::now(), frame) {
+                self.show_window(why);
+            }
+        }
+        if let Some(why) = self.reveal.on_tick(Instant::now()) {
+            self.show_window(why);
+        }
+    }
+
+    fn show_window(&self, why: crate::reveal::Why) {
+        let Some(window) = &self.window else { return };
+        window.set_visible(true);
+        let (first_present_ms, shown_ms) = self.reveal.timings();
+        let size = window.inner_size();
+        let fullscreen = window.fullscreen().is_some();
+        match why {
+            crate::reveal::Why::FirstFrame => {
+                tracing::info!(first_present_ms, shown_ms, width = size.width, height = size.height, fullscreen, "window shown");
+            }
+            crate::reveal::Why::Timeout => {
+                tracing::warn!(first_present_ms, shown_ms, "no finished frame in time; window shown anyway");
+            }
+        }
     }
 }
 
@@ -1113,12 +1173,16 @@ impl ApplicationHandler<UserEvent> for App {
             return;
         }
         // Starts small and fixed like mstsc's connection dialog; it becomes the session window on
-        // Connect. The first frame sizes it to the dialog exactly.
+        // Connect. The first frames size it to the dialog exactly, while it is still hidden.
         let attributes = Window::default_attributes()
             .with_title("rmstsc")
             .with_window_icon(crate::icon::window_icon())
             .with_inner_size(winit::dpi::LogicalSize::new(480.0, 420.0))
-            .with_resizable(false);
+            .with_resizable(false)
+            .with_visible(!START_HIDDEN);
+        let created = Instant::now();
+        self.reveal =
+            if START_HIDDEN { crate::reveal::Reveal::hidden(created) } else { crate::reveal::Reveal::visible(created) };
         let window = match event_loop.create_window(attributes) {
             Ok(window) => Arc::new(window),
             Err(e) => {
@@ -1134,7 +1198,9 @@ impl ApplicationHandler<UserEvent> for App {
                 self.egui = Some(egui);
                 self.window = Some(window);
                 self.gpu = Some(gpu);
+                // The dialog, or a full-screen or sized session window, is set up while hidden.
                 self.start_or_ask();
+                self.draw_while_hidden(event_loop);
             }
             Err(e) => {
                 self.failed = Some(e);
@@ -1190,7 +1256,9 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 self.request_redraw();
             }
-            WindowEvent::RedrawRequested => self.redraw(event_loop),
+            WindowEvent::RedrawRequested => {
+                self.redraw(event_loop);
+            }
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
             WindowEvent::KeyboardInput { event, .. } if to_session => self.keyboard(&event),
             WindowEvent::CursorMoved { position, .. } => {
@@ -1231,6 +1299,9 @@ impl ApplicationHandler<UserEvent> for App {
         self.resume_stale_connection(Instant::now());
         self.remote_keys_due();
         self.dump_due();
+        // Still hidden: the first frames could not be finished yet; try again (or time out).
+        self.draw_while_hidden(event_loop);
+        let next_reveal = self.reveal.wake(Instant::now());
         // Sleep until the next timed redraw (egui timers, the reconnect countdown), the next
         // `--dump-frames` time, the next `--remote-keys` event, or the next event.
         if self.wake_at.is_some_and(|at| at <= Instant::now()) {
@@ -1240,7 +1311,7 @@ impl ApplicationHandler<UserEvent> for App {
         let next_dump = self.dump.as_ref().and_then(crate::dump::DumpPlan::next_due);
         let next_key = self.remote_keys.as_ref().and_then(crate::remote_keys::RemoteKeys::next_due);
         let next_loss = self.lose_device.as_ref().and_then(crate::dump::Schedule::next_due);
-        match self.wake_at.into_iter().chain(next_dump).chain(next_key).chain(next_loss).min() {
+        match self.wake_at.into_iter().chain(next_dump).chain(next_key).chain(next_loss).chain(next_reveal).min() {
             Some(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),
             None => event_loop.set_control_flow(ControlFlow::Wait),
         }

@@ -18,6 +18,7 @@ mod icons;
 mod remember;
 mod remote_keys;
 mod resize;
+mod reveal;
 mod scrollbar;
 mod session;
 mod stats;
