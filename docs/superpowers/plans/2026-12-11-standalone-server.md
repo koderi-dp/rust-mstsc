@@ -184,5 +184,7 @@ The purpose is to get the pipeline glue right with an encoder that already exist
 5. **Resize.** The server keeps the display's resolution and the client scales; changing the
    display mode of a machine someone may be sitting at is opt-in.
 6. **The test pair.** The server runs in the test VM (`nuck10`), the client on the Snapdragon
-   laptop. Not yet known: which GPU and which hardware encoder the VM has; task 4's measurements
-   depend on it.
+   laptop. Checked over SSH on 2026-12-11: `nuck10` is a physical GMKtec NucBox K10 (x64,
+   Windows 11 Pro 10.0.26300) with Intel Iris Xe graphics, so the hardware encoder of task 4 is
+   Intel's. Not yet known: whether a display is attached, which Desktop Duplication needs for
+   the console session.
