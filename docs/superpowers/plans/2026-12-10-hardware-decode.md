@@ -336,11 +336,44 @@ Steps:
   full pictures' planes costs as much. The CPU relief has to come from the other half: pictures
   that never leave the GPU. Full-screen changes (video), where CPU conversion of 5 million
   pixels per frame is expensive, are not measured yet. The picture has not been looked at.
-- [ ] 4e, second half: the decoder returns GPU pictures (shared texture and fence, as in 4a),
-  the window runs on DirectX 12 when they are used, `rmstsc-platform` imports them, the
-  compositor takes them as NV12 views.
-- [ ] 4f. Measure against the VM (CPU time per frame, time to picture, full-screen video) and
-  have the picture checked.
+- [x] 4e, second half. Fork commit `aa5fc68b`: the Media Foundation decoder can return each
+  picture in a shared NV12 texture (a pool of up to 8, reused only when no picture refers to
+  it; beyond that the picture is read back as planes) with a shared fence, on the adapter the
+  embedder names; it becomes a CPU decoder when any part of the setup fails.
+  `rmstsc-platform` imports texture and fence into wgpu on DirectX 12 (the only new `unsafe`,
+  9 blocks, each tested). With `--gpu-compose --gpu-decode` on Windows the window runs on
+  DirectX 12 and the sink hands GPU pictures to the compositor as NV12 views; any missing piece
+  logs one warning and the session runs with CPU-decoded planes. End-to-end test with real
+  H.264 through decoder, IronRDP, adapter, sink and compositor: output equal to the CPU-decoded
+  path, maximum difference 0, AVC420 and AVC444v2.
+- [x] 4f, numbers (2026-12-11; window, full screen 2880 x 1800, `--h264 --gpu-compose`,
+  release build, 22 s each, testufo, 81 frames per second from the server in both runs):
+
+  | | CPU decode, planes uploaded | `--gpu-decode`, pictures stay on the GPU |
+  |---|---|---|
+  | Backend | Vulkan | DirectX 12 |
+  | Time in the decoder call per frame | 6.4 ms median, 7.0 ms at p90 | 0.3 ms median, 0.7 ms at p90 |
+  | Total in IronRDP per frame (session thread) | 7.2 ms median, 7.8 ms at p90 | 0.8 ms median, 1.5 ms at p90 |
+  | Of that, calls into the compositor | about 0.75 ms | about 0.5 ms |
+  | Present per redraw | about 0.35 ms | about 0.37 ms |
+  | Frames composed from GPU pictures | 0 of 84 per second | 88 of 88 per second |
+  | Warnings or errors | none | none |
+
+  The session thread's work per frame drops from about 7 ms to under 1 ms. These are times on
+  the CPU side; when the GPU has finished a frame is not in these lines (4a measured about
+  12 ms per pair of pictures at this pace on this chip, so the picture probably appears later
+  than with CPU decode, while the CPU does almost nothing).
+- [ ] 4f, still open: the picture has not been compared yet (screen capture is not possible
+  from the agent's session; a frame dump option in the client is the plan); process CPU time
+  and time to picture on the GPU path; full-screen video; other GPUs (NVIDIA, Intel, AMD: none
+  available here; web research lists driver bugs in D3D11/D3D12 NV12 sharing on some Intel and
+  AMD GPUs).
+- Known risks carried: the Adreno decoder decodes one synthetic stream wrongly (4a); on this
+  driver a shared texture first opened after its decoder was destroyed held garbage in about 1
+  of 12 test runs (the pipeline never does that); with a surface whose width is not a multiple
+  of 16, AVC444v2's auxiliary view reads decoder padding that may differ between CPU and GPU
+  decoders (not tested); `wgpu` is now built for the headless client too, through
+  `rmstsc-platform`.
 
 ## Task 5: AVC444 merge in a shader, and mstsc's deblock filter
 
