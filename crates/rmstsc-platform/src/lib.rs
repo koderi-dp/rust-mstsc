@@ -8,6 +8,7 @@ pub mod capture;
 mod certificates;
 mod clipboard;
 pub mod console;
+pub mod encode;
 mod credentials;
 mod system_keys;
 mod fallback;

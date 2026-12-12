@@ -6,6 +6,7 @@ pub mod certificates;
 pub mod clipboard;
 pub mod console;
 pub mod credentials;
+pub mod encode;
 pub mod gpu_share;
 pub mod inject;
 pub mod keyboard_hook;

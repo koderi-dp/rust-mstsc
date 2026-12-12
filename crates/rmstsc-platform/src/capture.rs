@@ -323,6 +323,11 @@ pub struct GpuFrame<'f> {
 }
 
 impl<'f> GpuFrame<'f> {
+    #[cfg(all(windows, test))]
+    pub(crate) fn from_texture(texture: &'f ::windows::Win32::Graphics::Direct3D11::ID3D11Texture2D) -> Self {
+        Self { texture }
+    }
+
     /// Windows: the picture as a Direct3D 11 texture on the capture's device, always
     /// `DXGI_FORMAT_B8G8R8A8_UNORM`.
     #[cfg(windows)]
@@ -334,6 +339,49 @@ impl<'f> GpuFrame<'f> {
 impl fmt::Debug for GpuFrame<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("GpuFrame(..)")
+    }
+}
+
+/// The GPU device a capture's pictures are on, for code that works on them there (the encoder).
+/// What it is made of depends on the OS, and only an accessor for that OS reaches it: on Windows
+/// [`GpuDevice::d3d11_device`].
+#[derive(Clone)]
+pub struct GpuDevice {
+    #[cfg(windows)]
+    device: ::windows::Win32::Graphics::Direct3D11::ID3D11Device,
+    #[cfg(not(windows))]
+    _never: std::convert::Infallible,
+}
+
+impl GpuDevice {
+    #[cfg(all(windows, test))]
+    pub(crate) fn from_device(device: ::windows::Win32::Graphics::Direct3D11::ID3D11Device) -> Self {
+        Self { device }
+    }
+
+    /// Windows: the Direct3D 11 device, created with video support where the driver has it.
+    #[cfg(windows)]
+    pub fn d3d11_device(&self) -> &::windows::Win32::Graphics::Direct3D11::ID3D11Device {
+        &self.device
+    }
+
+    /// Whether both are the same device.
+    pub fn same_as(&self, other: &GpuDevice) -> bool {
+        #[cfg(windows)]
+        {
+            self.device == other.device
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = other;
+            match self._never {}
+        }
+    }
+}
+
+impl fmt::Debug for GpuDevice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("GpuDevice(..)")
     }
 }
 
@@ -394,6 +442,33 @@ impl ScreenCapture {
         #[cfg(windows)]
         {
             self.inner.has_image()
+        }
+        #[cfg(not(windows))]
+        {
+            match self._never {}
+        }
+    }
+
+    /// The latest desktop picture on the GPU, kept by the capture (so it stays valid after its
+    /// frame was given back) until the next frame replaces it. `None` before the first picture
+    /// and while capture is lost.
+    pub fn latest_gpu(&self) -> Option<GpuFrame<'_>> {
+        #[cfg(windows)]
+        {
+            self.inner.latest().map(|texture| GpuFrame { texture })
+        }
+        #[cfg(not(windows))]
+        {
+            match self._never {}
+        }
+    }
+
+    /// The GPU device the pictures are on, while capture works. It changes when capture is
+    /// recreated (after a loss), so whatever uses the pictures on the GPU must follow.
+    pub fn gpu_device(&self) -> Option<GpuDevice> {
+        #[cfg(windows)]
+        {
+            self.inner.device().map(|device| GpuDevice { device: device.clone() })
         }
         #[cfg(not(windows))]
         {

@@ -65,13 +65,13 @@ just e2e     # end-to-end reconnect tests (host architecture only)
   connection crates is not audited for secrets. `--log-graphics` raises only
   `ironrdp_egfx` to debug.
 - IronRDP comes from our fork `koderi-dp/Iron-rdp`, pinned to commit
-  `c6ba4966bd80a07681f43ff74a2433d359c671f0` (branch `rmstsc/tcp-stream-hook`:
+  `658bf3876e64da13b9eaf565d968b6cbecb4ddba` (branch `rmstsc/tcp-stream-hook`:
   upstream `5f0c63d7db4e93ec759afaef003a968358e7eec2` plus our changes, since
   2026-12-10: the TCP stream hook, the disconnect code, per-frame timing
   in the graphics client, embedder-chosen graphics capability sets, and
   H.264 decode on a D3D11 device with pictures in shared textures, external composition of the graphics pipeline, and a UDP setup that runs
-  alongside the connection, and the server's bitmap scan width in bytes, which
-  mstsc requires). Never depend on a branch; moving the pin or the upstream base
+  alongside the connection, the server's bitmap scan width in bytes, which
+  mstsc requires, and a Media Foundation H.264 encoder that takes Direct3D 11 textures). Never depend on a branch; moving the pin or the upstream base
   is a deliberate task. A change to IronRDP is made in a clone of the fork,
   tested there, pushed, and then pinned here. Keep each change small enough
   to propose upstream.

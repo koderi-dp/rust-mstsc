@@ -669,6 +669,77 @@ async fn our_client_decodes_the_h264_pattern_and_gets_it_sharp_once_it_stops_mov
     .await;
 }
 
+/// The GPU's encoder (task 4): the pattern, encoded by the GPU, decoded by our client's decoder,
+/// is the pattern within a tolerance while it moves and closer once it stops; changing quality
+/// costs no key frame where the encoder sharpens with ordinary frames. Skipped where this machine
+/// has no hardware H.264 encoder.
+#[cfg(windows)]
+#[tokio::test]
+async fn our_client_decodes_the_pattern_encoded_by_the_gpu() {
+    if let Err(why) = rmstsc_server::h264::hardware_encoder_available(u32::from(WIDTH), u32::from(HEIGHT)) {
+        eprintln!("SKIPPED: no hardware H.264 encoder here: {why}");
+        return;
+    }
+    limit(async {
+        let screen = Arc::new(pattern::PatternScreen::new(WIDTH, HEIGHT));
+        let configure = pattern_server_config(&screen);
+        let server = spawn_server(move |c| {
+            configure(c);
+            c.encoder = rmstsc_server::h264::EncoderPreference::HardwareOnly;
+        })
+        .await;
+        let mut c = start_client(&h264_target(server.addr, &server), Limits::default());
+        wait_for(&mut c.rx, |e| matches!(e, SessionEvent::Connected)).await;
+        let stats = server.stats.clone();
+
+        let mut moving = Vec::new();
+        while moving.len() < 10 {
+            wait_for(&mut c.rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+            if let Some(seen) = pattern_error(&c.framebuffer) {
+                moving.push(seen);
+            }
+        }
+        let frames = ServerStats::get(&stats.h264_frames);
+        assert!(frames >= 10, "the pattern came as H.264: {frames} frames");
+        assert_eq!(ServerStats::get(&stats.h264_hardware_frames), frames, "every frame from the GPU's encoder");
+        let bars: Vec<u16> = moving.iter().map(|m| m.0).collect();
+        assert!(bars.iter().any(|b| *b != bars[0]), "the bar moved: {bars:?}");
+        for (bar, mean, block) in &moving {
+            println!("GPU, moving, bar at {bar}: mean error {mean:.2}, stripes {block:.2}");
+            // The same bound as OpenH264's moving picture; the GPU's colour conversion is up to
+            // about one level off in colour (measured 2026-12-12: mean 2.0 on this pattern).
+            assert!(*mean <= 3.0, "the decoded picture is the pattern: mean error {mean:.2}");
+        }
+
+        screen.motion().store(false, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let sharp_before = ServerStats::get(&stats.h264_sharp_frames);
+        eventually("a sharp pass after the motion stopped", || ServerStats::get(&stats.h264_sharp_frames) > sharp_before).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let (bar, mean, block) = loop {
+            assert!(Instant::now() < deadline, "no sharp picture arrived");
+            if timeout(Duration::from_millis(500), wait_for(&mut c.rx, |e| matches!(e, SessionEvent::FrameReady))).await.is_err() {
+                continue;
+            }
+            if let Some(seen) = pattern_error(&c.framebuffer) {
+                break seen;
+            }
+        };
+        let (frames, keys) = (ServerStats::get(&stats.h264_frames), ServerStats::get(&stats.h264_key_frames));
+        let micros = ServerStats::get(&stats.h264_encode_micros);
+        println!(
+            "GPU, still, bar at {bar}: mean error {mean:.2}, stripes {block:.2}; {frames} frames, {keys} key frames, {:.1} ms encode on average",
+            micros as f64 / frames as f64 / 1000.0
+        );
+        assert!(mean <= 2.5 && block <= 1.5, "the still picture is the pattern: mean error {mean:.2}, stripes {block:.2}");
+        assert_eq!(keys, 1, "only the first frame is a key frame: motion and the sharp pass are ordinary frames");
+        c.close.cancel();
+        assert_eq!(c.task.await.unwrap(), StopReason::UserClosed);
+    })
+    .await;
+}
+
 #[cfg(windows)]
 #[tokio::test]
 async fn a_full_acknowledgement_window_stops_submissions_until_acknowledgements_come_back() {

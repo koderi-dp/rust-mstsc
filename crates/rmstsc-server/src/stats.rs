@@ -33,6 +33,15 @@ pub struct ServerStats {
     pub h264_frames_acknowledged: AtomicU64,
     /// Times the capture waited because the client's acknowledgement window was full.
     pub h264_window_full: AtomicU64,
+    /// H.264 frames the GPU encoded.
+    pub h264_hardware_frames: AtomicU64,
+    /// Of the H.264 frames, those encoded from the capture's picture on the GPU (no copy to
+    /// memory).
+    pub h264_gpu_input_frames: AtomicU64,
+    /// Microseconds spent encoding H.264, in all.
+    pub h264_encode_micros: AtomicU64,
+    /// How much rate control raised the motion quantiser, at the last frame.
+    pub h264_motion_qp_offset: AtomicU64,
 }
 
 impl ServerStats {

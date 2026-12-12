@@ -44,6 +44,9 @@ struct Args {
     /// is not offered.
     #[arg(long)]
     no_h264: bool,
+    /// Encode H.264 with OpenH264 on the CPU instead of the GPU's encoder (for diagnosis).
+    #[arg(long)]
+    no_gpu_encode: bool,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -68,6 +71,9 @@ fn main() -> anyhow::Result<()> {
         config.display = DisplaySource::TestPattern { width: args.width, height: args.height };
     }
     config.h264 = !args.no_h264;
+    if args.no_gpu_encode {
+        config.encoder = rmstsc_server::h264::EncoderPreference::Cpu;
+    }
 
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     runtime.block_on(async move {
@@ -102,6 +108,8 @@ fn main() -> anyhow::Result<()> {
         }
         if args.no_h264 {
             println!("H.264 is off: clients get bitmap updates.");
+        } else if args.no_gpu_encode {
+            println!("H.264 is encoded on the CPU (OpenH264).");
         }
         if let Some(reason) = server.screen_unavailable() {
             println!("The screen cannot be captured at the moment ({reason}); a client that connects wakes the display and gets the picture once it can be captured.");

@@ -30,13 +30,14 @@ use ironrdp_server::{
     BitmapUpdate, DesktopSize, DisplayContext, DisplayUpdate, PixelFormat, RdpServerDisplay, RdpServerDisplayUpdates,
     ServerResult,
 };
-use rmstsc_platform::capture::{CaptureError, CaptureEvent, FrameInfo, OutputInfo, Rect, ScreenCapture};
+use rmstsc_platform::capture::{CaptureError, CaptureEvent, FrameInfo, GpuDevice, GpuFrame, OutputInfo, Rect, ScreenCapture};
 use rmstsc_platform::inject::ScreenMap;
 use rmstsc_platform::power::DisplayState;
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
-use crate::gfx::{EventSlot, H264Stream};
+use crate::gfx::{EventSlot, H264Stream, SendError};
+use crate::h264::EncoderPreference;
 use crate::input::{PointerEcho, SharedInput};
 use crate::pointer::PointerTracker;
 use crate::stats::ServerStats;
@@ -73,6 +74,15 @@ pub trait ScreenSource {
     fn has_image(&self) -> bool;
     /// `rects` of the latest picture, one tight BGRA buffer each.
     fn copy_to_memory(&mut self, rects: &[Rect]) -> Result<Vec<Vec<u8>>, CaptureError>;
+    /// The GPU device the pictures are on, for an encoder that takes them there. `None` for a
+    /// source whose pictures are only in memory (the test pattern, fakes).
+    fn gpu_device(&self) -> Option<GpuDevice> {
+        None
+    }
+    /// The latest picture on the GPU, while there is one.
+    fn gpu_picture(&self) -> Option<GpuFrame<'_>> {
+        None
+    }
 }
 
 impl ScreenSource for ScreenCapture {
@@ -95,6 +105,14 @@ impl ScreenSource for ScreenCapture {
 
     fn copy_to_memory(&mut self, rects: &[Rect]) -> Result<Vec<Vec<u8>>, CaptureError> {
         ScreenCapture::copy_to_memory(self, rects)
+    }
+
+    fn gpu_device(&self) -> Option<GpuDevice> {
+        ScreenCapture::gpu_device(self)
+    }
+
+    fn gpu_picture(&self) -> Option<GpuFrame<'_>> {
+        ScreenCapture::latest_gpu(self)
     }
 }
 
@@ -266,6 +284,8 @@ pub(crate) struct ScreenShared {
     pub last_size: Mutex<DesktopSize>,
     /// With H.264 on: where the server puts the event sender the frames go through.
     pub gfx_events: Option<EventSlot>,
+    /// Which H.264 encoder to use.
+    pub encoder: EncoderPreference,
     pub stats: Arc<ServerStats>,
 }
 
@@ -334,11 +354,12 @@ impl RdpServerDisplay for ScreenDisplay {
         let shared = self.shared.clone();
         let thread_stop = stop.clone();
         let suppressed = ctx.display_suppressed.clone();
+        let autodetect = ctx.autodetect.clone();
         // The client's graphics pipeline, when H.264 is on and the client asked for the pipeline.
         let pipeline = shared.gfx_events.clone().zip(ctx.gfx_handle.clone());
         let thread = std::thread::Builder::new()
             .name("rmstsc-screen-capture".into())
-            .spawn(move || capture_loop(&tx, &thread_stop, &shared, session_size, &suppressed, pipeline))
+            .spawn(move || capture_loop(&tx, &thread_stop, &shared, session_size, &suppressed, pipeline, autodetect))
             .map_err(|e| <ironrdp_server::ServerError as ironrdp_server::ServerErrorExt>::custom("start the screen capture thread", e))?;
         self.current = Some(CaptureThread { stop, thread });
         Ok(Box::new(ScreenUpdates { rx, pending: std::collections::VecDeque::new() }))
@@ -400,6 +421,7 @@ fn capture_loop(
     session_size: DesktopSize,
     suppressed: &AtomicBool,
     mut pipeline: Option<(EventSlot, ironrdp_server::GfxServerHandle)>,
+    autodetect: ironrdp_server::autodetect::AutoDetectHandles,
 ) {
     let access = &*shared.access;
     // Held while this thread runs, which is as long as the session (the request is not tied to
@@ -468,12 +490,12 @@ fn capture_loop(
         if let Some((events, handle)) = &pipeline {
             let ready = H264Stream::pipeline_ready(handle);
             if ready && h264.is_none() {
-                let stream = crate::h264::open_encoder(output.width, output.height)
+                let stream = crate::h264::open_encoder(output.width, output.height, capture.gpu_device().as_ref(), shared.encoder)
                     .and_then(|encoder| H264Stream::new(handle.clone(), events.clone(), encoder, shared.stats.clone()));
                 match stream {
                     Ok(stream) => {
-                        info!("the screen goes as H.264 over the graphics pipeline");
-                        h264 = Some(stream);
+                        info!(encoder = %stream.describe().name, "the screen goes as H.264 over the graphics pipeline");
+                        h264 = Some(stream.with_autodetect(autodetect.clone()));
                     }
                     Err(error) => {
                         error!(%error, "no H.264 encoder; the screen goes as bitmaps");
@@ -508,8 +530,9 @@ fn capture_loop(
             let now = Instant::now();
             if let Some(due) = stream.next_sharp(now) {
                 if due <= now && !full_frame {
-                    if let Err(error) = stream.send_sharp(now) {
+                    if let Err(error) = stream.send_sharp(now, capture.gpu_picture()) {
                         debug!(%error, "the sharp pass failed; the whole picture follows");
+                        recover_encoder(stream, &error, &*capture, &output, shared);
                         full_frame = true;
                     }
                     continue;
@@ -555,6 +578,15 @@ fn capture_loop(
                 }
                 full_frame = true;
                 pointer.restart();
+                // A new capture has a new device: an encoder on the old one cannot read it.
+                if let Some(stream) = h264.as_mut()
+                    && stream.wants_gpu_picture()
+                {
+                    match crate::h264::open_encoder(output.width, output.height, capture.gpu_device().as_ref(), shared.encoder) {
+                        Ok(encoder) => stream.replace_encoder(encoder),
+                        Err(error) => error!(%error, "no H.264 encoder for the new capture"),
+                    }
+                }
             }
             Err(error) => {
                 error!(%error, "screen capture failed");
@@ -580,17 +612,18 @@ fn capture_loop(
                     .filter(|r| !r.is_empty())
                     .collect();
                 if !rects.is_empty() {
-                    match capture.copy_to_memory(&rects) {
-                        Ok(data) => {
-                            stream.write(&rects, data);
-                            match stream.send_changes(&rects, whole) {
-                                Ok(()) => sent_any = true,
-                                Err(error) => {
-                                    debug!(%error, "an H.264 frame was not sent; the whole picture follows");
-                                    full_frame = true;
-                                }
+                    // The GPU encoder takes the capture's picture where it is; the others get the
+                    // changed areas copied to memory.
+                    let copied = if stream.wants_gpu_picture() { Ok(()) } else { capture.copy_to_memory(&rects).map(|data| stream.write(&rects, data)) };
+                    match copied {
+                        Ok(()) => match stream.send_changes(&rects, whole, capture.gpu_picture()) {
+                            Ok(()) => sent_any = true,
+                            Err(error) => {
+                                debug!(%error, "an H.264 frame was not sent; the whole picture follows");
+                                recover_encoder(stream, &error, &*capture, &output, shared);
+                                full_frame = true;
                             }
-                        }
+                        },
                         Err(error) => {
                             debug!(%error, "copying the picture failed; the whole picture follows");
                             full_frame = true;
@@ -611,6 +644,20 @@ fn capture_loop(
             sent_any = true;
             permit.send(batch);
         }
+    }
+}
+
+/// After a failed encode, a new encoder: the GPU may have been reset or removed, and an encoder
+/// on a lost device fails every frame. The new one is the GPU's again where it works, else the
+/// CPU's. The whole picture follows as a key frame either way.
+fn recover_encoder(stream: &mut H264Stream, error: &SendError, capture: &dyn ScreenSource, output: &OutputInfo, shared: &ScreenShared) {
+    if !matches!(error, SendError::Encode(_)) {
+        return;
+    }
+    warn!(%error, "the H.264 encoder failed; making a new one");
+    match crate::h264::open_encoder(output.width, output.height, capture.gpu_device().as_ref(), shared.encoder) {
+        Ok(encoder) => stream.replace_encoder(encoder),
+        Err(error) => error!(%error, "no new H.264 encoder"),
     }
 }
 

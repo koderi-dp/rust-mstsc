@@ -30,6 +30,8 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 keyring.workspace = true
 ironrdp-cliprdr-native.workspace = true
+# The server's GPU H.264 encoder (`encode`): Media Foundation, in the fork's native crate.
+ironrdp-egfx-native.workspace = true
 # Only the Windows code logs (fonts not found, store errors).
 tracing.workspace = true
 windows = { workspace = true, features = [
@@ -75,6 +77,8 @@ windows = { workspace = true, features = [
     "Win32_Graphics_Dxgi",
 ] }
 pollster = "0.4"
+# The encoder's tests decode with the client's decoder (`H264Decoder` trait).
+ironrdp-egfx.workspace = true
 
 # This crate does not inherit the workspace lints, because a crate that inherits them cannot
 # override one of them, and the workspace forbids `unsafe`. It is the one exception (see CLAUDE.md):

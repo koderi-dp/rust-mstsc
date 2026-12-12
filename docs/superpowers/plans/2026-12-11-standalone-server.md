@@ -196,22 +196,92 @@ The purpose is to get the pipeline glue right with an encoder that already exist
 ## Task 4: Hardware encode without copying the frame
 
 **Fork:** `ironrdp-egfx-native` gets a Media Foundation H.264 encoder next to its decoder, and
-`ironrdp-egfx` an encoder input that is a D3D11 texture.
+`ironrdp-egfx` an encoder input that is a D3D11 texture. (Done differently for the second part,
+2026-12-12: `ironrdp-egfx` is OS-neutral and names no Direct3D type, so the texture input lives in
+`ironrdp-egfx-native`'s own `MediaFoundationH264Encoder::encode(&ID3D11Texture2D, FrameSettings)`;
+`ironrdp-egfx` is unchanged. Fork commits `22bd8d7f`, `658bf387`, not yet pushed or pinned.)
 
-- [ ] Hardware encoder found with `MFTEnumEx` on the capture's adapter, software encoder as the
-  fallback. Low-latency mode, no B-frames, in-band parameter sets, a key frame on request,
-  bitrate and quality set per frame.
-- [ ] The captured texture goes to the encoder on the GPU (colour conversion to NV12 with the
-  video processor); nothing is read back to memory on this path.
+Where things are: the fork's `media_foundation/encoder.rs` (transform choice, video processor,
+asynchronous event loop, capabilities, refinement probe); `rmstsc-platform`'s neutral
+`encode::GpuEncoder` (Windows: `windows/encode.rs`) and the capture's `GpuDevice` and
+`latest_gpu()`; `rmstsc-server`'s `h264::GpuScreenEncoder` behind `ScreenEncoder` and the pure
+`rate::RateControl`. `--no-gpu-encode` keeps OpenH264. `EncoderPreference::Auto` uses the GPU
+encoder for the real capture only; memory sources (the test pattern, the e2e fakes) stay on
+OpenH264 unless `HardwareOnly` is asked for, because the video processor's colour is about one
+level off (below) and the existing end-to-end thresholds were set for OpenH264's exact
+conversion.
+
+- [x] Hardware encoder found on the capture's adapter, software encoder as the fallback.
+  Low-latency mode, no B-frames, in-band parameter sets, a key frame on request, and quality set
+  per frame. (`MFTEnum2` with `MFT_ENUM_ADAPTER_LUID`, the adapter-filtering form of
+  `MFTEnumEx`; then Microsoft's software MFT; OpenH264 last. An endless GOP: key frames only at
+  the start and on request, tested over 40 frames. The quantiser is set per frame with
+  `CODECAPI_AVEncVideoEncodeQP` in quality mode, so the bit rate is not set per frame; rate
+  control works through the quantiser, see below. Found on both GPUs: asynchronous, low latency,
+  no B-frames, per-frame QP, High profile. A probe at start (a coarse key frame, then the same
+  picture finer) shows whether an ordinary frame sharpens a still picture: yes on Qualcomm, Intel
+  and the software MFT, so a change of quality step is no key frame there; OpenH264 keeps its key
+  frame per change. End-to-end test `our_client_decodes_the_pattern_encoded_by_the_gpu`: one key
+  frame in 17, motion and sharp pass as ordinary frames.)
+- [x] The captured texture goes to the encoder on the GPU (colour conversion to NV12 with the
+  video processor); nothing is read back to memory on this path. (The capture's device is now
+  made with video support and its own copy of each frame is the encoder's input; the encoder is
+  made again when capture is recreated or an encode fails. Tested with a texture on the device
+  (`a_gpu_frame_is_encoded_where_it_is`, laptop and `nuck10`); the test on the real captured
+  screen (`the_captured_screen_is_encoded_from_the_gpu`) was skipped on 2026-12-12 because the
+  laptop's lock screen was in front, and cannot run over SSH. Colour: the video processor is told
+  RGB full range to YCbCr BT.709 full range (`DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709`) and the
+  media types say BT.709 full range. Measured on both GPUs: luma exact, chroma 0.7 to 1.3 levels
+  low (0x204080 gives U 163, V 108 for 163.7 and 109.1), so an RGB channel up to about 2 off;
+  the older colour-space flags give the same. The SPS's VUI says full range on all three
+  encoders; Qualcomm also writes BT.709 primaries, transfer and matrix, Intel and the software
+  MFT write no colour description (our client applies BT.709 full range regardless). Only the
+  software MFT reads the NV12 picture back.)
 - [ ] Gradual refresh instead of large key frames (intra refresh), where the encoder offers it
   (`CODECAPI_AVEncVideoIntraRefreshMode` or the vendor's equivalent): a key frame then goes out
   only at the start and on a request. Checked per encoder; without it, key frames stay on request
-  only. Measured: the largest frame and the stall it causes, with and without.
-- [ ] Rate control from the client's acknowledgements and the measured bandwidth and round trip.
+  only. Measured: the largest frame and the stall it causes, with and without. (Checked
+  2026-12-12, not used: `CODECAPI_AVEncVideoGradualIntraRefresh` is reported by all three, but
+  Qualcomm refuses every output type with it except value 2, with which every frame grows to
+  key-frame size after about 25 frames; Intel takes 1 (no visible effect) and 2 (an intra
+  stripe in every frame: 45 to 59 KB instead of 5 to 25 KB at 1920 x 1080, QP 30) and reads
+  back 0 for anything else; the software MFT takes it and changes nothing. Key frames already go
+  out only at the start and on request (endless GOP), so the largest frame is the first one:
+  synthetic dense text 1.1 MB at 1920 x 1080 and 2.2 MB at 2560 x 1600 at QP 30 on both GPUs,
+  with or without refresh; real desktops are far smaller (OpenH264's real-screen key frame was
+  195 to 320 KB). A requested key frame is still a full IDR frame.)
+- [x] Rate control from the client's acknowledgements and the measured bandwidth and round trip.
+  (`rate::RateControl`, pure: the acknowledgement window being full, auto-detect's round trip
+  over its baseline, the frames' acknowledgement round trip over its minimum and the bytes of the
+  last second against auto-detect's bandwidth each count as congestion; the motion quantiser
+  rises by 2 at most every 150 ms up to +12 (capped at 42) and comes down by 1 per calm second.
+  The server now runs auto-detect. Unit tests only; not yet watched on a congested real link.)
 - [ ] AVC444 for exact colour in text: decided from measurements (decision 4). The Windows host
-  sent AVC444 to our client in every measurement of plan 3.
+  sent AVC444 to our client in every measurement of plan 3. (Measured 2026-12-12, 1-pixel text
+  on white at QP 16 through AVC420: black strokes 0.7 to 0.8 mean channel error, red, blue and
+  green strokes 28 to 32 (up to 109 to 212): coloured thin text loses its colour. AVC444 sends a
+  second 4:2:0 picture (the chroma view) per frame, so about twice the encode time: 2 x 9 ms at
+  2560 x 1600 on Intel, 2 x 8 ms on Qualcomm, still within 60 frames per second, plus a shader to
+  build the auxiliary view on the GPU. Not implemented in this task: the numbers say it is worth
+  doing for coloured text; it is a task of its own.)
 - [ ] Measured with the server in the test VM: encode time per frame, frames per second end to end with
   `rmstsc-gui` as the client, compared with the Windows host's numbers in `verification.md`.
+  Encode time measured 2026-12-12 (release, synthetic dense text scrolling 24 rows a frame, from a
+  texture on the GPU, conversion included; `gpu_encode_speed` and the fork's `encode_speed`):
+  - Intel Iris Xe (`nuck10`, over SSH: Direct3D 11 and the hardware MFT work in session 0, screen
+    capture does not): 2560 x 1600 median 9.1 ms (95th 11.9), about 24 KB a frame at QP 30, 87
+    frames per second back to back; 1920 x 1080 6.7 ms (95th 8.5), 16 KB, 141 per second. Sharp
+    pass as an ordinary frame at QP 16: 16.6 ms and 13.2 ms. Intel keeps refining an unchanged
+    picture after the sharp pass (156 KB for the same picture again at 2560 x 1600; a 64 x 16
+    change then 78 KB). Software MFT on its CPU: 24.8 ms and 14.1 ms.
+  - Qualcomm Adreno X2-90 (the laptop): 2560 x 1600 median 8.0 ms (95th 9.6), 21 KB; 1920 x 1080
+    4.2 ms, 14 KB; a 64 x 16 change 4 to 5 ms and 4 to 7 KB. Software MFT 6.6 ms and 4.5 ms.
+  - Against OpenH264 on the laptop: 43 to 55 ms per ordinary frame at 2560 x 1600 (task 3), and
+    99 ms on average on `nuck10` in a real session.
+- [ ] Hand check with `rmstsc-gui` against `nuck10` (the server started in the desktop session):
+  frames per second while scrolling and dragging a window, the encoder line in the server's log
+  (Intel Quick Sync, GPU input), text sharp after motion stops, coloured text, the info panel's
+  round trip; and `--no-gpu-encode` for comparison.
 - [x] The GPU frame handle is an OS-specific type inside a neutral wrapper (a D3D11 texture on
   Windows; a DMA-BUF would be the Linux one), so the pipeline code above capture and encode never
   names Direct3D. The capture error type keeps OS-neutral cases; Windows-only causes are detail

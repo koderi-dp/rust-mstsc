@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{E_ACCESSDENIED, HANDLE, HMODULE, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ,
     D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
@@ -219,22 +220,30 @@ impl Live {
         let adapter: IDXGIAdapter = adapter.cast().map_err(|e| os("IDXGIAdapter", &e))?;
         let mut device = None;
         let mut context = None;
-        // SAFETY: valid adapter (so the driver type must be UNKNOWN); the out pointers are valid
-        // locals.
-        unsafe {
-            D3D11CreateDevice(
-                &adapter,
-                D3D_DRIVER_TYPE_UNKNOWN,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut context),
-            )
+        // With video support where the driver has it: the GPU encoder converts and encodes the
+        // captured picture on this same device (`crate::encode`).
+        let mut created = Err(windows::core::Error::empty());
+        for flags in [D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_CREATE_DEVICE_BGRA_SUPPORT] {
+            // SAFETY: valid adapter (so the driver type must be UNKNOWN); the out pointers are
+            // valid locals.
+            created = unsafe {
+                D3D11CreateDevice(
+                    &adapter,
+                    D3D_DRIVER_TYPE_UNKNOWN,
+                    HMODULE::default(),
+                    flags,
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut context),
+                )
+            };
+            if created.is_ok() {
+                break;
+            }
         }
-        .map_err(|e| os("D3D11CreateDevice", &e))?;
+        created.map_err(|e| os("D3D11CreateDevice", &e))?;
         let (Some(device), Some(context)) = (device, context) else {
             return Err(CaptureError::Os { what: "D3D11CreateDevice", code: 0, message: "no device returned".into() });
         };
@@ -263,7 +272,8 @@ impl Live {
             Format: like.Format,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Usage: if staging { D3D11_USAGE_STAGING } else { D3D11_USAGE_DEFAULT },
-            BindFlags: if staging { 0 } else { u32::try_from(D3D11_BIND_SHADER_RESOURCE.0).unwrap_or(0) },
+            // Render target too: the video processor reads it (`crate::encode`).
+            BindFlags: if staging { 0 } else { u32::try_from(D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0).unwrap_or(0) },
             CPUAccessFlags: if staging { u32::try_from(D3D11_CPU_ACCESS_READ.0).unwrap_or(0) } else { 0 },
             MiscFlags: 0,
         };
@@ -482,6 +492,16 @@ impl Duplication {
         self.live.as_ref().is_some_and(|l| l.has_image)
     }
 
+    /// The device the pictures are on, while the duplication works.
+    pub fn device(&self) -> Option<&ID3D11Device> {
+        self.live.as_ref().map(|l| &l.device)
+    }
+
+    /// Our copy of the latest desktop picture, once there is one.
+    pub fn latest(&self) -> Option<&ID3D11Texture2D> {
+        self.live.as_ref().filter(|l| l.has_image).and_then(|l| l.latest.as_ref())
+    }
+
     /// Drops the duplication after `error`; the first new attempt is made at the next call.
     fn lose<'a>(&mut self, error: CaptureError) -> CaptureEvent<'a> {
         self.live = None;
@@ -564,7 +584,7 @@ impl Duplication {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::{Mutex, MutexGuard};
 
     use super::*;
@@ -573,12 +593,12 @@ mod tests {
     /// A process may duplicate a display only once at a time, and tests run in parallel threads.
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
-    fn serial() -> MutexGuard<'static, ()> {
+    pub(crate) fn serial() -> MutexGuard<'static, ()> {
         ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Opens the real duplication, or says why this machine cannot (the test is then skipped).
-    fn open_or_skip() -> Option<capture::ScreenCapture> {
+    pub(crate) fn open_or_skip() -> Option<capture::ScreenCapture> {
         match capture::ScreenCapture::open() {
             Ok(duplication) => Some(duplication),
             // No display, session 0 (SSH, a service), a disconnected session or a mode that cannot

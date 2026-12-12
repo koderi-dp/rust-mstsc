@@ -21,6 +21,7 @@ pub mod input;
 mod listen;
 pub mod pattern;
 pub mod pointer;
+pub mod rate;
 pub mod refine;
 pub mod screen;
 mod stats;
@@ -112,6 +113,8 @@ pub struct ServerConfig {
     /// Offer the graphics pipeline and send the screen as H.264 to clients that take it. Off,
     /// every client gets bitmap updates (and the test pattern sends them itself, as in task 1).
     pub h264: bool,
+    /// Which H.264 encoder: the GPU's where there is one (the default), or OpenH264 on the CPU.
+    pub encoder: h264::EncoderPreference,
 }
 
 impl ServerConfig {
@@ -131,6 +134,7 @@ impl ServerConfig {
             injected_input: None,
             throttle: ThrottlePolicy::default(),
             h264: true,
+            encoder: h264::EncoderPreference::Auto,
         }
     }
 }
@@ -268,6 +272,7 @@ impl Server {
                     injector: injector.clone(),
                     last_size: Mutex::new(ironrdp_server::DesktopSize { width: 1024, height: 768 }),
                     gfx_events: gfx_events.clone(),
+                    encoder: config.encoder,
                     stats: stats.clone(),
                 });
                 if let Some(events) = gfx_events {
@@ -304,6 +309,8 @@ impl Server {
             .with_credential_validator(Some(validator))
             .with_auto_reconnect_cookie(Some(ServerAutoReconnect { logon_id, random_bits }))
             .build();
+        // Round trip and bandwidth measurements, which rate control reads (see `rate`).
+        rdp.enable_autodetect();
 
         match &config.authentication {
             Authentication::SessionUser => {

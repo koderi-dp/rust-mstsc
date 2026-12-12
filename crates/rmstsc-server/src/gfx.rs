@@ -14,7 +14,10 @@
 //!
 //! Pacing lives in the capture thread: it takes no new frame while the client's acknowledgement
 //! window is full ([`H264Stream::window_full`]), so the operating system keeps adding up what
-//! changed and the next frame is the newest picture; nothing stale waits in a queue.
+//! changed and the next frame is the newest picture; nothing stale waits in a queue. Before each
+//! frame, `rate::RateControl` looks at what the connection reports (the window, auto-detect's
+//! round trip and bandwidth, the acknowledgements' round trip) and tells an encoder whose
+//! quantiser is chosen per frame how much coarser motion frames must be.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -24,12 +27,14 @@ use ironrdp_egfx::pdu::{
     CapabilitiesV107Flags, CapabilitiesV81Flags, CapabilitySet,
 };
 use ironrdp_egfx::server::GraphicsPipelineHandler;
+use ironrdp_server::autodetect::AutoDetectHandles;
 use ironrdp_server::{EgfxServerMessage, GfxContext, GfxServerFactory, GfxServerHandle, ServerEvent, ServerEventSender};
-use rmstsc_platform::capture::Rect;
+use rmstsc_platform::capture::{GpuFrame, Rect};
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, info};
 
 use crate::h264::{self, EncodeError, MOTION_QP, SHARP_QP, ScreenEncoder};
+use crate::rate::{Network, RateControl};
 use crate::refine::{Policy, Quality};
 use crate::stats::ServerStats;
 
@@ -139,6 +144,9 @@ struct Summary {
     keys: u64,
     bytes: u64,
     encoding: Duration,
+    /// The longest encode and the largest frame.
+    slowest: Duration,
+    largest: u64,
 }
 
 /// One session's H.264 output: the connection's pipeline, its surface, the encoder (which keeps
@@ -153,6 +161,11 @@ pub(crate) struct H264Stream {
     stats: Arc<ServerStats>,
     /// Waiting for the acknowledgement window since the last frame (counted once per wait).
     waiting: bool,
+    rate: RateControl,
+    /// What the encoder is.
+    description: h264::EncoderDescription,
+    /// The connection's auto-detect measurements, when the server runs auto-detect.
+    autodetect: Option<AutoDetectHandles>,
     summary: Summary,
 }
 
@@ -164,7 +177,9 @@ impl H264Stream {
         stats: Arc<ServerStats>,
     ) -> Result<Self, EncodeError> {
         let (width, height) = encoder.size();
+        let description = encoder.describe();
         Ok(Self {
+            description,
             pipeline,
             events,
             surface: None,
@@ -173,8 +188,34 @@ impl H264Stream {
             started: Instant::now(),
             stats,
             waiting: false,
+            rate: RateControl::default(),
+            autodetect: None,
             summary: Summary::default(),
         })
+    }
+
+    /// Reads the connection's auto-detect measurements for rate control.
+    pub fn with_autodetect(mut self, autodetect: AutoDetectHandles) -> Self {
+        self.autodetect = Some(autodetect);
+        self
+    }
+
+    /// Whether the encoder takes the capture's picture on the GPU.
+    pub fn wants_gpu_picture(&self) -> bool {
+        self.encoder.wants_gpu_picture()
+    }
+
+    /// Uses `encoder` from now on (the capture was recreated on a new device, or the old encoder
+    /// failed); its first frame is a key frame.
+    pub fn replace_encoder(&mut self, encoder: Box<dyn ScreenEncoder>) {
+        self.encoder = encoder;
+        self.encoder.request_key_frame();
+        self.description = self.encoder.describe();
+    }
+
+    /// What the encoder is.
+    pub fn describe(&self) -> &h264::EncoderDescription {
+        &self.description
     }
 
     /// Whether the client's pipeline is confirmed and takes AVC420.
@@ -241,24 +282,24 @@ impl H264Stream {
     /// Encodes the picture and sends it with the changed areas `rects` as its regions, at the step
     /// the policy chooses; a key frame when `key` (the whole picture again), when the step changes
     /// or when the encoder needs one.
-    pub fn send_changes(&mut self, rects: &[Rect], key: bool) -> Result<(), SendError> {
+    pub fn send_changes(&mut self, rects: &[Rect], key: bool, picture: Option<GpuFrame<'_>>) -> Result<(), SendError> {
         let now = Instant::now();
         let quality = self.policy.frame(rects, key, now);
         if key {
             self.encoder.request_key_frame();
         }
-        self.send(rects, quality)?;
+        self.send(rects, quality, picture)?;
         self.policy.sent(rects, quality, now);
         Ok(())
     }
 
     /// Sends the areas that have stayed still since they went coarse again at high quality.
-    pub fn send_sharp(&mut self, now: Instant) -> Result<(), SendError> {
+    pub fn send_sharp(&mut self, now: Instant, picture: Option<GpuFrame<'_>>) -> Result<(), SendError> {
         let rects = self.policy.take_sharp(now);
         if rects.is_empty() {
             return Ok(());
         }
-        let sent = self.send(&rects, Quality::Sharp);
+        let sent = self.send(&rects, Quality::Sharp, picture);
         match sent {
             Ok(()) => self.policy.sharp_sent(),
             // Still coarse: due again after the next wait.
@@ -267,10 +308,36 @@ impl H264Stream {
         sent
     }
 
-    fn send(&mut self, rects: &[Rect], quality: Quality) -> Result<(), SendError> {
+    /// What the connection reports now, for rate control.
+    fn network(&self) -> Network {
+        let known = |value: u32| (value != u32::MAX).then_some(value);
+        let load = |handle: &std::sync::Arc<std::sync::atomic::AtomicU32>| known(handle.load(std::sync::atomic::Ordering::Acquire));
+        let qoe = self.pipeline.lock().ok().and_then(|p| p.qoe_snapshot());
+        Network {
+            window_was_full: self.waiting,
+            rtt_ms: self.autodetect.as_ref().and_then(|a| load(&a.rtt)),
+            baseline_rtt_ms: self.autodetect.as_ref().and_then(|a| load(&a.baseline_rtt)),
+            bandwidth_kbps: self.autodetect.as_ref().and_then(|a| load(&a.bandwidth)),
+            ack_rtt_ms: qoe.as_ref().filter(|q| q.total_rtt_samples > 0).map(|q| q.avg_rtt_ms),
+            ack_rtt_min_ms: qoe.as_ref().filter(|q| q.total_rtt_samples > 0).map(|q| q.min_rtt_ms),
+        }
+    }
+
+    fn send(&mut self, rects: &[Rect], quality: Quality, picture: Option<GpuFrame<'_>>) -> Result<(), SendError> {
         let surface = self.surface.ok_or_else(|| SendError::Pipeline("no surface yet".into()))?;
         let timestamp = self.started.elapsed();
-        let frame = self.encoder.encode(quality, timestamp).map_err(SendError::Encode)?;
+        let (offset, raised) = self.rate.update(Instant::now(), &self.network());
+        if let Some(why) = raised {
+            debug!(offset, why, "the link backs up: motion frames go coarser");
+        }
+        self.encoder.set_motion_offset(offset);
+        self.stats.h264_motion_qp_offset.store(u64::from(offset), std::sync::atomic::Ordering::Relaxed);
+        let frame = match (self.encoder.wants_gpu_picture(), picture) {
+            (true, Some(picture)) => self.encoder.encode_gpu(quality, timestamp, picture),
+            (true, None) => Err(EncodeError("no picture on the GPU to encode".into())),
+            (false, _) => self.encoder.encode(quality, timestamp),
+        }
+        .map_err(SendError::Encode)?;
         if frame.data.is_empty() {
             return Err(SendError::Pipeline("the encoder gave no frame".into()));
         }
@@ -285,11 +352,23 @@ impl H264Stream {
 
         self.waiting = false;
         let bytes = u64::try_from(frame.data.len()).unwrap_or(u64::MAX);
+        self.rate.sent(Instant::now(), bytes);
         ServerStats::bump(&self.stats.h264_frames);
+        if self.description.hardware {
+            ServerStats::bump(&self.stats.h264_hardware_frames);
+        }
+        if self.description.gpu_input {
+            ServerStats::bump(&self.stats.h264_gpu_input_frames);
+        }
+        self.stats
+            .h264_encode_micros
+            .fetch_add(u64::try_from(frame.took.as_micros()).unwrap_or(u64::MAX), std::sync::atomic::Ordering::Relaxed);
         self.stats.h264_bytes.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
         self.summary.frames += 1;
         self.summary.bytes += bytes;
         self.summary.encoding += frame.took;
+        self.summary.slowest = self.summary.slowest.max(frame.took);
+        self.summary.largest = self.summary.largest.max(bytes);
         if frame.key {
             ServerStats::bump(&self.stats.h264_key_frames);
             self.summary.keys += 1;
@@ -316,11 +395,14 @@ impl Drop for H264Stream {
         if s.frames > 0 {
             let frames = s.frames as f64;
             info!(
+                encoder = %self.description.name,
                 frames = s.frames,
                 sharp = s.sharp,
                 key_frames = s.keys,
                 average_kib = s.bytes as f64 / frames / 1024.0,
+                largest_kib = s.largest as f64 / 1024.0,
                 average_encode_ms = s.encoding.as_secs_f64() * 1000.0 / frames,
+                slowest_encode_ms = s.slowest.as_secs_f64() * 1000.0,
                 "H.264 sent this session"
             );
         }

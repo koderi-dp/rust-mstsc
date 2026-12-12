@@ -1,10 +1,21 @@
 //! H.264 for the graphics pipeline (plan 5 task 3).
 //!
 //! The pipeline code (`gfx`) reaches the encoder only through [`ScreenEncoder`], which names no
-//! operating system: changed areas of the screen go in, Annex B frames come out. This module's
-//! implementation, [`OpenH264Encoder`], keeps the screen as one I420 picture in memory and encodes
-//! it on the CPU with OpenH264. Task 4's Media Foundation encoder (and later VA-API or Vulkan
-//! Video) is another implementation of the trait, with a way to hand over a GPU frame added then.
+//! operating system: changed areas of the screen (or the capture's picture on the GPU) go in,
+//! Annex B frames come out. Two implementations:
+//!
+//! - [`GpuScreenEncoder`] (task 4): the platform's GPU encoder (`rmstsc_platform::encode`; on
+//!   Windows a Media Foundation transform, the GPU's own where there is one). With a capture that
+//!   has its picture on the GPU, the picture goes to the encoder there and is never copied to
+//!   memory; other sources (the test pattern) hand over changed areas in memory. The quantiser is
+//!   chosen per frame ([`GPU_MOTION_QP`], [`GPU_SHARP_QP`], raised by `rate::RateControl` when the
+//!   link backs up), so a change of quality step is an ordinary frame where the encoder sharpens
+//!   an unchanged picture that way (measured when it starts), and a key frame where it does not.
+//! - [`OpenH264Encoder`]: the screen as one I420 picture in memory, encoded on the CPU; the
+//!   fallback where no GPU encoder can be set up, and with `--no-gpu-encode`.
+//!
+//! [`open_encoder`] picks one. A Linux server would add a VA-API or Vulkan Video encoder behind
+//! the same platform interface.
 //!
 //! **Colour.** MS-RDPEGFX has the client turn AVC420 pictures into RGB with the BT.709 full-range
 //! matrix (3.3.8.3.1), and our client does exactly that, so the picture is made with the same
@@ -45,7 +56,9 @@ use openh264::encoder::{
     VuiConfig,
 };
 use openh264::formats::YUVSlices;
-use rmstsc_platform::capture::Rect;
+use rmstsc_platform::capture::{GpuDevice, GpuFrame, Rect};
+use rmstsc_platform::encode::{EncoderChoice, GpuEncoder};
+use tracing::{info, warn};
 
 use crate::refine::Quality;
 
@@ -68,6 +81,30 @@ pub const SHARP_QP: (u8, u8) = (12, 18);
 /// The sharp pass is a few frames after motion stops; its rate target only keeps OpenH264's rate
 /// control from pushing the quantiser to the top of its range.
 pub const SHARP_BITRATE: u32 = 200_000_000;
+
+/// The GPU encoder's quantiser while things move, before rate control raises it. Measured
+/// 2026-12-12 on the Qualcomm encoder (2560 x 1600, scrolling text): about 20 KB and 8 ms a frame.
+pub const GPU_MOTION_QP: u8 = 30;
+/// The GPU encoder's quantiser for still pictures and the sharp pass.
+pub const GPU_SHARP_QP: u8 = 16;
+/// The motion quantiser is never raised past this.
+pub const GPU_MAX_QP: u8 = 42;
+
+/// Which encoder the server uses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EncoderPreference {
+    /// For a capture with its picture on the GPU: the GPU's encoder, else the OS's software
+    /// encoder, else OpenH264. For sources whose pictures are in memory (the test pattern):
+    /// OpenH264, whose colour conversion is exact (the GPU's video processor is up to about one
+    /// level off in colour, measured on the Qualcomm GPU 2026-12-12), and which needs no copy
+    /// to the GPU.
+    #[default]
+    Auto,
+    /// Only the GPU's encoder, for any source; OpenH264 when there is none.
+    HardwareOnly,
+    /// OpenH264 on the CPU (`--no-gpu-encode`).
+    Cpu,
+}
 
 /// The coded picture's size for a desktop of `width` x `height`: whole macroblocks.
 pub fn coded_size(width: u32, height: u32) -> (u32, u32) {
@@ -258,24 +295,161 @@ impl std::fmt::Display for EncodeError {
 
 impl std::error::Error for EncodeError {}
 
+/// What an encoder is, for the log and the statistics.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EncoderDescription {
+    /// Such as "OpenH264" or the GPU encoder's name and adapter.
+    pub name: String,
+    /// The GPU encodes.
+    pub hardware: bool,
+    /// The picture comes from the capture on the GPU, not from memory.
+    pub gpu_input: bool,
+}
+
 /// An H.264 encoder for one desktop, as the pipeline uses it. Implementations keep the screen's
-/// picture themselves; the pipeline tells them what changed and asks for frames.
-pub trait ScreenEncoder: Send {
+/// picture themselves (or take the capture's on the GPU); the pipeline tells them what changed
+/// and asks for frames. Used on the capture thread only.
+pub trait ScreenEncoder {
     /// The desktop's size.
     fn size(&self) -> (u32, u32);
+    /// What the encoder is.
+    fn describe(&self) -> EncoderDescription;
     /// Takes the changed area `rect` (as [`even`] gives it) from `bgra`, tight rows of
-    /// `rect.width` BGRA pixels. `false`, changing nothing, when they do not fit.
+    /// `rect.width` BGRA pixels. `false`, changing nothing, when they do not fit or the encoder
+    /// takes its picture from the GPU instead ([`ScreenEncoder::wants_gpu_picture`]).
     fn update(&mut self, rect: Rect, bgra: &[u8]) -> bool;
+    /// Whether frames come from [`ScreenEncoder::encode_gpu`] with the capture's picture rather
+    /// than from [`ScreenEncoder::update`] and [`ScreenEncoder::encode`].
+    fn wants_gpu_picture(&self) -> bool {
+        false
+    }
     /// The next frame is a key frame (a new surface, a redraw).
     fn request_key_frame(&mut self);
+    /// Whether a change of quality step costs a key frame (OpenH264: always; a GPU encoder that
+    /// does not sharpen an unchanged picture with an ordinary frame: too).
+    fn step_change_needs_key_frame(&self) -> bool;
+    /// How much coarser than its step's quantiser motion frames are to be (rate control). Ignored
+    /// by encoders whose quantiser is not chosen per frame.
+    fn set_motion_offset(&mut self, _offset: u8) {}
     /// Encodes the whole picture at `quality`. `timestamp` is the time since the stream began.
     /// An empty frame means the encoder gave nothing (nothing is then sent).
     fn encode(&mut self, quality: Quality, timestamp: Duration) -> Result<Encoded, EncodeError>;
+    /// Encodes `picture`, the capture's picture on the GPU, at `quality`.
+    fn encode_gpu(&mut self, quality: Quality, timestamp: Duration, picture: GpuFrame<'_>) -> Result<Encoded, EncodeError> {
+        let _ = (quality, timestamp, picture);
+        Err(EncodeError("this encoder takes no GPU pictures".into()))
+    }
 }
 
-/// The encoder for a desktop of `width` x `height`: OpenH264 on the CPU, for now on every OS.
-pub fn open_encoder(width: u32, height: u32) -> Result<Box<dyn ScreenEncoder>, EncodeError> {
+/// The encoder for a desktop of `width` x `height`, as [`EncoderPreference`] says: the platform's
+/// GPU encoder on `device` (the capture's) with the capture's pictures, or with pictures from
+/// memory when there is no device; OpenH264 when none can be set up.
+pub fn open_encoder(
+    width: u32,
+    height: u32,
+    device: Option<&GpuDevice>,
+    preference: EncoderPreference,
+) -> Result<Box<dyn ScreenEncoder>, EncodeError> {
+    let choice = match preference {
+        EncoderPreference::Auto if device.is_some() => Some(EncoderChoice::Auto),
+        EncoderPreference::Auto | EncoderPreference::Cpu => None,
+        EncoderPreference::HardwareOnly => Some(EncoderChoice::HardwareOnly),
+    };
+    if let Some(choice) = choice {
+        match GpuScreenEncoder::open(width, height, device, choice) {
+            Ok(encoder) => return Ok(Box::new(encoder)),
+            Err(rmstsc_platform::encode::EncodeError::NotSupported) => {}
+            Err(error) => warn!(%error, "no GPU H.264 encoder; encoding with OpenH264 on the CPU"),
+        }
+    }
     Ok(Box::new(OpenH264Encoder::new(width, height)?))
+}
+
+/// Whether the GPU's own H.264 encoder can be set up here (for a picture of `width` x `height`
+/// from memory).
+pub fn hardware_encoder_available(width: u32, height: u32) -> Result<(), String> {
+    GpuEncoder::for_memory(width, height, EncoderChoice::HardwareOnly).map(drop).map_err(|e| e.to_string())
+}
+
+/// The platform's GPU encoder, its quantiser chosen per frame.
+pub struct GpuScreenEncoder {
+    encoder: GpuEncoder,
+    /// The step of the last frame the client got; `None` when the next must be a key frame.
+    current: Option<Quality>,
+    motion_offset: u8,
+}
+
+impl GpuScreenEncoder {
+    pub fn open(
+        width: u32,
+        height: u32,
+        device: Option<&GpuDevice>,
+        choice: EncoderChoice,
+    ) -> Result<Self, rmstsc_platform::encode::EncodeError> {
+        let encoder = match device {
+            Some(device) => GpuEncoder::for_capture(device, width, height, choice)?,
+            None => GpuEncoder::for_memory(width, height, choice)?,
+        };
+        info!(encoder = %encoder.info(), details = ?encoder.info(), "H.264 encoder");
+        Ok(Self { encoder, current: None, motion_offset: 0 })
+    }
+
+    fn qp(&self, quality: Quality) -> u8 {
+        match quality {
+            Quality::Motion => GPU_MOTION_QP.saturating_add(self.motion_offset).min(GPU_MAX_QP),
+            Quality::Sharp => GPU_SHARP_QP,
+        }
+    }
+
+    fn encode_picture(&mut self, quality: Quality, picture: Option<GpuFrame<'_>>) -> Result<Encoded, EncodeError> {
+        let switch = self.current.is_some_and(|current| current != quality) && self.step_change_needs_key_frame();
+        let key = self.current.is_none() || switch;
+        let qp = self.qp(quality);
+        let frame = self.encoder.encode(picture, key, qp).map_err(|e| EncodeError(e.to_string()))?;
+        if !frame.data.is_empty() {
+            self.current = Some(quality);
+        }
+        Ok(Encoded { data: frame.data, key: frame.key, took: frame.convert + frame.encode })
+    }
+}
+
+impl ScreenEncoder for GpuScreenEncoder {
+    fn size(&self) -> (u32, u32) {
+        self.encoder.size()
+    }
+
+    fn describe(&self) -> EncoderDescription {
+        let info = self.encoder.info();
+        EncoderDescription { name: info.to_string(), hardware: info.hardware, gpu_input: info.gpu_input }
+    }
+
+    fn update(&mut self, rect: Rect, bgra: &[u8]) -> bool {
+        self.encoder.update(rect, bgra)
+    }
+
+    fn wants_gpu_picture(&self) -> bool {
+        self.encoder.info().gpu_input
+    }
+
+    fn request_key_frame(&mut self) {
+        self.current = None;
+    }
+
+    fn step_change_needs_key_frame(&self) -> bool {
+        !self.encoder.info().refines_still_picture
+    }
+
+    fn set_motion_offset(&mut self, offset: u8) {
+        self.motion_offset = offset;
+    }
+
+    fn encode(&mut self, quality: Quality, _timestamp: Duration) -> Result<Encoded, EncodeError> {
+        self.encode_picture(quality, None)
+    }
+
+    fn encode_gpu(&mut self, quality: Quality, _timestamp: Duration, picture: GpuFrame<'_>) -> Result<Encoded, EncodeError> {
+        self.encode_picture(quality, Some(picture))
+    }
 }
 
 /// OpenH264 on the CPU: the picture, and two encoders, one per [`Quality`].
@@ -308,6 +482,14 @@ impl OpenH264Encoder {
 impl ScreenEncoder for OpenH264Encoder {
     fn size(&self) -> (u32, u32) {
         self.picture.size()
+    }
+
+    fn describe(&self) -> EncoderDescription {
+        EncoderDescription { name: "OpenH264 (CPU)".into(), hardware: false, gpu_input: false }
+    }
+
+    fn step_change_needs_key_frame(&self) -> bool {
+        true
     }
 
     fn update(&mut self, rect: Rect, bgra: &[u8]) -> bool {
@@ -536,6 +718,57 @@ mod tests {
         let asked = h264.encode(Quality::Motion, Duration::from_millis(550)).unwrap();
         assert!(asked.key);
         decode(&asked.data);
+    }
+
+    #[test]
+    fn the_cpu_encoder_is_chosen_for_pictures_in_memory_unless_the_gpu_is_asked_for() {
+        // `Auto` without a capture on the GPU, and `Cpu`: OpenH264, whose changes of step are key
+        // frames.
+        for preference in [EncoderPreference::Auto, EncoderPreference::Cpu] {
+            let encoder = open_encoder(320, 240, None, preference).unwrap();
+            assert_eq!(encoder.describe().name, "OpenH264 (CPU)", "{preference:?}");
+            assert!(encoder.step_change_needs_key_frame() && !encoder.wants_gpu_picture());
+        }
+        // `HardwareOnly`: the GPU's encoder where there is one, OpenH264 otherwise.
+        let encoder = open_encoder(320, 240, None, EncoderPreference::HardwareOnly).unwrap();
+        let description = encoder.describe();
+        assert_eq!(description.hardware, hardware_encoder_available(320, 240).is_ok(), "{description:?}");
+        assert!(!description.gpu_input, "pictures from memory");
+    }
+
+    /// The GPU's encoder with the quantiser per frame: a change of step is an ordinary frame where
+    /// the encoder sharpens that way, a key frame comes on request, and rate control's offset
+    /// makes motion frames smaller. Skipped where there is no hardware encoder.
+    #[test]
+    fn the_gpu_encoder_changes_quality_without_key_frames_and_follows_the_motion_offset() {
+        let (width, height) = (320, 240);
+        let mut encoder = match GpuScreenEncoder::open(width, height, None, EncoderChoice::HardwareOnly) {
+            Ok(encoder) => encoder,
+            Err(error) => {
+                eprintln!("SKIPPED: no hardware H.264 encoder here: {error}");
+                return;
+            }
+        };
+        assert!(encoder.update(Rect::new(0, 0, width, height), &bgra(width, height, text)));
+        let first = encoder.encode(Quality::Sharp, Duration::ZERO).unwrap();
+        assert!(first.key, "the first frame is a key frame");
+        let refines = !encoder.step_change_needs_key_frame();
+        let frame = |encoder: &mut GpuScreenEncoder, shift: u32, quality| {
+            assert!(encoder.update(Rect::new(0, 0, width, height), &bgra(width, height, |x, y| text(x + shift, y))));
+            encoder.encode(quality, Duration::ZERO).unwrap()
+        };
+        let motion = frame(&mut encoder, 8, Quality::Motion);
+        assert_eq!(motion.key, !refines, "into motion");
+        let sharp = frame(&mut encoder, 8, Quality::Sharp);
+        assert_eq!(sharp.key, !refines, "out of motion");
+        encoder.request_key_frame();
+        assert!(frame(&mut encoder, 8, Quality::Sharp).key, "a key frame on request");
+        frame(&mut encoder, 16, Quality::Motion);
+        let plain = frame(&mut encoder, 24, Quality::Motion);
+        encoder.set_motion_offset(12);
+        let coarse = frame(&mut encoder, 32, Quality::Motion);
+        println!("refines {refines}; motion frame {} bytes, with offset 12 {} bytes", plain.data.len(), coarse.data.len());
+        assert!(coarse.data.len() < plain.data.len(), "a coarser motion frame is smaller");
     }
 
     /// Encode time and frame sizes on this machine. Run with
