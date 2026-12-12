@@ -1,0 +1,381 @@
+//! Noticing a client that is gone or stuck, and ending its session (plan 5 task 6).
+//!
+//! Each mechanism catches what it can honestly see, and no more:
+//!
+//! - **TCP keepalive and a bound on unacknowledged data** on every accepted socket ([`LIVENESS`],
+//!   the same settings as our client's, set through `rmstsc_platform::apply_liveness`). The OS
+//!   ends a connection whose peer stopped answering at the TCP level: a client machine that lost
+//!   power or its network, a cable pulled, a NAT entry dropped. Idle, that takes 5 s plus 5 probes
+//!   1 s apart (10 s); with data in flight, 15 s of no acknowledgement. It cannot see a client
+//!   whose OS still answers while the program is stuck, nor anything behind a proxy whose own
+//!   kernel answers for the client.
+//! - **A write that makes no progress** for [`STALL_LIMIT`] ends the connection
+//!   ([`GuardedStream`]). That is a client whose OS is alive but whose program stopped reading:
+//!   its receive window stays closed, which TCP itself waits out for ever (its probes of a closed
+//!   window are answered). It cannot see a client that reads but stopped doing anything else; an
+//!   idle user looks the same.
+//! - **Graphics frames that are not acknowledged**: the client's acknowledgement window full for
+//!   [`STALL_LIMIT`] ends the session (`gfx::H264Stream`). That is a client that reads but whose
+//!   graphics pipeline stopped, and graphics lost on the UDP side channel. It cannot see a stuck
+//!   client while the screen is still (no frame is sent, so none is missing).
+//!
+//! The RDP heartbeat the server also sends (when the client asks for it) goes one way: it lets
+//! the client notice a dead server, and the server learns nothing from it.
+//!
+//! Ending a session goes through the connection's [`KillSwitch`]: the connection's reads and
+//! writes fail from then on, wherever IronRDP is waiting, so the session ends even when its
+//! writes are stuck (IronRDP's own disconnect events are only read while nothing waits to be
+//! written).
+
+use std::io;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, Weak};
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
+
+use rmstsc_platform::Liveness;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::time::{Instant, Sleep};
+
+use crate::stats::ServerStats;
+
+/// The socket settings: an idle connection is probed after 5 s and dropped after 5 unanswered
+/// probes 1 s apart; data that stays unacknowledged for 15 s drops it. The client's settings
+/// (`rmstsc-session`), so both ends notice a dead link in the same time.
+pub const LIVENESS: Liveness = Liveness {
+    idle: Duration::from_secs(5),
+    probe_interval: Duration::from_secs(1),
+    probes: 5,
+    unacked_limit: Duration::from_secs(15),
+};
+
+/// How long a write may make no progress, and the client's graphics acknowledgement window may
+/// stay full, before the session is ended.
+pub const STALL_LIMIT: Duration = Duration::from_secs(15);
+
+/// Why a session was ended by the server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ended {
+    /// Nothing written to the client for [`STALL_LIMIT`]: it stopped reading.
+    WriteStalled,
+    /// No graphics frame acknowledged for [`STALL_LIMIT`] while the window was full.
+    FramesUnacknowledged,
+}
+
+impl Ended {
+    fn error(self) -> io::Error {
+        match self {
+            Self::WriteStalled => io::Error::new(io::ErrorKind::TimedOut, "the client stopped reading"),
+            Self::FramesUnacknowledged => {
+                io::Error::new(io::ErrorKind::ConnectionAborted, "the client stopped acknowledging graphics frames")
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct KillState {
+    ended: Option<Ended>,
+    read: Option<Waker>,
+    write: Option<Waker>,
+}
+
+/// Ends one connection from outside: once killed, its reads and writes fail.
+pub(crate) struct KillSwitch {
+    state: Mutex<KillState>,
+    stats: Arc<ServerStats>,
+}
+
+impl KillSwitch {
+    pub fn new(stats: Arc<ServerStats>) -> Self {
+        Self { state: Mutex::new(KillState::default()), stats }
+    }
+
+    /// Ends the connection for `why` (the first reason counts) and wakes whatever waits on it.
+    pub fn kill(&self, why: Ended) {
+        let (read, write) = {
+            let Ok(mut state) = self.state.lock() else { return };
+            if state.ended.is_some() {
+                return;
+            }
+            state.ended = Some(why);
+            (state.read.take(), state.write.take())
+        };
+        ServerStats::bump(match why {
+            Ended::WriteStalled => &self.stats.connections_ended_write_stalled,
+            Ended::FramesUnacknowledged => &self.stats.sessions_ended_frames_unacknowledged,
+        });
+        read.into_iter().chain(write).for_each(Waker::wake);
+    }
+
+    /// Why the connection was ended, if it was.
+    pub fn ended(&self) -> Option<Ended> {
+        self.state.lock().ok().and_then(|s| s.ended)
+    }
+
+    /// The error to fail with when killed; otherwise remembers who to wake.
+    fn check(&self, cx: &Context<'_>, write: bool) -> Option<io::Error> {
+        let Ok(mut state) = self.state.lock() else {
+            return Some(io::Error::other("kill switch poisoned"));
+        };
+        if let Some(why) = state.ended {
+            return Some(why.error());
+        }
+        let slot = if write { &mut state.write } else { &mut state.read };
+        if !slot.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
+            *slot = Some(cx.waker().clone());
+        }
+        None
+    }
+}
+
+/// A connection's stream with its [`KillSwitch`], ending the connection when a write makes no
+/// progress for the stall limit.
+pub struct GuardedStream<S> {
+    inner: S,
+    kill: Arc<KillSwitch>,
+    write_limit: Duration,
+    /// Since when a write has been waiting without progress.
+    stalled_since: Option<Instant>,
+    timer: Option<Pin<Box<Sleep>>>,
+}
+
+impl<S> GuardedStream<S> {
+    pub(crate) fn new(inner: S, kill: Arc<KillSwitch>, write_limit: Duration) -> Self {
+        Self { inner, kill, write_limit, stalled_since: None, timer: None }
+    }
+
+    /// The stream inside.
+    pub fn get_ref(&self) -> &S {
+        &self.inner
+    }
+
+    /// The write made progress, or failed: no stall.
+    fn progressed(&mut self) {
+        self.stalled_since = None;
+    }
+
+    /// The write waits: arms the timer from the first wait, and fails once the limit has passed.
+    fn waiting(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
+        let deadline = *self.stalled_since.get_or_insert_with(Instant::now) + self.write_limit;
+        let timer = self.timer.get_or_insert_with(|| Box::pin(tokio::time::sleep_until(deadline)));
+        if timer.deadline() != deadline {
+            timer.as_mut().reset(deadline);
+        }
+        if timer.as_mut().poll(cx).is_ready() {
+            self.kill.kill(Ended::WriteStalled);
+            return Poll::Ready(Err(Ended::WriteStalled.error()));
+        }
+        Poll::Pending
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for GuardedStream<S> {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if let Some(error) = this.kill.check(cx, false) {
+            return Poll::Ready(Err(error));
+        }
+        Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for GuardedStream<S> {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if let Some(error) = this.kill.check(cx, true) {
+            return Poll::Ready(Err(error));
+        }
+        match Pin::new(&mut this.inner).poll_write(cx, buf) {
+            Poll::Ready(result) => {
+                this.progressed();
+                Poll::Ready(result)
+            }
+            Poll::Pending => this.waiting(cx),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if let Some(error) = this.kill.check(cx, true) {
+            return Poll::Ready(Err(error));
+        }
+        Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+/// Whether something has stayed stuck too long. Pure: the caller passes the time.
+#[derive(Debug)]
+pub struct Stall {
+    limit: Duration,
+    since: Option<std::time::Instant>,
+}
+
+impl Stall {
+    pub fn new(limit: Duration) -> Self {
+        Self { limit, since: None }
+    }
+
+    /// Notes whether it is stuck at `now`; `true` once it has been stuck without a break for the
+    /// limit.
+    pub fn observe(&mut self, now: std::time::Instant, stuck: bool) -> bool {
+        if !stuck {
+            self.since = None;
+            return false;
+        }
+        let since = *self.since.get_or_insert(now);
+        now.saturating_duration_since(since) >= self.limit
+    }
+
+    /// Forgets a stall in progress (the watch pauses, as while the client asks for no output).
+    pub fn reset(&mut self) {
+        self.since = None;
+    }
+}
+
+#[derive(Default)]
+struct ConnectionsState {
+    open: Vec<(SocketAddr, Weak<KillSwitch>)>,
+    current: Weak<KillSwitch>,
+}
+
+/// The kill switches of the open connections, by the client's address and port, and which of them
+/// carries the session (the one whose session started last).
+#[derive(Default)]
+pub(crate) struct Connections {
+    state: Mutex<ConnectionsState>,
+}
+
+impl Connections {
+    /// A connection was accepted from `peer`.
+    pub fn opened(&self, peer: SocketAddr, kill: &Arc<KillSwitch>) {
+        if let Ok(mut state) = self.state.lock() {
+            state.open.retain(|(_, k)| k.strong_count() > 0);
+            state.open.push((peer, Arc::downgrade(kill)));
+        }
+    }
+
+    /// The session of the connection from `peer` started.
+    pub fn session_started(&self, peer: Option<SocketAddr>) {
+        if let Ok(mut state) = self.state.lock() {
+            let found = peer.and_then(|peer| state.open.iter().find(|(p, _)| *p == peer).map(|(_, k)| k.clone()));
+            state.current = found.unwrap_or_default();
+        }
+    }
+
+    /// The kill switch of the connection that carries the session.
+    pub fn current(&self) -> Option<Arc<KillSwitch>> {
+        self.state.lock().ok().and_then(|s| s.current.upgrade())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    #[test]
+    fn a_stall_counts_only_while_it_lasts_without_a_break() {
+        let start = std::time::Instant::now();
+        let mut stall = Stall::new(Duration::from_secs(15));
+        assert!(!stall.observe(start, true));
+        assert!(!stall.observe(start + Duration::from_secs(14), true));
+        assert!(stall.observe(start + Duration::from_secs(15), true));
+        // A break starts it over.
+        assert!(!stall.observe(start + Duration::from_secs(16), false));
+        assert!(!stall.observe(start + Duration::from_secs(17), true));
+        assert!(!stall.observe(start + Duration::from_secs(31), true));
+        assert!(stall.observe(start + Duration::from_secs(32), true));
+        stall.reset();
+        assert!(!stall.observe(start + Duration::from_secs(40), true));
+    }
+
+    #[test]
+    fn the_dead_link_is_noticed_within_the_plans_15_seconds() {
+        assert!(LIVENESS.dead_idle_link_noticed_after() <= Duration::from_secs(15));
+        assert!(LIVENESS.unacked_limit <= Duration::from_secs(15));
+        assert_eq!(STALL_LIMIT, Duration::from_secs(15));
+    }
+
+    fn guarded(buffer: usize) -> (GuardedStream<tokio::io::DuplexStream>, tokio::io::DuplexStream, Arc<KillSwitch>, Arc<ServerStats>) {
+        let (ours, theirs) = tokio::io::duplex(buffer);
+        let stats = Arc::new(ServerStats::default());
+        let kill = Arc::new(KillSwitch::new(stats.clone()));
+        (GuardedStream::new(ours, kill.clone(), STALL_LIMIT), theirs, kill, stats)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_write_the_peer_does_not_read_for_the_limit_ends_the_connection() {
+        let (mut stream, mut peer, kill, stats) = guarded(64);
+        // The peer reads slowly: every write makes some progress, so nothing ends.
+        let started = Instant::now();
+        let reader = tokio::spawn(async move {
+            let mut buf = [0u8; 16];
+            for _ in 0..40 {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                peer.read_exact(&mut buf).await.unwrap();
+            }
+            peer
+        });
+        stream.write_all(&[7; 64 + 40 * 16]).await.unwrap();
+        assert!(started.elapsed() >= Duration::from_secs(39), "the peer's pace");
+        assert_eq!(kill.ended(), None, "a slow reader is not a stuck one");
+        let _peer = reader.await.unwrap();
+
+        // Now it stops reading: the write fails after the limit, not before.
+        let started = Instant::now();
+        let error = stream.write_all(&[7; 1024]).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        let waited = started.elapsed();
+        assert!((STALL_LIMIT..STALL_LIMIT + Duration::from_secs(1)).contains(&waited), "ended after {waited:?}");
+        assert_eq!(kill.ended(), Some(Ended::WriteStalled));
+        assert_eq!(ServerStats::get(&stats.connections_ended_write_stalled), 1);
+        // Reads fail too from then on.
+        let mut buf = [0u8; 4];
+        assert!(stream.read(&mut buf).await.is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_kill_switch_wakes_a_read_that_waits() {
+        let (mut stream, _peer, kill, stats) = guarded(64);
+        let read = tokio::spawn(async move {
+            let mut buf = [0u8; 4];
+            stream.read(&mut buf).await
+        });
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(!read.is_finished(), "a client that sends nothing is not stuck");
+        kill.kill(Ended::FramesUnacknowledged);
+        kill.kill(Ended::WriteStalled);
+        let error = read.await.unwrap().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+        assert_eq!(kill.ended(), Some(Ended::FramesUnacknowledged), "the first reason counts");
+        assert_eq!(ServerStats::get(&stats.sessions_ended_frames_unacknowledged), 1);
+        assert_eq!(ServerStats::get(&stats.connections_ended_write_stalled), 0);
+    }
+
+    #[test]
+    fn the_session_is_the_connection_whose_session_started_last() {
+        let stats = Arc::new(ServerStats::default());
+        let connections = Connections::default();
+        let (a, b) = (Arc::new(KillSwitch::new(stats.clone())), Arc::new(KillSwitch::new(stats)));
+        let (pa, pb): (SocketAddr, SocketAddr) = ("192.0.2.1:50000".parse().unwrap(), "192.0.2.1:50001".parse().unwrap());
+        connections.opened(pa, &a);
+        connections.opened(pb, &b);
+        assert!(connections.current().is_none());
+        connections.session_started(Some(pa));
+        assert!(Arc::ptr_eq(&connections.current().unwrap(), &a));
+        connections.session_started(Some(pb));
+        assert!(Arc::ptr_eq(&connections.current().unwrap(), &b));
+        drop(b);
+        assert!(connections.current().is_none(), "a closed connection carries no session");
+        connections.session_started(None);
+        assert!(connections.current().is_none());
+    }
+}

@@ -55,6 +55,11 @@ struct Args {
     /// client that asked for audio is connected).
     #[arg(long)]
     no_sound: bool,
+    /// Do not offer the UDP side channel: everything goes over TCP. By default the graphics go
+    /// over UDP on the listening port to clients that ask for it, and stay on TCP where UDP does
+    /// not get through.
+    #[arg(long)]
+    no_udp: bool,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -84,6 +89,7 @@ fn main() -> anyhow::Result<()> {
     }
     config.clipboard = !args.no_clipboard;
     config.sound = !args.no_sound;
+    config.udp = !args.no_udp;
 
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     runtime.block_on(async move {
@@ -105,6 +111,13 @@ fn main() -> anyhow::Result<()> {
         for addr in server.local_addrs() {
             println!("Listening on {addr}");
         }
+        match server.udp_port() {
+            Some(port) => println!(
+                "UDP is offered on port {port} for the graphics (inbound UDP {port} must be allowed; clients stay on TCP where it is not; --no-udp turns it off)."
+            ),
+            None => println!("UDP is not offered: everything goes over TCP."),
+        }
+        println!("A client that stops answering is noticed within about 15 s and its session ends; a client whose link dropped resumes it with the reconnect cookie.");
         if args.allow_any_address {
             println!("Clients from any address may connect.");
         } else {

@@ -1644,3 +1644,885 @@ async fn a_client_that_takes_the_session_over_gets_the_sound_and_clipboard_and_t
     })
     .await;
 }
+
+// ---- Transport and resilience (plan 5 task 6) ----------------------------------------------------
+//
+// The UDP side channel through a relay the test controls, a client that stops reading or stops
+// acknowledging (through `rmstsc-chaos`), a cut link and a restarted server, and a display mode
+// change on the server's side. A link that dies silently cannot be shown on loopback (the proxy's
+// own kernel answers TCP's probes); the socket settings for it are checked in `listen`'s tests.
+
+use rmstsc_session::UdpOffer;
+use tokio::net::UdpSocket;
+
+/// A UDP relay in front of the server, on the port the client uses for TCP (the client sends its
+/// UDP to the address and port it reached over TCP): counts what passes each way and can drop
+/// everything, as a firewall would.
+struct UdpRelay {
+    up: Arc<AtomicU64>,
+    down: Arc<AtomicU64>,
+    dropping: Arc<AtomicBool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for UdpRelay {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl UdpRelay {
+    async fn start(listen: SocketAddr, server: SocketAddr) -> Self {
+        let front = UdpSocket::bind(listen).await.unwrap();
+        let back = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        back.connect(server).await.unwrap();
+        let (up, down, dropping) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
+        let (u, d, x) = (up.clone(), down.clone(), dropping.clone());
+        let task = tokio::spawn(async move {
+            let mut client = None;
+            let (mut from_client, mut from_server) = (vec![0u8; 65536], vec![0u8; 65536]);
+            loop {
+                tokio::select! {
+                    got = front.recv_from(&mut from_client) => {
+                        let Ok((n, peer)) = got else { continue };
+                        client = Some(peer);
+                        if !x.load(Ordering::SeqCst) {
+                            u.fetch_add(n as u64, Ordering::SeqCst);
+                            let _ = back.send(&from_client[..n]).await;
+                        }
+                    }
+                    got = back.recv(&mut from_server) => {
+                        let Ok(n) = got else { continue };
+                        if let Some(peer) = client && !x.load(Ordering::SeqCst) {
+                            d.fetch_add(n as u64, Ordering::SeqCst);
+                            let _ = front.send_to(&from_server[..n], peer).await;
+                        }
+                    }
+                }
+            }
+        });
+        Self { up, down, dropping, task }
+    }
+
+    fn down(&self) -> u64 {
+        self.down.load(Ordering::SeqCst)
+    }
+
+    fn up(&self) -> u64 {
+        self.up.load(Ordering::SeqCst)
+    }
+
+    fn set_dropping(&self, on: bool) {
+        self.dropping.store(on, Ordering::SeqCst);
+    }
+}
+
+fn udp_target(addr: SocketAddr, server: &TestServer) -> Target {
+    Target { udp: Some(UdpOffer::Default), ..h264_target(addr, server) }
+}
+
+/// The graphics travel over UDP: what the relay carries to the client keeps pace with the H.264
+/// the server hands to the pipeline.
+#[cfg(windows)]
+#[tokio::test]
+async fn the_graphics_go_over_udp_when_the_client_offers_it() {
+    limit(async {
+        let screen = Arc::new(pattern::PatternScreen::new(WIDTH, HEIGHT));
+        let server = spawn_server(pattern_server_config(&screen)).await;
+        let proxy = ChaosProxy::start(server.addr).await.unwrap();
+        let relay = UdpRelay::start(proxy.addr(), server.addr).await;
+        let mut c = start_client(&udp_target(proxy.addr(), &server), Limits::default());
+        wait_for(&mut c.rx, |e| matches!(e, SessionEvent::Connected)).await;
+        let stats = server.stats.clone();
+        eventually("UDP carries data to the client", || relay.down() > 100_000).await;
+        let (frames, h264, down) = (ServerStats::get(&stats.h264_frames), ServerStats::get(&stats.h264_bytes), relay.down());
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let frames = ServerStats::get(&stats.h264_frames) - frames;
+        let (h264, down) = (ServerStats::get(&stats.h264_bytes) - h264, relay.down() - down);
+        println!("in 2 s: {frames} frames, {h264} bytes of H.264 handed over, {down} bytes over UDP to the client, {} from it in all", relay.up());
+        assert!(frames >= 20, "frames flow: {frames} in 2 s");
+        assert!(down >= h264 * 9 / 10, "the graphics go over UDP: {down} bytes over UDP for {h264} of H.264");
+        assert_eq!(ServerStats::get(&stats.sessions_started), 1);
+        c.close.cancel();
+        assert_eq!(c.task.await.unwrap(), StopReason::UserClosed);
+    })
+    .await;
+}
+
+/// Polls `condition` every 50 ms until it holds, for up to `within`; how long that took.
+async fn eventually_within(what: &str, within: Duration, condition: impl Fn() -> bool) -> Duration {
+    let started = Instant::now();
+    while !condition() {
+        assert!(started.elapsed() < within, "not within {within:?}: {what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    started.elapsed()
+}
+
+/// Waits until the supervisor resumed the session inside the same run (`Reconnecting`, then
+/// `Connected`, never `Connecting`, which would be a fresh logon), within `within`.
+async fn resumes_with_the_cookie(rx: &mut mpsc::Receiver<SessionEvent>, within: Duration) {
+    let mut saw_reconnecting = false;
+    timeout(within, async {
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                SessionEvent::Reconnecting { .. } => saw_reconnecting = true,
+                SessionEvent::Connecting { attempt } => panic!("fresh run started (attempt {attempt}), cookie not used"),
+                SessionEvent::Connected if saw_reconnecting => return,
+                SessionEvent::Stopped(reason) => panic!("stopped: {reason:?}"),
+                _ => {}
+            }
+        }
+        panic!("event stream ended");
+    })
+    .await
+    .expect("the session did not resume in time");
+}
+
+/// What the 15 s stall limit allows: noticed after the limit, and not much later (the capture
+/// thread looks at the window every few milliseconds, the write timer fires at its deadline).
+fn within_the_stall_limit(took: Duration) -> bool {
+    (Duration::from_secs(15)..Duration::from_secs(19)).contains(&took)
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn when_udp_is_lost_the_session_ends_after_15_s_and_resumes_on_tcp() {
+    limit(async {
+        let screen = Arc::new(pattern::PatternScreen::new(WIDTH, HEIGHT));
+        let server = spawn_server(pattern_server_config(&screen)).await;
+        let proxy = ChaosProxy::start(server.addr).await.unwrap();
+        let relay = UdpRelay::start(proxy.addr(), server.addr).await;
+        let mut c = start_client(&udp_target(proxy.addr(), &server), Limits::default());
+        wait_for(&mut c.rx, |e| matches!(e, SessionEvent::Connected)).await;
+        let stats = server.stats.clone();
+        eventually("UDP carries the graphics", || relay.down() > 50_000).await;
+
+        // UDP stops getting through (both ways), with no sign on TCP. The graphics and their
+        // acknowledgements were on UDP: the window fills, and the session ends after the limit.
+        relay.set_dropping(true);
+        let took = eventually_within("the session ends", Duration::from_secs(30), || {
+            ServerStats::get(&stats.sessions_ended_frames_unacknowledged) == 1
+        })
+        .await;
+        println!("UDP lost: the session ended {took:?} later");
+        assert!(within_the_stall_limit(took), "ended after {took:?}");
+
+        // The client resumes with the cookie; the new session's UDP setup does not get through,
+        // and its graphics go over TCP.
+        let started = Instant::now();
+        resumes_with_the_cookie(&mut c.rx, Duration::from_secs(20)).await;
+        let (frames, down) = (ServerStats::get(&stats.h264_frames), relay.down());
+        eventually("frames flow again", || ServerStats::get(&stats.h264_frames) > frames + 20).await;
+        println!("resumed and frames flowing {:?} after the session ended", started.elapsed());
+        assert_eq!(relay.down(), down, "nothing over UDP: the frames go over TCP");
+        assert_eq!(ServerStats::get(&stats.sessions_started), 2);
+        assert_eq!(ServerStats::get(&stats.sessions_resumed_with_cookie), 1);
+        c.close.cancel();
+        assert_eq!(c.task.await.unwrap(), StopReason::UserClosed);
+    })
+    .await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn when_udp_is_blocked_from_the_start_the_session_runs_on_tcp() {
+    limit(async {
+        let screen = Arc::new(pattern::PatternScreen::new(WIDTH, HEIGHT));
+        let server = spawn_server(pattern_server_config(&screen)).await;
+        let proxy = ChaosProxy::start(server.addr).await.unwrap();
+        // A firewall that drops UDP without a word.
+        let relay = UdpRelay::start(proxy.addr(), server.addr).await;
+        relay.set_dropping(true);
+        let started = Instant::now();
+        let mut c = start_client(&udp_target(proxy.addr(), &server), Limits::default());
+        wait_for(&mut c.rx, |e| matches!(e, SessionEvent::Connected)).await;
+        let stats = server.stats.clone();
+        eventually("frames flow on TCP", || ServerStats::get(&stats.h264_frames_acknowledged) >= 20).await;
+        println!("connected and 20 frames acknowledged {:?} after the start, UDP dropped", started.elapsed());
+        // The setup gives up after 15 s on both ends; the session goes on, on TCP.
+        tokio::time::sleep(Duration::from_secs(17)).await;
+        let acked = ServerStats::get(&stats.h264_frames_acknowledged);
+        eventually("frames still flow", || ServerStats::get(&stats.h264_frames_acknowledged) > acked + 20).await;
+        assert_eq!(relay.down(), 0);
+        assert_eq!(ServerStats::get(&stats.sessions_started), 1, "one session throughout");
+        assert_eq!(ServerStats::get(&stats.sessions_ended_frames_unacknowledged), 0);
+        c.close.cancel();
+        assert_eq!(c.task.await.unwrap(), StopReason::UserClosed);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn with_udp_off_nothing_is_offered() {
+    limit(async {
+        let screen = Arc::new(pattern::PatternScreen::new(WIDTH, HEIGHT));
+        let configure = pattern_server_config(&screen);
+        let server = spawn_server(move |c| {
+            configure(c);
+            c.udp = false;
+        })
+        .await;
+        let proxy = ChaosProxy::start(server.addr).await.unwrap();
+        let relay = UdpRelay::start(proxy.addr(), server.addr).await;
+        let mut c = start_client(&udp_target(proxy.addr(), &server), Limits::default());
+        wait_for(&mut c.rx, |e| matches!(e, SessionEvent::Connected)).await;
+        for _ in 0..20 {
+            wait_for(&mut c.rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!((relay.up(), relay.down()), (0, 0), "the client never tried UDP");
+        c.close.cancel();
+        assert_eq!(c.task.await.unwrap(), StopReason::UserClosed);
+    })
+    .await;
+}
+
+/// The pattern, counting the requests to keep the display on that are alive.
+struct CountingScreen {
+    pattern: pattern::PatternScreen,
+    held: Arc<AtomicI64>,
+}
+
+impl ScreenAccess for CountingScreen {
+    fn primary_output(&self) -> Result<OutputInfo, CaptureError> {
+        self.pattern.primary_output()
+    }
+
+    fn open(&self) -> Result<Box<dyn ScreenSource>, CaptureError> {
+        self.pattern.open()
+    }
+
+    fn display_state(&self) -> Option<DisplayState> {
+        Some(DisplayState::On)
+    }
+
+    fn wake_display(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn keep_display_on(&self) -> std::io::Result<Box<dyn std::any::Any>> {
+        self.held.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(Held(self.held.clone())))
+    }
+}
+
+/// The pattern as the screen, and the count of requests that keep the display on.
+fn counting_screen() -> (InjectedScreen, Arc<AtomicI64>) {
+    let held = Arc::new(AtomicI64::new(0));
+    (InjectedScreen(Arc::new(CountingScreen { pattern: pattern::PatternScreen::new(WIDTH, HEIGHT), held: held.clone() })), held)
+}
+
+#[tokio::test]
+async fn a_client_that_stops_reading_is_ended_after_15_s_and_resumes_with_the_cookie() {
+    limit(async {
+        let (screen, held) = counting_screen();
+        let server = spawn_server(move |c| {
+            c.display = DisplaySource::Injected(screen);
+            c.inject_input = false;
+        })
+        .await;
+        let proxy = ChaosProxy::start(server.addr).await.unwrap();
+        // Bitmaps: the moving bar fills the socket's buffers quickly once nothing is read.
+        let mut c = start_client(&target(proxy.addr(), "user", "pass", server.sha256), Limits::default());
+        wait_for(&mut c.rx, |e| matches!(e, SessionEvent::Connected)).await;
+        wait_for(&mut c.rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+        let stats = server.stats.clone();
+        assert_eq!(held.load(Ordering::SeqCst), 1, "the display is kept on during the session");
+
+        // The client stops reading (its OS still acknowledges what it has room for).
+        proxy.set_hold_downstream(true);
+        let took = eventually_within("the server ends the connection", Duration::from_secs(40), || {
+            ServerStats::get(&stats.connections_ended_write_stalled) == 1
+        })
+        .await;
+        println!("a client that stopped reading: its connection ended {took:?} later (the buffers fill first)");
+        assert!(took >= Duration::from_secs(15) && took < Duration::from_secs(25), "ended after {took:?}");
+        eventually("the display is let go", || held.load(Ordering::SeqCst) == 0).await;
+
+        // It reads again: it finds the connection gone and resumes with the cookie.
+        proxy.set_hold_downstream(false);
+        resumes_with_the_cookie(&mut c.rx, Duration::from_secs(20)).await;
+        wait_for(&mut c.rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+        assert_eq!(ServerStats::get(&stats.sessions_started), 2);
+        assert_eq!(ServerStats::get(&stats.sessions_resumed_with_cookie), 1);
+        assert_eq!(ServerStats::get(&stats.logons_delayed), 0, "the throttle lets a resumed session through");
+        assert_eq!(held.load(Ordering::SeqCst), 1);
+        c.close.cancel();
+        assert_eq!(c.task.await.unwrap(), StopReason::UserClosed);
+    })
+    .await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn a_client_that_stops_acknowledging_frames_is_ended_after_15_s_and_resumes_with_a_key_frame() {
+    limit(async {
+        let (screen, held) = counting_screen();
+        let server = spawn_server(move |c| {
+            c.display = DisplaySource::Injected(screen);
+            c.inject_input = false;
+        })
+        .await;
+        let proxy = ChaosProxy::start(server.addr).await.unwrap();
+        let mut c = start_client(&h264_target(proxy.addr(), &server), Limits::default());
+        wait_for(&mut c.rx, |e| matches!(e, SessionEvent::Connected)).await;
+        let stats = server.stats.clone();
+        eventually("frames flow", || ServerStats::get(&stats.h264_frames) >= 5).await;
+
+        // Nothing the client sends reaches the server: no acknowledgement, while it still reads.
+        proxy.set_hold_upstream(true);
+        let took = eventually_within("the session ends", Duration::from_secs(30), || {
+            ServerStats::get(&stats.sessions_ended_frames_unacknowledged) == 1
+        })
+        .await;
+        println!("a client that stopped acknowledging: its session ended {took:?} later");
+        assert!(within_the_stall_limit(took), "ended after {took:?}");
+        eventually("the display is let go", || held.load(Ordering::SeqCst) == 0).await;
+        assert_eq!(ServerStats::get(&stats.connections_ended_write_stalled), 0, "the connection was read");
+
+        let keys = ServerStats::get(&stats.h264_key_frames);
+        proxy.set_hold_upstream(false);
+        resumes_with_the_cookie(&mut c.rx, Duration::from_secs(20)).await;
+        eventually("the picture restarts with a key frame", || ServerStats::get(&stats.h264_key_frames) > keys).await;
+        let frames = ServerStats::get(&stats.h264_frames);
+        eventually("frames flow again", || ServerStats::get(&stats.h264_frames) > frames + 10).await;
+        assert_eq!(ServerStats::get(&stats.sessions_started), 2);
+        assert_eq!(ServerStats::get(&stats.sessions_resumed_with_cookie), 1);
+        c.close.cancel();
+        assert_eq!(c.task.await.unwrap(), StopReason::UserClosed);
+    })
+    .await;
+}
+
+/// Samples `value` every few milliseconds until dropped, keeping the highest it saw.
+struct Highest {
+    highest: Arc<AtomicI64>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Highest {
+    fn watch(value: impl Fn() -> i64 + Send + 'static) -> Self {
+        let highest = Arc::new(AtomicI64::new(i64::MIN));
+        let h = highest.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                h.fetch_max(value(), Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        });
+        Self { highest, task }
+    }
+
+    fn get(&self) -> i64 {
+        self.highest.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for Highest {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// A cut link: the client resumes without a new logon, the old session's capture, sound, clipboard
+/// and held keys are let go before the new session has its own, and the picture restarts with a
+/// key frame.
+#[cfg(windows)]
+#[tokio::test]
+async fn after_a_cut_the_session_resumes_and_everything_comes_back() {
+    use ironrdp_input::{Database, Operation, Scancode};
+    limit(async {
+        let (screen, held) = counting_screen();
+        let fake_sound = Arc::new(FakeSound::new([FakeOpen::Plays(float_stereo(48_000), None)]));
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let state = Arc::new(std::sync::Mutex::new(FakeClipboardState::default()));
+        let clipboard = FakeClipboard { state: state.clone(), events: events.clone() };
+        let input = Arc::new(std::sync::Mutex::new(FakeInput::default()));
+        let sink: Arc<std::sync::Mutex<dyn InputSink>> = input.clone();
+        let sound = fake_sound.clone();
+        let server = spawn_server(move |c| {
+            c.display = DisplaySource::Injected(screen);
+            c.inject_input = false;
+            c.injected_input = Some(InjectedInput(sink));
+            c.injected_sound = Some(InjectedSound(sound));
+            c.injected_clipboard = Some(InjectedClipboard(Arc::new(clipboard)));
+        })
+        .await;
+        let stats = server.stats.clone();
+        let proxy = ChaosProxy::start(server.addr).await.unwrap();
+        let live_sound = {
+            let fake = fake_sound.clone();
+            Highest::watch(move || fake.live.load(Ordering::SeqCst))
+        };
+        let live_display = {
+            let held = held.clone();
+            Highest::watch(move || held.load(Ordering::SeqCst))
+        };
+
+        let mut t = clipboard_target(&server, &events);
+        t.host = proxy.addr().ip().to_string();
+        t.port = proxy.addr().port();
+        t.h264 = true;
+        let (hears, waves) = hearing();
+        let engine = IronRdpEngine::new_with_sound_handler(&t, hears).unwrap();
+        let (keys, source) = input_channel(64);
+        let supervisor = Supervisor::new(engine, ReconnectController::new(Backoff::default(), Limits::default())).with_input(source);
+        let (tx, mut c_rx) = mpsc::channel(256);
+        let close = CancellationToken::new();
+        let task = tokio::spawn(supervisor.run(tx, close.clone()));
+        wait_for(&mut c_rx, |e| matches!(e, SessionEvent::Connected)).await;
+
+        // The client holds a key, shares its clipboard, hears the sound, sees the picture.
+        let mut db = Database::new();
+        assert!(keys.send(SessionInput::FastPath(db.apply([Operation::KeyPressed(Scancode::from_u8(false, 0x2A))]))));
+        eventually("the key is held", || input.lock().unwrap().holds_any()).await;
+        clipboard_ready(&mut rx, &keys, 0).await;
+        eventually("the client hears", || heard_ms(&waves) >= 200).await;
+        eventually("frames flow", || ServerStats::get(&stats.h264_frames) >= 5).await;
+        let key_frames = ServerStats::get(&stats.h264_key_frames);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        proxy.kill_connections();
+        let cut = Instant::now();
+        resumes_with_the_cookie(&mut c_rx, Duration::from_secs(20)).await;
+        println!("resumed {:?} after the cut", cut.elapsed());
+        assert_eq!(ServerStats::get(&stats.sessions_started), 2);
+        assert_eq!(ServerStats::get(&stats.sessions_resumed_with_cookie), 1);
+        assert_eq!(ServerStats::get(&stats.logons_failed), 0);
+        assert_eq!(ServerStats::get(&stats.logons_delayed), 0, "the throttle lets a resumed session through");
+
+        // The key is let go; nothing held carries into the new session.
+        eventually("the key held before the cut is let go", || !input.lock().unwrap().holds_any()).await;
+        let release = [Input::Key { scancode: 0x2A, extended: false, down: false }];
+        assert!(in_order(&input.lock().unwrap().sent, &release));
+        // The picture restarts with a key frame.
+        eventually("a key frame for the new session", || ServerStats::get(&stats.h264_key_frames) > key_frames).await;
+        wait_for(&mut c_rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+        // Sound and clipboard come back for the new session; the old session's are gone.
+        let heard = heard_ms(&waves);
+        eventually("the sound comes back", || heard_ms(&waves) >= heard + 200).await;
+        clip(&mut rx, CLIENT, Clip::RequestFormatList).await;
+        assert!(keys.send(SessionInput::Clipboard(ClipboardMessage::SendInitiateCopy(Vec::new()))));
+        clip(&mut rx, 1, Clip::Ready).await;
+        assert_eq!(FakeClipboard::stopped(&state), 1, "the old session's clipboard share stopped");
+        assert_eq!(fake_sound.opened.load(Ordering::SeqCst), 2);
+        assert_eq!(fake_sound.live.load(Ordering::SeqCst), 1);
+        assert_eq!(held.load(Ordering::SeqCst), 1);
+        assert_eq!(live_sound.get(), 1, "never two sound captures at once");
+        assert_eq!(live_display.get(), 1, "never two sessions keeping the display on at once");
+
+        close.cancel();
+        assert_eq!(task.await.unwrap(), StopReason::UserClosed);
+        eventually("everything stops with the session", || {
+            fake_sound.live.load(Ordering::SeqCst) == 0 && FakeClipboard::stopped(&state) == 2 && held.load(Ordering::SeqCst) == 0
+        })
+        .await;
+    })
+    .await;
+}
+
+/// A server restarted with the same certificate has a new cookie secret: the client's cookie fails.
+/// With NLA the client still has the password it logged on with, and logs on with it once, without
+/// asking the user; with a password that no longer works it stops, and does not try again.
+#[tokio::test]
+async fn after_the_server_restarts_the_client_logs_on_again_once_with_its_password() {
+    for password_still_right in [true, false] {
+        limit(async {
+            let dir = std::env::temp_dir().join(format!("rmstsc-server-e2e-restart-{}-{}", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed)));
+            let first_dir = dir.clone();
+            let first = spawn_server(move |c| c.data_dir = first_dir).await;
+            let proxy = ChaosProxy::start(first.addr).await.unwrap();
+            let mut c = start_client(&target(proxy.addr(), "user", "pass", first.sha256), Limits::default());
+            wait_for(&mut c.rx, |e| matches!(e, SessionEvent::Connected)).await;
+            wait_for(&mut c.rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+
+            let second_dir = dir.clone();
+            let second = spawn_server(move |c| {
+                c.data_dir = second_dir;
+                if !password_still_right {
+                    c.authentication = Authentication::FixedForTests {
+                        accounts: vec![account("user", "changed")],
+                        allowed_user: Some("user".to_owned()),
+                    };
+                }
+            })
+            .await;
+            assert_eq!(second.sha256, first.sha256, "the same certificate");
+            proxy.set_upstream(second.addr);
+            let before = proxy.connections_accepted();
+            drop(first);
+
+            if password_still_right {
+                wait_for(&mut c.rx, |e| matches!(e, SessionEvent::Connected)).await;
+                wait_for(&mut c.rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+                assert_eq!(ServerStats::get(&second.stats.sessions_started), 1);
+                assert_eq!(ServerStats::get(&second.stats.sessions_resumed_with_cookie), 0, "the old cookie is not accepted");
+                assert_eq!(ServerStats::get(&second.stats.logons_failed), 0);
+                c.close.cancel();
+                assert_eq!(c.task.await.unwrap(), StopReason::UserClosed);
+            } else {
+                let ev = wait_for(&mut c.rx, |e| matches!(e, SessionEvent::Stopped(_) | SessionEvent::Connected)).await;
+                assert!(matches!(ev, SessionEvent::Stopped(StopReason::AuthFailed)), "got {ev:?}");
+                assert_eq!(c.task.await.unwrap(), StopReason::AuthFailed);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                assert_eq!(ServerStats::get(&second.stats.logons_failed), 1);
+                assert_eq!(ServerStats::get(&second.stats.sessions_started), 0);
+            }
+            assert_eq!(proxy.connections_accepted() - before, 1, "one logon with the password, not retried");
+            drop(second);
+            drop(std::fs::remove_dir_all(&dir));
+        })
+        .await;
+    }
+}
+
+/// A display whose mode the test changes: width, height and the one colour (BGRX) it shows. A
+/// capture open while the mode changes reports a restart at the new size, as the platform's
+/// capture does after a mode change.
+#[derive(Clone)]
+struct ModeScreen(Arc<std::sync::Mutex<(u32, u32, [u8; 4])>>);
+
+impl ModeScreen {
+    fn output(&self) -> OutputInfo {
+        let (width, height, _) = *self.0.lock().unwrap();
+        OutputInfo { name: "MODE".to_owned(), width, height, left: 0, top: 0, desktop: (0, 0, width, height) }
+    }
+
+    fn set(&self, width: u32, height: u32, colour: [u8; 4]) {
+        *self.0.lock().unwrap() = (width, height, colour);
+    }
+}
+
+impl ScreenAccess for ModeScreen {
+    fn primary_output(&self) -> Result<OutputInfo, CaptureError> {
+        Ok(self.output())
+    }
+
+    fn open(&self) -> Result<Box<dyn ScreenSource>, CaptureError> {
+        Ok(Box::new(ModeSource { screen: self.clone(), mode: *self.0.lock().unwrap(), delivered: false }))
+    }
+
+    fn display_state(&self) -> Option<DisplayState> {
+        Some(DisplayState::On)
+    }
+
+    fn wake_display(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn keep_display_on(&self) -> std::io::Result<Box<dyn std::any::Any>> {
+        Ok(Box::new(()))
+    }
+}
+
+struct ModeSource {
+    screen: ModeScreen,
+    mode: (u32, u32, [u8; 4]),
+    delivered: bool,
+}
+
+impl ScreenSource for ModeSource {
+    fn output(&self) -> OutputInfo {
+        let (width, height, _) = self.mode;
+        OutputInfo { name: "MODE".to_owned(), width, height, left: 0, top: 0, desktop: (0, 0, width, height) }
+    }
+
+    fn next_event(&mut self, timeout: Duration) -> Result<SourceEvent, CaptureError> {
+        let now = *self.screen.0.lock().unwrap();
+        if now != self.mode {
+            let size_changed = (now.0, now.1) != (self.mode.0, self.mode.1);
+            self.mode = now;
+            self.delivered = false;
+            return Ok(SourceEvent::Restarted { output: self.output(), size_changed });
+        }
+        if self.delivered {
+            std::thread::sleep(timeout.min(Duration::from_millis(20)));
+            return Ok(SourceEvent::NoChange);
+        }
+        self.delivered = true;
+        Ok(SourceEvent::Frame(FrameInfo { desktop_updated: true, dirty: vec![Rect::new(0, 0, self.mode.0, self.mode.1)], ..FrameInfo::default() }))
+    }
+
+    fn has_image(&self) -> bool {
+        self.delivered
+    }
+
+    fn copy_to_memory(&mut self, rects: &[Rect]) -> Result<Vec<Vec<u8>>, CaptureError> {
+        let (width, height, colour) = self.mode;
+        Ok(rects.iter().map(|r| r.clip(width, height)).map(|r| colour.repeat(usize::try_from(r.width * r.height).unwrap())).collect())
+    }
+}
+
+/// `0x00RRGGBB` of a BGRX colour.
+fn pixel_of(bgrx: [u8; 4]) -> u32 {
+    u32::from_be_bytes([0, bgrx[2], bgrx[1], bgrx[0]])
+}
+
+/// Waits until the client's picture is `width` x `height` and (nearly) all `colour`.
+async fn shows(c: &mut Client, width: u16, height: u16, colour: [u8; 4]) {
+    let wanted = pixel_of(colour);
+    loop {
+        wait_for(&mut c.rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+        let ok = c.framebuffer.take_dirty(|s| {
+            (s.width, s.height) == (width, height) && s.pixels.iter().filter(|p| distance(**p, wanted) <= 8).count() * 100 >= s.pixels.len() * 99
+        });
+        if ok == Some(true) {
+            return;
+        }
+    }
+}
+
+/// Someone changes the server display's resolution during a session: the session follows it (a
+/// reactivation at the new size, a new capture, a new surface and encoder, a key frame), and the
+/// client's picture takes the new size. Without H.264 the bitmaps follow it the same way.
+async fn a_mode_change_on_the_server_is_followed(h264: bool) {
+    let screen = ModeScreen(Arc::new(std::sync::Mutex::new((u32::from(WIDTH), u32::from(HEIGHT), FAKE_BGRX))));
+    let injected = InjectedScreen(Arc::new(screen.clone()));
+    let server = spawn_server(move |c| {
+        c.display = DisplaySource::Injected(injected);
+        c.inject_input = false;
+    })
+    .await;
+    let stats = server.stats.clone();
+    let t = Target { h264, ..target(server.addr, "user", "pass", server.sha256) };
+    let mut c = start_client(&t, Limits::default());
+    wait_for(&mut c.rx, |e| matches!(e, SessionEvent::Connected)).await;
+    shows(&mut c, WIDTH, HEIGHT, FAKE_BGRX).await;
+    let (surfaces, keys, advertised) =
+        (ServerStats::get(&stats.h264_surfaces_created), ServerStats::get(&stats.h264_key_frames), ServerStats::get(&stats.gfx_capabilities_advertised));
+
+    let other = [0xC0, 0x40, 0x20, 0xFF];
+    screen.set(1024, 768, other);
+    let changed = Instant::now();
+    shows(&mut c, 1024, 768, other).await;
+    println!(
+        "h264 {h264}: the client shows the new mode {:?} after the change; surfaces {surfaces} -> {}, key frames {keys} -> {}, capabilities advertised {advertised} -> {}",
+        changed.elapsed(),
+        ServerStats::get(&stats.h264_surfaces_created),
+        ServerStats::get(&stats.h264_key_frames),
+        ServerStats::get(&stats.gfx_capabilities_advertised),
+    );
+    assert_eq!(ServerStats::get(&stats.sessions_started), 1, "the same session, reactivated");
+    if h264 {
+        assert_eq!(ServerStats::get(&stats.h264_surfaces_created), surfaces + 1, "a new surface at the new size");
+        assert!(ServerStats::get(&stats.h264_key_frames) > keys, "the new size starts with a key frame");
+    }
+
+    // A rotation of the same display: the size swaps.
+    screen.set(768, 1024, FAKE_BGRX);
+    shows(&mut c, 768, 1024, FAKE_BGRX).await;
+    c.close.cancel();
+    assert_eq!(c.task.await.unwrap(), StopReason::UserClosed);
+}
+
+#[tokio::test]
+async fn a_mode_change_on_the_server_is_followed_with_bitmaps() {
+    limit(a_mode_change_on_the_server_is_followed(false)).await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn a_mode_change_on_the_server_is_followed_with_a_new_surface_and_a_key_frame() {
+    limit(a_mode_change_on_the_server_is_followed(true)).await;
+}
+
+/// Decision 5: the server keeps its display's resolution, whatever size the client asks for, and
+/// the client scales; the client is not offered a way to ask for another (no Display Control).
+#[tokio::test]
+async fn a_client_that_asks_for_another_size_gets_the_displays_size() {
+    limit(async {
+        let server = spawn_server(|_| {}).await;
+        let t = Target { width: 1280, height: 1024, ..target(server.addr, "user", "pass", server.sha256) };
+        let mut c = start_client(&t, Limits::default());
+        wait_for(&mut c.rx, |e| matches!(e, SessionEvent::Connected)).await;
+        // `bar_position` checks the size is the server's.
+        while bar_position(&c.framebuffer).is_none() {
+            wait_for(&mut c.rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+        }
+        c.close.cancel();
+        assert_eq!(c.task.await.unwrap(), StopReason::UserClosed);
+    })
+    .await;
+}
+
+/// A screen whose capture thread is stuck for 2 s at a time after the first picture, as a hung
+/// hardware encoder holds it (task 4: up to 2 s per frame).
+struct HangingScreen;
+
+struct HangingSource {
+    delivered: bool,
+}
+
+const HANG: Duration = Duration::from_secs(2);
+
+impl ScreenAccess for HangingScreen {
+    fn primary_output(&self) -> Result<OutputInfo, CaptureError> {
+        Ok(fake_output())
+    }
+
+    fn open(&self) -> Result<Box<dyn ScreenSource>, CaptureError> {
+        Ok(Box::new(HangingSource { delivered: false }))
+    }
+
+    fn display_state(&self) -> Option<DisplayState> {
+        Some(DisplayState::On)
+    }
+
+    fn wake_display(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn keep_display_on(&self) -> std::io::Result<Box<dyn std::any::Any>> {
+        Ok(Box::new(()))
+    }
+}
+
+impl ScreenSource for HangingSource {
+    fn output(&self) -> OutputInfo {
+        fake_output()
+    }
+
+    fn next_event(&mut self, _timeout: Duration) -> Result<SourceEvent, CaptureError> {
+        if self.delivered {
+            std::thread::sleep(HANG);
+            return Ok(SourceEvent::NoChange);
+        }
+        self.delivered = true;
+        Ok(SourceEvent::Frame(FrameInfo { desktop_updated: true, dirty: vec![Rect::new(0, 0, u32::from(WIDTH), u32::from(HEIGHT))], ..FrameInfo::default() }))
+    }
+
+    fn has_image(&self) -> bool {
+        self.delivered
+    }
+
+    fn copy_to_memory(&mut self, rects: &[Rect]) -> Result<Vec<Vec<u8>>, CaptureError> {
+        Ok(rects.iter().map(|r| r.clip(u32::from(WIDTH), u32::from(HEIGHT))).map(|r| FAKE_BGRX.repeat(usize::try_from(r.width * r.height).unwrap())).collect())
+    }
+}
+
+/// The capture thread being stuck (a hung encoder) holds up neither the client's input, which the
+/// server's runtime handles, nor the session that follows a cut, which waits for the stuck thread
+/// at most as long as it is stuck.
+#[tokio::test]
+async fn a_capture_thread_stuck_for_2_s_holds_up_neither_input_nor_the_next_session() {
+    use ironrdp_input::{Database, Operation, Scancode};
+    limit(async {
+        let input = Arc::new(std::sync::Mutex::new(FakeInput::default()));
+        let sink: Arc<std::sync::Mutex<dyn InputSink>> = input.clone();
+        let server = spawn_server(move |c| {
+            c.display = DisplaySource::Injected(InjectedScreen(Arc::new(HangingScreen)));
+            c.inject_input = false;
+            c.injected_input = Some(InjectedInput(sink));
+        })
+        .await;
+        let proxy = ChaosProxy::start(server.addr).await.unwrap();
+        let t = target(proxy.addr(), "user", "pass", server.sha256);
+        let engine = IronRdpEngine::new(&t).unwrap();
+        let (keys, source) = input_channel(64);
+        let supervisor = Supervisor::new(engine, ReconnectController::new(Backoff::default(), Limits::default())).with_input(source);
+        let (tx, mut rx) = mpsc::channel(256);
+        let close = CancellationToken::new();
+        let task = tokio::spawn(supervisor.run(tx, close.clone()));
+        wait_for(&mut rx, |e| matches!(e, SessionEvent::Connected)).await;
+        wait_for(&mut rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+
+        // The capture thread is now stuck in 2 s steps.
+        let mut db = Database::new();
+        for (i, code) in [0x10u8, 0x11, 0x12].into_iter().enumerate() {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            assert!(keys.send(SessionInput::FastPath(db.apply([Operation::KeyPressed(Scancode::from_u8(false, code))]))));
+            let took = eventually_within("the key arrives", Duration::from_secs(5), || input.lock().unwrap().sent.len() > i).await;
+            println!("key {i} reached the machine's input {took:?} after it was sent");
+            assert!(took < Duration::from_millis(500), "input waited for the capture thread: {took:?}");
+        }
+
+        proxy.kill_connections();
+        let cut = Instant::now();
+        resumes_with_the_cookie(&mut rx, Duration::from_secs(20)).await;
+        let took = cut.elapsed();
+        println!("resumed {took:?} after the cut, with the old capture thread stuck");
+        assert!(took < Duration::from_secs(5), "the next session waited too long: {took:?}");
+        wait_for(&mut rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+        close.cancel();
+        assert_eq!(task.await.unwrap(), StopReason::UserClosed);
+    })
+    .await;
+}
+
+/// A link that goes silent: the client gives up on it first (its silence limit, 3 s here) and
+/// comes back while the server still holds the old session, which the new connection takes over.
+/// (After its silence limit our client starts a fresh run, a logon with the password it holds, not
+/// the cookie.) The old session is let go before the new one starts, and the new session's
+/// graphics go over UDP again.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_client_that_comes_back_before_the_server_noticed_takes_the_session_over_and_gets_udp_again() {
+    limit(async {
+        let (screen, held) = counting_screen();
+        let server = spawn_server(move |c| {
+            c.display = DisplaySource::Injected(screen);
+            c.inject_input = false;
+        })
+        .await;
+        let stats = server.stats.clone();
+        let proxy = ChaosProxy::start(server.addr).await.unwrap();
+        let relay = UdpRelay::start(proxy.addr(), server.addr).await;
+        let live_display = {
+            let held = held.clone();
+            Highest::watch(move || held.load(Ordering::SeqCst))
+        };
+        let t = Target { silence_timeout: Some(Duration::from_secs(3)), ..udp_target(proxy.addr(), &server) };
+        let mut c = start_client(&t, Limits::default());
+        wait_for(&mut c.rx, |e| matches!(e, SessionEvent::Connected)).await;
+        eventually("UDP carries the graphics", || relay.down() > 50_000).await;
+
+        // Nothing gets through either way, TCP or UDP, and nothing says so.
+        proxy.set_blackhole(true);
+        relay.set_dropping(true);
+        let cut = Instant::now();
+        wait_for(&mut c.rx, |e| matches!(e, SessionEvent::Reconnecting { .. })).await;
+        println!("the client gave up on the silent link {:?} after the cut", cut.elapsed());
+        proxy.set_blackhole(false);
+        relay.set_dropping(false);
+        wait_for(&mut c.rx, |e| matches!(e, SessionEvent::Connected)).await;
+        println!("connected again {:?} after the cut", cut.elapsed());
+        assert_eq!(ServerStats::get(&stats.sessions_started), 2);
+        assert_eq!(ServerStats::get(&stats.logons_delayed), 0);
+        assert_eq!(ServerStats::get(&stats.sessions_ended_frames_unacknowledged), 0, "the new connection came first");
+
+        let down = relay.down();
+        let took = eventually_within("the new session's graphics go over UDP", Duration::from_secs(20), || relay.down() > down + 50_000).await;
+        println!("UDP carries the new session's graphics {took:?} after it connected");
+        assert_eq!(held.load(Ordering::SeqCst), 1);
+        assert_eq!(live_display.get(), 1, "the old session's capture ended before the new one began");
+        c.close.cancel();
+        assert_eq!(c.task.await.unwrap(), StopReason::UserClosed);
+    })
+    .await;
+}
+
+/// After a cut the server noticed at once (a reset), the new session's graphics go over UDP again.
+#[cfg(windows)]
+#[tokio::test]
+async fn after_a_cut_the_resumed_session_gets_udp_again() {
+    limit(async {
+        let screen = Arc::new(pattern::PatternScreen::new(WIDTH, HEIGHT));
+        let server = spawn_server(pattern_server_config(&screen)).await;
+        let proxy = ChaosProxy::start(server.addr).await.unwrap();
+        let relay = UdpRelay::start(proxy.addr(), server.addr).await;
+        let mut c = start_client(&udp_target(proxy.addr(), &server), Limits::default());
+        wait_for(&mut c.rx, |e| matches!(e, SessionEvent::Connected)).await;
+        eventually("UDP carries the graphics", || relay.down() > 50_000).await;
+        proxy.kill_connections();
+        resumes_with_the_cookie(&mut c.rx, Duration::from_secs(20)).await;
+        let down = relay.down();
+        let took = eventually_within("the new session's graphics go over UDP", Duration::from_secs(20), || relay.down() > down + 50_000).await;
+        println!("UDP carries the resumed session's graphics {took:?} after it resumed");
+        assert_eq!(ServerStats::get(&server.stats.sessions_resumed_with_cookie), 1);
+        c.close.cancel();
+        assert_eq!(c.task.await.unwrap(), StopReason::UserClosed);
+    })
+    .await;
+}

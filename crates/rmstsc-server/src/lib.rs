@@ -3,8 +3,9 @@
 //! reconnect cookie (task 1); the primary screen sent as bitmap updates, the pointer as pointer
 //! updates, and the client's input injected (task 2); H.264 over the client's graphics pipeline,
 //! encoded on the CPU, with a sharp pass once areas stop changing (task 3); the clipboard both ways
-//! and what the machine plays, while a client is connected (task 5). A moving test pattern can
-//! stand in for the screen.
+//! and what the machine plays, while a client is connected (task 5); the UDP side channel for the
+//! graphics, the RDP heartbeat, and noticing a client that is gone or stuck (task 6, see
+//! `liveness`). A moving test pattern can stand in for the screen.
 //!
 //! [`Server`] is not `Send` (IronRDP's server is not): run it on a current-thread runtime.
 //!
@@ -23,6 +24,7 @@ pub mod h264;
 mod hooks;
 pub mod input;
 mod listen;
+pub mod liveness;
 pub mod pattern;
 pub mod pointer;
 pub mod rate;
@@ -156,6 +158,10 @@ pub struct ServerConfig {
     pub sound: bool,
     /// Use this sound instead (tests).
     pub injected_sound: Option<InjectedSound>,
+    /// Offer the UDP side channel (MS-RDPEMT over MS-RDPEUDP) to clients that ask for it, on the
+    /// listening port; the graphics then go over UDP. A client without UDP, or whose UDP does not
+    /// get through, stays on TCP.
+    pub udp: bool,
 }
 
 impl ServerConfig {
@@ -180,6 +186,7 @@ impl ServerConfig {
             injected_clipboard: None,
             sound: true,
             injected_sound: None,
+            udp: true,
         }
     }
 }
@@ -236,6 +243,7 @@ pub struct Server {
     screen_unavailable: Option<CaptureError>,
     shares_clipboard: bool,
     shares_sound: bool,
+    udp_port: Option<u16>,
 }
 
 impl Server {
@@ -286,6 +294,7 @@ impl Server {
         anyhow::ensure!(!listeners.is_empty(), "no listener could be bound");
 
         let stats = Arc::new(ServerStats::default());
+        let connections = Arc::new(liveness::Connections::default());
         let throttle = Arc::new(Mutex::new(throttle::LogonThrottle::new(config.throttle)));
 
         let mut random_bits = [0u8; 16];
@@ -321,6 +330,7 @@ impl Server {
                     gfx_events: gfx_events.clone(),
                     encoder: config.encoder,
                     stats: stats.clone(),
+                    connections: connections.clone(),
                 });
                 if let Some(events) = gfx_events {
                     let sizes = shared.clone();
@@ -361,7 +371,10 @@ impl Server {
         let sound_factory: Option<Box<dyn ironrdp_server::SoundServerFactory>> = sound_access
             .map(|access| Box::new(sound::factory(access, stats.clone())) as Box<dyn ironrdp_server::SoundServerFactory>);
 
-        let mut rdp = RdpServer::builder()
+        // The UDP side channel on the listening port (UDP and TCP ports are separate spaces). Each
+        // connection binds its own socket to the address its client reached over TCP.
+        let udp_port = config.udp.then(|| local_addrs[0].port());
+        let builder = RdpServer::builder()
             .with_addr(local_addrs[0])
             .with_hybrid(identity.acceptor, identity.public_key)
             .with_input_handler(input::InputHandler { stats: stats.clone(), injector: injector.clone(), echo, failing: false })
@@ -371,17 +384,29 @@ impl Server {
             .with_sound_factory(sound_factory)
             // The graphics pipeline, offered only with H.264 on; see `gfx`.
             .with_gfx_factory(gfx_factory)
-            .with_connection_handler(Some(Box::new(hooks::Hooks { throttle: throttle.clone(), stats: stats.clone(), injector })))
+            .with_connection_handler(Some(Box::new(hooks::Hooks {
+                throttle: throttle.clone(),
+                stats: stats.clone(),
+                injector,
+                connections: connections.clone(),
+            })))
             // One session at a time. A client that authenticates while a session is live replaces
             // it: since only the allowed user can authenticate, that is the same user coming back
             // (typically reconnecting after a dropped link that the old session has not noticed
             // yet). `Queue` would leave that client hanging until the dead session times out.
             .with_connection_policy(ConnectionPolicy::Preempt)
             .with_credential_validator(Some(validator))
-            .with_auto_reconnect_cookie(Some(ServerAutoReconnect { logon_id, random_bits }))
-            .build();
+            .with_auto_reconnect_cookie(Some(ServerAutoReconnect { logon_id, random_bits }));
+        let builder = match udp_port {
+            Some(port) => builder.with_udp_transport(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))),
+            None => builder,
+        };
+        let mut rdp = builder.build();
         // Round trip and bandwidth measurements, which rate control reads (see `rate`).
         rdp.enable_autodetect();
+        // Every 5 s of silence the client gets a heartbeat (if it asks for them), so it notices a
+        // dead server; the server learns nothing from them (see `liveness`).
+        rdp.enable_heartbeat(ironrdp_server::heartbeat::HeartbeatConfig::default());
 
         match &config.authentication {
             Authentication::SessionUser => {
@@ -398,7 +423,7 @@ impl Server {
             }
         }
 
-        let source = listen::Listeners::new(listeners, config.address_policy, throttle, stats.clone());
+        let source = listen::Listeners::new(listeners, config.address_policy, throttle, stats.clone(), connections);
         Ok(Self {
             rdp,
             source,
@@ -410,7 +435,13 @@ impl Server {
             screen_unavailable,
             shares_clipboard,
             shares_sound,
+            udp_port,
         })
+    }
+
+    /// The port on which the UDP side channel is offered, if it is.
+    pub fn udp_port(&self) -> Option<u16> {
+        self.udp_port
     }
 
     /// The addresses the server listens on (with the real port when 0 was asked for).

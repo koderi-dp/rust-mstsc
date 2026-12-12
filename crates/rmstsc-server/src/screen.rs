@@ -39,6 +39,7 @@ use tracing::{debug, error, info, warn};
 use crate::gfx::{EventSlot, H264Stream, SendError};
 use crate::h264::EncoderPreference;
 use crate::input::{PointerEcho, SharedInput};
+use crate::liveness::{Connections, KillSwitch};
 use crate::pointer::PointerTracker;
 use crate::stats::ServerStats;
 
@@ -287,6 +288,8 @@ pub(crate) struct ScreenShared {
     /// Which H.264 encoder to use.
     pub encoder: EncoderPreference,
     pub stats: Arc<ServerStats>,
+    /// The open connections, for ending the session of a client that stopped acknowledging frames.
+    pub connections: Arc<Connections>,
 }
 
 impl ScreenShared {
@@ -357,9 +360,11 @@ impl RdpServerDisplay for ScreenDisplay {
         let autodetect = ctx.autodetect.clone();
         // The client's graphics pipeline, when H.264 is on and the client asked for the pipeline.
         let pipeline = shared.gfx_events.clone().zip(ctx.gfx_handle.clone());
+        // The session asking for updates is the one whose start the hooks saw last.
+        let kill = shared.connections.current();
         let thread = std::thread::Builder::new()
             .name("rmstsc-screen-capture".into())
-            .spawn(move || capture_loop(&tx, &thread_stop, &shared, session_size, &suppressed, pipeline, autodetect))
+            .spawn(move || capture_loop(&tx, &thread_stop, &shared, session_size, &suppressed, SessionLinks { pipeline, autodetect, kill }))
             .map_err(|e| <ironrdp_server::ServerError as ironrdp_server::ServerErrorExt>::custom("start the screen capture thread", e))?;
         self.current = Some(CaptureThread { stop, thread });
         Ok(Box::new(ScreenUpdates { rx, pending: std::collections::VecDeque::new() }))
@@ -414,15 +419,24 @@ fn sleep_unless_stopped(stop: &AtomicBool, duration: Duration) -> bool {
     !stop.load(Ordering::Relaxed)
 }
 
+/// What the capture thread has of its session's connection.
+struct SessionLinks {
+    /// The client's graphics pipeline, when H.264 is on and the client asked for the pipeline.
+    pipeline: Option<(EventSlot, ironrdp_server::GfxServerHandle)>,
+    autodetect: ironrdp_server::autodetect::AutoDetectHandles,
+    /// Ends the session when its client stops acknowledging frames.
+    kill: Option<Arc<KillSwitch>>,
+}
+
 fn capture_loop(
     tx: &mpsc::Sender<Vec<DisplayUpdate>>,
     stop: &AtomicBool,
     shared: &ScreenShared,
     session_size: DesktopSize,
     suppressed: &AtomicBool,
-    mut pipeline: Option<(EventSlot, ironrdp_server::GfxServerHandle)>,
-    autodetect: ironrdp_server::autodetect::AutoDetectHandles,
+    links: SessionLinks,
 ) {
+    let SessionLinks { mut pipeline, autodetect, kill } = links;
     let access = &*shared.access;
     // Held while this thread runs, which is as long as the session (the request is not tied to
     // a thread, but this is where the session's lifetime is).
@@ -473,11 +487,18 @@ fn capture_loop(
     // While the client's pipeline takes H.264, the picture goes there instead of as bitmaps.
     let mut h264: Option<H264Stream> = None;
     loop {
-        if stop.load(Ordering::Relaxed) {
+        // The session ended (its updates are no longer read) or the next one starts: stop at
+        // once, whatever the pipeline's state, so that nothing is captured and the display is not
+        // kept on for a client that is gone.
+        if stop.load(Ordering::Relaxed) || tx.is_closed() {
             return;
         }
         // Pause while the client asks for no output (minimised), once it has a picture.
         if sent_any && suppressed.load(Ordering::Relaxed) {
+            if let Some(stream) = h264.as_mut() {
+                // A client that shows nothing need not acknowledge anything.
+                stream.pause_watch();
+            }
             let since = *suppressed_since.get_or_insert_with(Instant::now);
             if since.elapsed() >= SUPPRESS_AFTER {
                 std::thread::sleep(Duration::from_millis(50));
@@ -491,7 +512,8 @@ fn capture_loop(
             let ready = H264Stream::pipeline_ready(handle);
             if ready && h264.is_none() {
                 let stream = crate::h264::open_encoder(output.width, output.height, capture.gpu_device().as_ref(), shared.encoder)
-                    .and_then(|encoder| H264Stream::new(handle.clone(), events.clone(), encoder, shared.stats.clone()));
+                    .and_then(|encoder| H264Stream::new(handle.clone(), events.clone(), encoder, shared.stats.clone()))
+                    .map(|stream| stream.with_kill_switch(kill.clone()));
                 match stream {
                     Ok(stream) => {
                         info!(encoder = %stream.describe().name, "the screen goes as H.264 over the graphics pipeline");
@@ -662,6 +684,7 @@ fn recover_encoder(stream: &mut H264Stream, error: &SendError, capture: &dyn Scr
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -738,5 +761,93 @@ mod tests {
         assert_eq!((b.x, b.y, b.width.get(), b.height.get(), b.stride.get()), (4, 8, 2, 3, 8));
         assert_eq!(b.format, PixelFormat::BgrX32);
         assert_eq!(b.data.len(), 24);
+    }
+
+    /// The capture thread against a graphics pipeline driven here as a client would drive it: a
+    /// redraw request, and a client that resets its pipeline (advertises its capabilities again),
+    /// each restart the picture with a key frame, the reset on a new surface. (Our client sends
+    /// neither, so the end-to-end tests cannot show them.)
+    #[test]
+    fn a_redraw_request_and_a_pipeline_reset_each_restart_the_picture_with_a_key_frame() {
+        use ironrdp_dvc::DvcProcessor as _;
+        use ironrdp_egfx::pdu::{CapabilitiesAdvertisePdu, CapabilitiesV107Flags, CapabilitySet, GfxPdu};
+
+        let (width, height) = (320u16, 240u16);
+        let stats = Arc::new(ServerStats::default());
+        let slot: EventSlot = Arc::default();
+        let (events_tx, mut events) = mpsc::unbounded_channel();
+        *slot.lock().unwrap() = Some(events_tx);
+        let factory = crate::gfx::GfxFactory {
+            events: slot.clone(),
+            stats: stats.clone(),
+            desktop: Arc::new(move || (u32::from(width), u32::from(height))),
+        };
+        let pipeline = Arc::new(Mutex::new(ironrdp_egfx::server::GraphicsPipelineServer::new(factory.handler())));
+        let advertise = ironrdp_pdu::ironrdp_core::encode_vec(&GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(&[
+            CapabilitySet::V10_7 { flags: CapabilitiesV107Flags::SMALL_CACHE },
+        ])))
+        .unwrap();
+        {
+            let mut p = pipeline.lock().unwrap();
+            p.start(7).unwrap();
+            p.process(7, &advertise).unwrap();
+            assert!(p.is_ready() && p.supports_avc420());
+        }
+
+        let screen = crate::pattern::PatternScreen::new(width, height);
+        screen.motion().store(false, Ordering::SeqCst);
+        let shared = Arc::new(ScreenShared {
+            access: Arc::new(screen),
+            redraw: AtomicBool::new(false),
+            echo: Arc::default(),
+            injector: None,
+            last_size: Mutex::new(DesktopSize { width, height }),
+            gfx_events: Some(slot.clone()),
+            encoder: EncoderPreference::Auto,
+            stats: stats.clone(),
+            connections: Arc::default(),
+        });
+        let (tx, mut rx) = mpsc::channel(2);
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let (stop, shared, pipeline) = (stop.clone(), shared.clone(), pipeline.clone());
+            std::thread::spawn(move || {
+                let suppressed = AtomicBool::new(false);
+                let size = DesktopSize { width, height };
+                let links = SessionLinks { pipeline: Some((slot, pipeline)), autodetect: Default::default(), kill: None };
+                capture_loop(&tx, &stop, &shared, size, &suppressed, links);
+            })
+        };
+        let drain = std::thread::spawn(move || while rx.blocking_recv().is_some() {});
+        let mut wait = |what: &str, condition: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !condition() {
+                assert!(Instant::now() < deadline, "not within 20 s: {what}");
+                std::thread::sleep(Duration::from_millis(10));
+                while events.try_recv().is_ok() {}
+            }
+        };
+        let keys = || ServerStats::get(&stats.h264_key_frames);
+        let surfaces = || ServerStats::get(&stats.h264_surfaces_created);
+
+        wait("the first picture", &|| keys() == 1);
+        assert_eq!(surfaces(), 1);
+        // A still picture sends nothing more.
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!((keys(), ServerStats::get(&stats.h264_frames)), (1, 1));
+
+        // The client asks for a redraw (Refresh Rect, or the end of Suppress Output).
+        shared.redraw.store(true, Ordering::SeqCst);
+        wait("a key frame for the redraw", &|| keys() == 2);
+        assert_eq!(surfaces(), 1, "on the same surface");
+
+        // The client resets its pipeline: the pipeline forgets its surfaces and frames.
+        pipeline.lock().unwrap().process(7, &advertise).unwrap();
+        wait("a key frame on a new surface", &|| keys() == 3 && surfaces() == 2);
+        assert_eq!(ServerStats::get(&stats.gfx_capabilities_advertised), 2);
+
+        stop.store(true, Ordering::SeqCst);
+        thread.join().unwrap();
+        drain.join().unwrap();
     }
 }

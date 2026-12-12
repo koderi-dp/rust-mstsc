@@ -1,5 +1,7 @@
-//! The accept loop the server owns: one listener per address, the address filter, and holding
-//! back connections from addresses whose failed logons have to wait.
+//! The accept loop the server owns: one listener per address, the address filter, holding back
+//! connections from addresses whose failed logons have to wait, and what every connection gets:
+//! TCP keepalive with a bound on unacknowledged data, and a kill switch with a bound on stuck
+//! writes (see `liveness`).
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -13,6 +15,7 @@ use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 use crate::address::AddressPolicy;
+use crate::liveness::{Connections, GuardedStream, KillSwitch, LIVENESS, STALL_LIMIT};
 use crate::stats::ServerStats;
 use crate::throttle::{LogonThrottle, Verdict};
 
@@ -56,6 +59,7 @@ pub(crate) struct Listeners {
     policy: AddressPolicy,
     throttle: Arc<Mutex<LogonThrottle>>,
     stats: Arc<ServerStats>,
+    connections: Arc<Connections>,
     held: Vec<Held>,
 }
 
@@ -65,8 +69,9 @@ impl Listeners {
         policy: AddressPolicy,
         throttle: Arc<Mutex<LogonThrottle>>,
         stats: Arc<ServerStats>,
+        connections: Arc<Connections>,
     ) -> Self {
-        Self { listeners, policy, throttle, stats, held: Vec::new() }
+        Self { listeners, policy, throttle, stats, connections, held: Vec::new() }
     }
 
     fn begin_attempt(&self, peer: SocketAddr, now: Instant) -> Verdict {
@@ -78,11 +83,19 @@ impl Listeners {
     }
 
     /// The connection, ready for the server, with the options every connection gets.
-    fn incoming(stream: TcpStream, peer: SocketAddr, local: Option<SocketAddr>) -> IncomingConnection<TcpStream> {
+    fn incoming(&self, stream: TcpStream, peer: SocketAddr, local: Option<SocketAddr>) -> IncomingConnection<GuardedStream<TcpStream>> {
         // RDP output is small writes the client waits for (as IronRDP's own listener does).
         if let Err(error) = stream.set_nodelay(true) {
             warn!(%peer, %error, "cannot turn off Nagle's algorithm on the connection");
         }
+        // The OS ends a connection whose client stopped answering (see `liveness`). A failure is
+        // logged and the connection goes on: a dead client is then noticed late, not never.
+        if let Err(error) = rmstsc_platform::apply_liveness(&socket2::SockRef::from(&stream), &LIVENESS) {
+            warn!(%peer, kind = ?error.kind(), "cannot set keepalive on the connection; a dead client will be noticed late");
+        }
+        let kill = Arc::new(KillSwitch::new(self.stats.clone()));
+        self.connections.opened(peer, &kill);
+        let stream = GuardedStream::new(stream, kill, STALL_LIMIT);
         let incoming = IncomingConnection::new(stream, TransportTls::Managed, Some(peer));
         match local {
             Some(local) => incoming.with_local_addr(local),
@@ -91,9 +104,9 @@ impl Listeners {
     }
 
     /// Either hands `stream` over now or holds it until its address may try again.
-    fn admit(&mut self, stream: TcpStream, peer: SocketAddr, local: Option<SocketAddr>, now: Instant) -> Option<IncomingConnection<TcpStream>> {
+    fn admit(&mut self, stream: TcpStream, peer: SocketAddr, local: Option<SocketAddr>, now: Instant) -> Option<IncomingConnection<GuardedStream<TcpStream>>> {
         match self.begin_attempt(peer, now) {
-            Verdict::Go => Some(Self::incoming(stream, peer, local)),
+            Verdict::Go => Some(self.incoming(stream, peer, local)),
             Verdict::Wait(wait) => {
                 let key = crate::throttle::key(peer.ip());
                 let same = self.held.iter().filter(|h| crate::throttle::key(h.peer.ip()) == key).count();
@@ -113,11 +126,11 @@ impl Listeners {
 
 #[async_trait::async_trait]
 impl ConnectionSource for Listeners {
-    type Stream = TcpStream;
+    type Stream = GuardedStream<TcpStream>;
 
     // Cancel safe: every await is a cancel-safe accept or a sleep, and a connection taken from a
     // listener is handed over or stored in `self.held` with no await in between.
-    async fn accept(&mut self) -> std::io::Result<Option<IncomingConnection<TcpStream>>> {
+    async fn accept(&mut self) -> std::io::Result<Option<IncomingConnection<GuardedStream<TcpStream>>>> {
         loop {
             let now = Instant::now();
             if let Some(index) = self.held.iter().position(|h| h.ready_at <= now) {
@@ -163,5 +176,37 @@ impl ConnectionSource for Listeners {
                 return Ok(Some(incoming));
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::throttle::ThrottlePolicy;
+
+    #[tokio::test]
+    async fn every_connection_gets_keepalive_a_bound_on_unacknowledged_data_and_a_kill_switch() {
+        let listener = bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stats = Arc::new(ServerStats::default());
+        let connections = Arc::new(Connections::default());
+        let throttle = Arc::new(Mutex::new(LogonThrottle::new(ThrottlePolicy::default())));
+        let mut source = Listeners::new(vec![listener], AddressPolicy::PrivateNetworks, throttle, stats, connections.clone());
+        let client = TcpStream::connect(addr).await.unwrap();
+        let incoming = source.accept().await.unwrap().unwrap();
+        assert_eq!(incoming.peer, Some(client.local_addr().unwrap()));
+
+        let socket = socket2::SockRef::from(incoming.stream.get_ref());
+        assert!(socket.keepalive().unwrap());
+        assert_eq!(rmstsc_platform::keepalive_idle(&socket).unwrap(), LIVENESS.idle);
+        assert!(socket.tcp_nodelay().unwrap());
+        #[cfg(any(windows, target_os = "linux"))]
+        assert_eq!(rmstsc_platform::unacked_limit(&socket).unwrap(), Some(LIVENESS.unacked_limit));
+
+        // Its session's start makes it the one the server can end.
+        assert!(connections.current().is_none());
+        connections.session_started(incoming.peer);
+        assert!(connections.current().is_some());
     }
 }

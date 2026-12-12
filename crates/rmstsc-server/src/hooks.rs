@@ -8,6 +8,7 @@ use ironrdp_server::{ConnectionHandler, ConnectionInfo, PostConnectionAction, Se
 use tracing::info;
 
 use crate::input::SharedInput;
+use crate::liveness::Connections;
 use crate::stats::ServerStats;
 use crate::throttle::LogonThrottle;
 
@@ -16,6 +17,8 @@ pub(crate) struct Hooks {
     pub stats: Arc<ServerStats>,
     /// Keys and buttons a client held are released when it goes or another takes its place.
     pub injector: Option<SharedInput>,
+    /// Which connection carries the session, for ending it when the client is stuck.
+    pub connections: Arc<Connections>,
 }
 
 impl ConnectionHandler for Hooks {
@@ -38,6 +41,7 @@ impl ConnectionHandler for Hooks {
         {
             throttle.succeeded(peer.ip());
         }
+        self.connections.session_started(info.peer_addr);
         info!(peer = ?info.peer_addr, resumed = info.auto_reconnect, "session started");
         // A client that replaced another starts with nothing held.
         crate::input::release_all(self.injector.as_ref());

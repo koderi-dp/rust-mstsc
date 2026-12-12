@@ -17,6 +17,11 @@ pub struct ServerStats {
     pub sessions_started: AtomicU64,
     /// Sessions that started from the reconnect cookie the server had issued.
     pub sessions_resumed_with_cookie: AtomicU64,
+    /// Connections ended because a write to the client made no progress for the stall limit.
+    pub connections_ended_write_stalled: AtomicU64,
+    /// Sessions ended because the client acknowledged no graphics frame for the stall limit while
+    /// its window was full.
+    pub sessions_ended_frames_unacknowledged: AtomicU64,
     /// Keyboard events received (any kind).
     pub keyboard_events: AtomicU64,
     /// Mouse events received (any kind).
@@ -31,6 +36,11 @@ pub struct ServerStats {
     pub h264_bytes: AtomicU64,
     /// Frame acknowledgements received from clients.
     pub h264_frames_acknowledged: AtomicU64,
+    /// Graphics surfaces made (at the start, after a resize, after the client reset its pipeline).
+    pub h264_surfaces_created: AtomicU64,
+    /// Times a client advertised its graphics capabilities: once when its pipeline opens, again
+    /// whenever it resets the pipeline.
+    pub gfx_capabilities_advertised: AtomicU64,
     /// Times the capture waited because the client's acknowledgement window was full.
     pub h264_window_full: AtomicU64,
     /// H.264 frames the GPU encoded.

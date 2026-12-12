@@ -342,15 +342,65 @@ input, the machine's own clipboard and sound are used only with the real screen 
 
 ## Task 6: Transport and resilience
 
-- [ ] The UDP side channel on (`with_udp_transport`), with our client's concurrent setup from
-  plan 3; a client without UDP stays on TCP.
-- [ ] Reconnect cookie on, so a dropped link resumes without the password; test with
+- [x] The UDP side channel on (`with_udp_transport`), with our client's concurrent setup from
+  plan 3; a client without UDP stays on TCP. (On by default on the listening port, `--no-udp`
+  turns it off; each connection binds its own socket to the address its client reached. Needs
+  inbound UDP on that port (3390) in the firewall; without it the session runs on TCP. Tested on
+  loopback through a UDP relay in the test, counting bytes: the graphics go over UDP (2 s: 61
+  frames, 13.6 KB of H.264, 27.8 KB of UDP to the client); UDP dropped from the start: connected
+  and 20 frames acknowledged in 0.9 s on TCP, still one session after the setup gave up;
+  `--no-udp`: the client never sends a datagram. UDP lost mid-session (dropped both ways, TCP
+  fine): the fork falls back to TCP only when the RDP-UDP transport closes, which its idle
+  timeout does after 65 s (not tested); before that the frame watchdog below ends the session
+  after 15.1 s and the client resumes with the cookie, on TCP, frames flowing 1.9 s later.
+  After a cut, and after a takeover of a session the server had not noticed, the new session's
+  graphics go over UDP again.)
+- [x] Reconnect cookie on, so a dropped link resumes without the password; test with
   `rmstsc-chaos`, including a server that is restarted (the cookie must then fail and the client
-  must ask for the password once, not retry).
-- [ ] Heartbeat and TCP keepalive on the server's sockets, so the server also notices a dead
-  client within about 15 s and frees the session.
-- [ ] Resize: the client's window size is either followed by changing the display mode or refused
-  (decision 5).
+  must ask for the password once, not retry). (Cut link: resumed with the cookie 1.06 s after
+  the cut, no fresh logon; the held key let go, the old session's sound capture, clipboard share
+  and display request gone before the new session's (never two at once), a key frame, sound and
+  clipboard back; no logon delayed by the throttle. Restarted server (same certificate, new
+  cookie secret): the cookie is refused; our client holds the password from its logon (NLA) and
+  logs on with it once, without asking the user; with the password changed meanwhile it stops
+  with a failed logon after one connection, not retried. A client that gives up on a silent link
+  itself (`--silence-timeout`) starts a fresh run with its password, not the cookie, and takes
+  over the session the server had not noticed. The cookie stays inside IronRDP and is never
+  logged.)
+- [x] Heartbeat and TCP keepalive on the server's sockets, so the server also notices a dead
+  client within about 15 s and frees the session. (`liveness.rs`. Every accepted socket gets the
+  client's settings: keepalive after 5 s idle, 5 probes 1 s apart, 15 s bound on unacknowledged
+  data (`TCP_MAXRT` on Windows), checked on the socket in a test; the time to notice a really
+  dead link cannot be shown on loopback (the proxy's kernel answers) and is for the hand check.
+  A write that makes no progress for 15 s ends the connection (a client that stopped reading:
+  15.9 s in the test, the buffers fill first); no frame acknowledged for 15 s while the window is
+  full ends the session (a client that stopped acknowledging: 15.1 s). Ending goes through a kill
+  switch on the connection's stream, so it works while IronRDP waits on a write. The session's
+  capture, display request, sound and clipboard end with it. Not detected: a stuck client while
+  the screen is still (no frame is missing), a client that reads but does nothing else (an idle
+  user looks the same). The RDP heartbeat is sent (every 5 s of silence, to clients that ask): it
+  serves the client, the server learns nothing from it. A capture thread stuck 2 s at a time (a
+  hung encoder) delays neither input (keys arrive in 63 ms) nor the next session (resumed
+  1.05 s after a cut).)
+- [x] Resize: the client's window size is either followed by changing the display mode or refused
+  (decision 5). (Refused: no Display Control is offered, the session has the display's size
+  whatever the client asks, and the client scales; changing the display mode stays opt-in and is
+  not built. A mode change made on the server machine is followed: reactivation at the new size,
+  new capture, new surface and encoder, a key frame; the client showed the new mode 0.17 s
+  (H.264) and 0.25 s (bitmaps) after the change, also for a rotation. Our client does not reset
+  its pipeline on the reactivation (it advertised its capabilities once). A redraw request and a
+  client that resets its pipeline each give a key frame, the reset on a new surface: tested on
+  the capture thread with a pipeline driven by the test, since our client sends neither.)
+- Found, not changed: rate control never gets auto-detect's round trip or bandwidth, because the
+  server never sends `ServerEvent::AutoDetectRttRequest` (IronRDP sends RTT probes only on that
+  event).
+- [ ] Hand check against `nuck10` with `rmstsc-gui`: UDP in use (the server's start-up line
+  offers it, its log has no "continuing TCP-only" warning, and the info panel's traffic rows,
+  which count TCP only, stay small while a video plays); pull the laptop's network for 10 s and for 75 s during
+  a session (resumes without a password prompt; the server's log says when it ended the old
+  session); kill the client process (the server's session ends at once); change the resolution
+  and rotate the display on `nuck10` during a session (picture follows, sharp); `--no-udp`; and
+  with the firewall's UDP 3390 rule missing, the session still works on TCP.
 
 ## Task 7: Verification and docs
 

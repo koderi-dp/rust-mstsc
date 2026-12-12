@@ -17,6 +17,7 @@ struct Shared {
     refuse: AtomicBool,
     blackhole: AtomicBool,
     hold_upstream: AtomicBool,
+    hold_downstream: AtomicBool,
     accepted: AtomicU64,
     /// Parent of every connection token; cancelled when the proxy is dropped.
     shutdown: CancellationToken,
@@ -51,6 +52,7 @@ impl ChaosProxy {
             refuse: AtomicBool::new(false),
             blackhole: AtomicBool::new(false),
             hold_upstream: AtomicBool::new(false),
+            hold_downstream: AtomicBool::new(false),
             accepted: AtomicU64::new(0),
             generation: Mutex::new(shutdown.child_token()),
             shutdown,
@@ -87,6 +89,12 @@ impl ChaosProxy {
     /// lost: it goes on once the hold is lifted); what the server sends still reaches the client.
     pub fn set_hold_upstream(&self, on: bool) {
         self.shared.hold_upstream.store(on, Ordering::SeqCst);
+    }
+
+    /// While true, the proxy stops reading what the server sends, as a client that stops reading
+    /// would: the server's writes back up until its socket takes no more. Nothing is lost.
+    pub fn set_hold_downstream(&self, on: bool) {
+        self.shared.hold_downstream.store(on, Ordering::SeqCst);
     }
 
     /// Number of connections accepted by the listener (refused ones included).
@@ -178,7 +186,8 @@ async fn handle_connection(
 
 /// Copies bytes from `reader` to `writer` until EOF, error or cancellation, adding what was read
 /// to `recording` if given. While the blackhole is on, bytes are read and discarded. `upstream`
-/// (client to server) bytes wait while the hold is on.
+/// (client to server) bytes wait while the upstream hold is on; downstream (server to client)
+/// bytes are not read while the downstream hold is on.
 async fn pump<R, W>(
     mut reader: R,
     mut writer: W,
@@ -192,6 +201,12 @@ async fn pump<R, W>(
 {
     let mut buf = [0u8; 8192];
     loop {
+        while !upstream && shared.hold_downstream.load(Ordering::SeqCst) {
+            tokio::select! {
+                () = token.cancelled() => return,
+                () = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
+            }
+        }
         let n = tokio::select! {
             () = token.cancelled() => return,
             read = reader.read(&mut buf) => match read {
@@ -207,7 +222,8 @@ async fn pump<R, W>(
         if shared.blackhole.load(Ordering::SeqCst) {
             continue;
         }
-        while upstream && shared.hold_upstream.load(Ordering::SeqCst) {
+        // A read that was already waiting when the hold began waits here with what it got.
+        while shared.hold_upstream.load(Ordering::SeqCst) && upstream || shared.hold_downstream.load(Ordering::SeqCst) && !upstream {
             tokio::select! {
                 () = token.cancelled() => return,
                 () = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}

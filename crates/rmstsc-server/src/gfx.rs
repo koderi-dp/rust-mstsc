@@ -18,6 +18,10 @@
 //! frame, `rate::RateControl` looks at what the connection reports (the window, auto-detect's
 //! round trip and bandwidth, the acknowledgements' round trip) and tells an encoder whose
 //! quantiser is chosen per frame how much coarser motion frames must be.
+//!
+//! A window that stays full for `liveness::STALL_LIMIT` (no frame acknowledged) means the client's
+//! pipeline is stuck or its graphics are lost (on the UDP side channel, say): the session is ended
+//! through the connection's kill switch, and the client reconnects with a fresh pipeline.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -31,9 +35,10 @@ use ironrdp_server::autodetect::AutoDetectHandles;
 use ironrdp_server::{EgfxServerMessage, GfxContext, GfxServerFactory, GfxServerHandle, ServerEvent, ServerEventSender};
 use rmstsc_platform::capture::{GpuFrame, Rect};
 use tokio::sync::mpsc::UnboundedSender;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::h264::{self, EncodeError, MOTION_QP, SHARP_QP, ScreenEncoder};
+use crate::liveness::{Ended, KillSwitch, STALL_LIMIT, Stall};
 use crate::rate::{Network, RateControl};
 use crate::refine::{Policy, Quality};
 use crate::stats::ServerStats;
@@ -83,6 +88,13 @@ impl ServerEventSender for GfxFactory {
 
 impl GfxServerFactory for GfxFactory {
     fn build_gfx_handler(&self, _ctx: GfxContext) -> Box<dyn GraphicsPipelineHandler> {
+        self.handler()
+    }
+}
+
+impl GfxFactory {
+    /// A connection's handler.
+    pub(crate) fn handler(&self) -> Box<dyn GraphicsPipelineHandler> {
         Box::new(Handler { stats: self.stats.clone(), desktop: self.desktop.clone() })
     }
 }
@@ -94,6 +106,7 @@ struct Handler {
 
 impl GraphicsPipelineHandler for Handler {
     fn capabilities_advertise(&mut self, pdu: &CapabilitiesAdvertisePdu) {
+        ServerStats::bump(&self.stats.gfx_capabilities_advertised);
         debug!(sets = pdu.0.len(), "the client advertised its graphics capabilities");
     }
 
@@ -167,6 +180,10 @@ pub(crate) struct H264Stream {
     /// The connection's auto-detect measurements, when the server runs auto-detect.
     autodetect: Option<AutoDetectHandles>,
     summary: Summary,
+    /// How long the window has stayed full.
+    unacknowledged: Stall,
+    /// Ends the connection when the window stays full too long.
+    kill: Option<Arc<KillSwitch>>,
 }
 
 impl H264Stream {
@@ -191,7 +208,20 @@ impl H264Stream {
             rate: RateControl::default(),
             autodetect: None,
             summary: Summary::default(),
+            unacknowledged: Stall::new(STALL_LIMIT),
+            kill: None,
         })
+    }
+
+    /// Ends the session through `kill` when the client stops acknowledging frames.
+    pub fn with_kill_switch(mut self, kill: Option<Arc<KillSwitch>>) -> Self {
+        self.kill = kill;
+        self
+    }
+
+    /// Stops counting a full window as stuck until the next look (the client shows nothing).
+    pub fn pause_watch(&mut self) {
+        self.unacknowledged.reset();
     }
 
     /// Reads the connection's auto-detect measurements for rate control.
@@ -250,16 +280,28 @@ impl H264Stream {
         self.encoder.request_key_frame();
         self.policy = Policy::new(u32::from(width), u32::from(height));
         flush(&mut pipeline, &self.events)?;
+        ServerStats::bump(&self.stats.h264_surfaces_created);
         debug!(surface = id, width, height, "made the graphics surface");
         Ok(true)
     }
 
     /// Whether the client's acknowledgement window is full: no frame may be encoded now.
+    /// A window that has stayed full for the stall limit ends the session.
     pub fn window_full(&mut self) -> bool {
         let full = self.pipeline.lock().is_ok_and(|p| p.should_backpressure());
         if full && !self.waiting {
             self.waiting = true;
             ServerStats::bump(&self.stats.h264_window_full);
+        }
+        if self.unacknowledged.observe(Instant::now(), full)
+            && let Some(kill) = &self.kill
+            && kill.ended().is_none()
+        {
+            warn!(
+                seconds = STALL_LIMIT.as_secs(),
+                "the client acknowledged no graphics frame while its window was full; ending its session"
+            );
+            kill.kill(Ended::FramesUnacknowledged);
         }
         full
     }
