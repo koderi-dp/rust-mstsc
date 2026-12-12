@@ -10,13 +10,27 @@
 //! - Masked-colour shapes (alpha 0 = colour, 0xFF = XOR with the screen) become [`ColorPointer`]s
 //!   with an AND mask, which is exactly the AND/XOR rule RDP pointers follow.
 //! - Monochrome shapes become [`ColorPointer`]s with black and white XOR pixels.
+//!
+//! A client that controls the machine must always see a pointer. The capture reports the pointer
+//! as not visible when a program hid it on purpose (a video player, a game), but also when the
+//! system merely does not draw it (suppressed for touch or pen input, or hidden from the start on
+//! a machine with no mouse: Microsoft says `ShowCursor`'s display count starts at -1 there), and,
+//! as seen on an Intel machine without a mouse on 2026-12-12, during a window drag while the
+//! system itself says it shows the pointer. Microsoft's Desktop Duplication documentation says a
+//! pointer the capture reports as not visible is drawn into the picture; on that machine it was
+//! not. So the system's own answer ([`CursorState`]) decides: only a pointer the system says is
+//! hidden while a mouse is installed (a program hid it) is hidden on the client. In every other
+//! case, an unreadable state included, the client keeps its pointer, with the last shape (or the
+//! default arrow) where the client puts it: a client without a pointer is unusable, while a
+//! doubled pointer, should one ever be drawn into the picture as well, is only a cosmetic flaw.
 
 use std::sync::Mutex;
 use std::time::Instant;
 
 use ironrdp_pdu::pointer::PointerPositionAttribute;
 use ironrdp_server::{ColorPointer, DisplayUpdate, RGBAPointer};
-use rmstsc_platform::capture::{FrameInfo, PointerShape, PointerShapeKind};
+use rmstsc_platform::capture::{CursorState, CursorVisibility, FrameInfo, PointerShape, PointerShapeKind};
+use tracing::info;
 
 use crate::input::PointerEcho;
 
@@ -109,6 +123,12 @@ pub fn pointer_update(shape: &PointerShape) -> Option<DisplayUpdate> {
     }
 }
 
+/// Whether the client keeps showing a pointer while the capture reports none, from what the
+/// system says about its pointer (see the module's documentation). Pure.
+pub fn shown_anyway(state: Option<CursorState>) -> bool {
+    !matches!(state, Some(CursorState { visibility: CursorVisibility::Hidden, mouse_present: true, .. }))
+}
+
 /// What the client was last told about the pointer.
 #[derive(Debug)]
 pub struct PointerTracker {
@@ -118,12 +138,16 @@ pub struct PointerTracker {
     /// The first position after the capture (re)starts is not sent: it would move the client's
     /// own pointer to the server's at connect.
     position_known: bool,
+    /// The system's state the last time the capture reported no pointer, for logging changes.
+    last_hidden_state: Option<Option<CursorState>>,
+    /// Since when the capture reports no pointer, for logging how long that lasts.
+    not_reported_since: Option<Instant>,
 }
 
 impl Default for PointerTracker {
     fn default() -> Self {
         // A client starts with its default pointer, visible.
-        Self { shape: None, hot: (0, 0), visible: true, position_known: false }
+        Self { shape: None, hot: (0, 0), visible: true, position_known: false, last_hidden_state: None, not_reported_since: None }
     }
 }
 
@@ -133,8 +157,16 @@ impl PointerTracker {
         self.position_known = false;
     }
 
-    /// The pointer updates for a frame's pointer changes, on a desktop of `size`.
-    pub fn frame(&mut self, info: &FrameInfo, echo: &Mutex<PointerEcho>, size: (u32, u32), now: Instant) -> Vec<DisplayUpdate> {
+    /// The pointer updates for a frame's pointer changes, on a desktop of `size`. `cursor` asks the
+    /// system about its pointer; it is asked only when the capture reports the pointer not visible.
+    pub fn frame(
+        &mut self,
+        info: &FrameInfo,
+        echo: &Mutex<PointerEcho>,
+        size: (u32, u32),
+        now: Instant,
+        cursor: impl FnOnce() -> Option<CursorState>,
+    ) -> Vec<DisplayUpdate> {
         let mut out = Vec::new();
         if let Some(shape) = &info.pointer_shape {
             self.shape = pointer_update(shape);
@@ -145,11 +177,34 @@ impl PointerTracker {
         }
         if let Some(position) = info.pointer_position {
             if !position.visible {
-                if self.visible {
+                let state = cursor();
+                let show = shown_anyway(state);
+                self.not_reported_since.get_or_insert(now);
+                if self.last_hidden_state != Some(state) {
+                    self.last_hidden_state = Some(state);
+                    // No coordinates: the state says only whether and why the pointer is drawn.
+                    if show {
+                        info!(?state, "the capture reports no pointer, but no program hid it; the client keeps showing one");
+                    } else {
+                        info!(?state, "the capture reports no pointer; the client hides its own");
+                    }
+                }
+                if show {
+                    // The client's own position stands: the capture's is meaningless now.
+                    if !self.visible {
+                        self.visible = true;
+                        out.push(self.shape.clone().unwrap_or(DisplayUpdate::DefaultPointer));
+                    }
+                } else if self.visible {
                     self.visible = false;
                     out.push(DisplayUpdate::HidePointer);
                 }
                 return out;
+            }
+            self.last_hidden_state = None;
+            if let Some(since) = self.not_reported_since.take() {
+                let after = now.saturating_duration_since(since);
+                info!(after_ms = u64::try_from(after.as_millis()).unwrap_or(u64::MAX), "the capture reports the pointer again");
             }
             if !self.visible {
                 self.visible = true;
@@ -270,21 +325,21 @@ mod tests {
         let mut s = shape(PointerShapeKind::Color, 2, 2, 8, vec![0; 16]);
         s.hot_x = 1;
         s.hot_y = 1;
-        let first = tracker.frame(&frame(Some(s), Some((10, 20, true))), &echo, (100, 100), now);
+        let first = tracker.frame(&frame(Some(s), Some((10, 20, true))), &echo, (100, 100), now, || None);
         assert_eq!(first.len(), 1, "the shape, but not the first position: {first:?}");
         assert!(matches!(first[0], DisplayUpdate::RGBAPointer(_)));
 
-        let moved = tracker.frame(&frame(None, Some((30, 40, true))), &echo, (100, 100), now);
+        let moved = tracker.frame(&frame(None, Some((30, 40, true))), &echo, (100, 100), now, || None);
         assert!(
             matches!(moved[..], [DisplayUpdate::PointerPosition(PointerPositionAttribute { x: 31, y: 41 })]),
             "{moved:?}"
         );
 
         echo.lock().unwrap_or_else(std::sync::PoisonError::into_inner).injected(now, 51, 61);
-        let echoed = tracker.frame(&frame(None, Some((50, 60, true))), &echo, (100, 100), now);
+        let echoed = tracker.frame(&frame(None, Some((50, 60, true))), &echo, (100, 100), now, || None);
         assert!(echoed.is_empty(), "the client's own move: {echoed:?}");
 
-        let clamped = tracker.frame(&frame(None, Some((-5, 200, true))), &echo, (100, 100), now);
+        let clamped = tracker.frame(&frame(None, Some((-5, 200, true))), &echo, (100, 100), now, || None);
         assert!(matches!(clamped[..], [DisplayUpdate::PointerPosition(PointerPositionAttribute { x: 0, y: 99 })]), "{clamped:?}");
     }
 
@@ -293,19 +348,88 @@ mod tests {
         let echo = Mutex::new(PointerEcho::default());
         let now = Instant::now();
         let mut tracker = PointerTracker::default();
-        tracker.frame(&frame(Some(shape(PointerShapeKind::Color, 2, 2, 8, vec![0; 16])), Some((1, 1, true))), &echo, (100, 100), now);
-        let hidden = tracker.frame(&frame(None, Some((0, 0, false))), &echo, (100, 100), now);
+        // A program hides the pointer, then shows it again without a new shape: the last shape is
+        // sent again, then the position.
+        let program_hid = || state(CursorVisibility::Hidden, true);
+        tracker.frame(&frame(Some(shape(PointerShapeKind::Color, 2, 2, 8, vec![0; 16])), Some((1, 1, true))), &echo, (100, 100), now, program_hid);
+        let hidden = tracker.frame(&frame(None, Some((0, 0, false))), &echo, (100, 100), now, program_hid);
         assert!(matches!(hidden[..], [DisplayUpdate::HidePointer]), "{hidden:?}");
-        assert!(tracker.frame(&frame(None, Some((0, 0, false))), &echo, (100, 100), now).is_empty(), "hidden once");
-        let shown = tracker.frame(&frame(None, Some((5, 5, true))), &echo, (100, 100), now);
+        assert!(tracker.frame(&frame(None, Some((0, 0, false))), &echo, (100, 100), now, program_hid).is_empty(), "hidden once");
+        let shown = tracker.frame(&frame(None, Some((5, 5, true))), &echo, (100, 100), now, program_hid);
         assert!(matches!(shown[..], [DisplayUpdate::RGBAPointer(_), DisplayUpdate::PointerPosition(_)]), "{shown:?}");
+    }
+
+    const fn state(visibility: CursorVisibility, mouse_present: bool) -> Option<CursorState> {
+        Some(CursorState { visibility, has_shape: true, mouse_present })
+    }
+
+    #[test]
+    fn only_a_pointer_a_program_hid_while_a_mouse_is_installed_is_hidden_on_the_client() {
+        use CursorVisibility::{Hidden, Showing, Suppressed};
+        assert!(shown_anyway(state(Suppressed, true)), "suppressed for touch or pen");
+        assert!(shown_anyway(state(Suppressed, false)), "suppressed on a machine without a mouse");
+        assert!(shown_anyway(Some(CursorState { visibility: Suppressed, has_shape: false, mouse_present: false })), "headless: no handle");
+        assert!(shown_anyway(state(Hidden, false)), "hidden from the start: no mouse installed");
+        assert!(!shown_anyway(state(Hidden, true)), "a program hid it");
+        // The Intel machine, 2026-12-12: the capture said not visible during a window drag while
+        // the system said showing, and the pointer was not in the picture either.
+        assert!(shown_anyway(state(Showing, true)), "the system shows it: the capture's flag is wrong");
+        assert!(shown_anyway(None), "unknown: a pointer too many beats none");
+    }
+
+    #[test]
+    fn a_pointer_the_system_stops_drawing_stays_shown_with_its_shape_and_a_program_can_still_hide_it() {
+        let echo = Mutex::new(PointerEcho::default());
+        let now = Instant::now();
+        let mut tracker = PointerTracker::default();
+        let mut frame_with = |f: FrameInfo, s: Option<CursorState>| tracker.frame(&f, &echo, (100, 100), now, || s);
+        frame_with(frame(Some(shape(PointerShapeKind::Color, 2, 2, 8, vec![0; 16])), Some((1, 1, true))), None);
+        // The system stops drawing it (a drag on a machine without a mouse): nothing changes on
+        // the client, and no position is taken from the capture.
+        let suppressed = frame_with(frame(None, Some((0, 0, false))), state(CursorVisibility::Suppressed, false));
+        assert!(suppressed.is_empty(), "{suppressed:?}");
+        let moved = frame_with(frame(None, Some((40, 40, false))), state(CursorVisibility::Hidden, false));
+        assert!(moved.is_empty(), "{moved:?}");
+        // A new shape meanwhile is sent.
+        let new_shape = frame_with(frame(Some(shape(PointerShapeKind::Color, 2, 2, 8, vec![1; 16])), Some((40, 40, false))), state(CursorVisibility::Suppressed, false));
+        assert!(matches!(new_shape[..], [DisplayUpdate::RGBAPointer(_)]), "{new_shape:?}");
+        // A program hides it with a mouse installed: hidden on the client.
+        let hidden = frame_with(frame(None, Some((40, 40, false))), state(CursorVisibility::Hidden, true));
+        assert!(matches!(hidden[..], [DisplayUpdate::HidePointer]), "{hidden:?}");
+        // Then the system only stops drawing it: shown again with the last shape.
+        let back = frame_with(frame(None, Some((40, 40, false))), state(CursorVisibility::Suppressed, true));
+        assert!(matches!(back[..], [DisplayUpdate::RGBAPointer(_)]), "{back:?}");
+    }
+
+    #[test]
+    fn a_pointer_the_capture_loses_while_the_system_shows_it_stays_shown_and_nothing_is_resent_when_it_returns() {
+        let echo = Mutex::new(PointerEcho::default());
+        let now = Instant::now();
+        let mut tracker = PointerTracker::default();
+        let showing = || state(CursorVisibility::Showing, true);
+        tracker.frame(&frame(Some(shape(PointerShapeKind::Color, 2, 2, 8, vec![0; 16])), Some((1, 1, true))), &echo, (100, 100), now, showing);
+        let lost = tracker.frame(&frame(None, Some((30, 30, false))), &echo, (100, 100), now, showing);
+        assert!(lost.is_empty(), "no hide and no position: {lost:?}");
+        let back = tracker.frame(&frame(None, Some((40, 40, true))), &echo, (100, 100), now, showing);
+        assert!(matches!(back[..], [DisplayUpdate::PointerPosition(_)]), "the client kept its shape: {back:?}");
+    }
+
+    #[test]
+    fn a_pointer_the_system_stops_drawing_before_any_shape_is_the_default_arrow() {
+        let echo = Mutex::new(PointerEcho::default());
+        let now = Instant::now();
+        let mut tracker = PointerTracker::default();
+        let hidden = tracker.frame(&frame(None, Some((0, 0, false))), &echo, (100, 100), now, || state(CursorVisibility::Hidden, true));
+        assert!(matches!(hidden[..], [DisplayUpdate::HidePointer]), "{hidden:?}");
+        let shown = tracker.frame(&frame(None, Some((0, 0, false))), &echo, (100, 100), now, || state(CursorVisibility::Suppressed, false));
+        assert!(matches!(shown[..], [DisplayUpdate::DefaultPointer]), "{shown:?}");
     }
 
     #[test]
     fn a_shape_that_cannot_be_sent_falls_back_to_the_default_pointer() {
         let echo = Mutex::new(PointerEcho::default());
         let mut tracker = PointerTracker::default();
-        let out = tracker.frame(&frame(Some(shape(PointerShapeKind::Color, 500, 500, 2000, vec![])), None), &echo, (100, 100), Instant::now());
+        let out = tracker.frame(&frame(Some(shape(PointerShapeKind::Color, 500, 500, 2000, vec![])), None), &echo, (100, 100), Instant::now(), || None);
         assert!(matches!(out[..], [DisplayUpdate::DefaultPointer]), "{out:?}");
     }
 }

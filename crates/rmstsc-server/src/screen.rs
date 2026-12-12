@@ -30,7 +30,7 @@ use ironrdp_server::{
     BitmapUpdate, DesktopSize, DisplayContext, DisplayUpdate, PixelFormat, RdpServerDisplay, RdpServerDisplayUpdates,
     ServerResult,
 };
-use rmstsc_platform::capture::{CaptureError, CaptureEvent, FrameInfo, GpuDevice, GpuFrame, OutputInfo, Rect, ScreenCapture};
+use rmstsc_platform::capture::{CaptureError, CaptureEvent, CursorState, FrameInfo, GpuDevice, GpuFrame, OutputInfo, Rect, ScreenCapture};
 use rmstsc_platform::inject::ScreenMap;
 use rmstsc_platform::power::DisplayState;
 use tokio::sync::mpsc;
@@ -84,6 +84,11 @@ pub trait ScreenSource {
     fn gpu_picture(&self) -> Option<GpuFrame<'_>> {
         None
     }
+    /// What the system says about its pointer (see `pointer`), asked when the capture reports
+    /// the pointer not visible. `None` where it cannot be told.
+    fn cursor_state(&self) -> Option<CursorState> {
+        None
+    }
 }
 
 impl ScreenSource for ScreenCapture {
@@ -114,6 +119,10 @@ impl ScreenSource for ScreenCapture {
 
     fn gpu_picture(&self) -> Option<GpuFrame<'_>> {
         ScreenCapture::latest_gpu(self)
+    }
+
+    fn cursor_state(&self) -> Option<CursorState> {
+        rmstsc_platform::capture::cursor_state()
     }
 }
 
@@ -585,7 +594,7 @@ fn capture_loop(
             Ok(SourceEvent::Frame(info)) => {
                 changed.extend(info.moves.iter().map(|m| m.destination));
                 changed.extend(info.dirty.iter().copied());
-                batch.extend(pointer.frame(&info, &shared.echo, (output.width, output.height), Instant::now()));
+                batch.extend(pointer.frame(&info, &shared.echo, (output.width, output.height), Instant::now(), || capture.cursor_state()));
             }
             Ok(SourceEvent::Unavailable(error)) => {
                 if !unavailable {

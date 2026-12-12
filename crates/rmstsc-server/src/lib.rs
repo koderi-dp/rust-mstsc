@@ -49,7 +49,9 @@ pub use clipboard::{ClipboardAccess, ClipboardShare};
 pub use certificate::{default_data_dir, format_sha256};
 pub use ironrdp_server::Credentials;
 pub use input::InputSink;
-pub use rmstsc_platform::capture::{CaptureError, FrameInfo, OutputInfo, Rect, Refusal, primary_output as primary_display};
+pub use rmstsc_platform::capture::{
+    CaptureError, CursorState, CursorVisibility, FrameInfo, OutputInfo, PointerPosition, PointerShape, PointerShapeKind, Rect, Refusal, primary_output as primary_display,
+};
 pub use rmstsc_platform::inject::{Button, Held, Input, ScreenMap};
 pub use rmstsc_platform::power::DisplayState;
 pub use rmstsc_platform::sound::{LoopbackEvent, LoopbackFormat, Packet as SoundPacket, SampleType, SoundError};

@@ -112,6 +112,37 @@ fn desktop_name(desktop: HANDLE) -> Option<String> {
     Some(String::from_utf16_lossy(&name[..len]))
 }
 
+/// The system's pointer as `GetCursorInfo` and `GetSystemMetrics(SM_MOUSEPRESENT)` give it.
+/// Microsoft's documentation: `CURSORINFO.flags` is 0 for a hidden cursor, `CURSOR_SHOWING`, or
+/// (Windows 8 and later) `CURSOR_SUPPRESSED` when "the system is not drawing the cursor because
+/// the user is providing input through touch or pen instead of the mouse"; and `ShowCursor`'s
+/// display count starts at -1, hidden, where no mouse is installed. `None` when the call fails
+/// (for example while another desktop takes the input).
+pub(crate) fn cursor_state() -> Option<crate::capture::CursorState> {
+    use windows::Win32::UI::WindowsAndMessaging::{CURSORINFO, GetCursorInfo, GetSystemMetrics, SM_MOUSEPRESENT};
+    let mut info = CURSORINFO { cbSize: u32::try_from(size_of::<CURSORINFO>()).ok()?, ..CURSORINFO::default() };
+    // SAFETY: `info` is a valid CURSORINFO whose `cbSize` is set, as the call requires; it only
+    // writes into it.
+    unsafe { GetCursorInfo(&mut info) }.ok()?;
+    // SAFETY: no pointers.
+    let mouse_present = unsafe { GetSystemMetrics(SM_MOUSEPRESENT) } != 0;
+    Some(cursor_state_from(info.flags.0, !info.hCursor.0.is_null(), mouse_present))
+}
+
+/// [`cursor_state`] from the values the system gave. Pure.
+pub(crate) fn cursor_state_from(flags: u32, has_shape: bool, mouse_present: bool) -> crate::capture::CursorState {
+    use crate::capture::{CursorState, CursorVisibility};
+    use windows::Win32::UI::WindowsAndMessaging::{CURSOR_SHOWING, CURSOR_SUPPRESSED};
+    let visibility = if flags & CURSOR_SUPPRESSED.0 != 0 {
+        CursorVisibility::Suppressed
+    } else if flags & CURSOR_SHOWING.0 != 0 {
+        CursorVisibility::Showing
+    } else {
+        CursorVisibility::Hidden
+    };
+    CursorState { visibility, has_shape, mouse_present }
+}
+
 /// Whether a desktop other than this thread's takes the input: the secure desktop (`Winlogon`:
 /// the lock screen, a UAC prompt, Ctrl+Alt+Del) or a screen saver's. A process of the user may not
 /// open the secure desktop at all, so a refusal counts as yes. `None` when it cannot be told.
@@ -616,6 +647,30 @@ pub(crate) mod tests {
         match check_interactive() {
             Ok(()) | Err(CaptureError::NotInteractive) => {}
             Err(other) => panic!("the check itself failed: {other}"),
+        }
+    }
+
+    #[test]
+    fn the_cursor_flags_tell_suppressed_from_hidden_from_showing() {
+        use crate::capture::{CursorState, CursorVisibility};
+        assert_eq!(cursor_state_from(0, true, true), CursorState { visibility: CursorVisibility::Hidden, has_shape: true, mouse_present: true });
+        assert_eq!(cursor_state_from(1, true, false).visibility, CursorVisibility::Showing);
+        // FFmpeg's gdigrab saw flags 2 with no cursor handle on headless Windows Server machines.
+        assert_eq!(
+            cursor_state_from(2, false, false),
+            CursorState { visibility: CursorVisibility::Suppressed, has_shape: false, mouse_present: false }
+        );
+        assert_eq!(cursor_state_from(3, true, true).visibility, CursorVisibility::Suppressed, "suppressed wins");
+    }
+
+    /// The one real call, read only: the state of this machine's pointer is told whenever this
+    /// process runs on the desktop that takes the input.
+    #[test]
+    fn the_cursor_state_can_be_told_in_an_interactive_session() {
+        let state = cursor_state();
+        println!("this machine's pointer: {state:?}");
+        if check_interactive().is_ok() && secure_desktop_in_front() == Some(false) {
+            assert!(state.is_some(), "GetCursorInfo failed on the input desktop");
         }
     }
 

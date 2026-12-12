@@ -2592,3 +2592,454 @@ async fn after_a_cut_the_resumed_session_gets_udp_again() {
     })
     .await;
 }
+
+// ---- The pointer through a window drag (reported 2026-12-12) --------------------------------------
+//
+// A scripted machine stands in for the screen and the input: the client's moves and buttons put
+// the pointer where they say, and the capture reports it as DXGI would, with the whole desktop
+// changing while a window is dragged. Nothing reaches this laptop's input.
+
+use rmstsc_server::{CursorState, CursorVisibility, PointerPosition, PointerShape, PointerShapeKind};
+use rmstsc_session::PointerEvent;
+
+const ARROW: u32 = 32;
+const ARROW_HOT: (u32, u32) = (1, 2);
+
+/// Whether a pixel of the test arrow is drawn: a triangle in its top-left corner.
+fn in_arrow(x: u32, y: u32) -> bool {
+    x <= y / 2 && y < 24
+}
+
+/// The test arrow, stored as the capture gives a shape of `kind`.
+fn arrow(kind: PointerShapeKind) -> PointerShape {
+    let pixels = |inside: [u8; 4], outside: [u8; 4]| -> Vec<u8> {
+        (0..ARROW).flat_map(|y| (0..ARROW).flat_map(move |x| if in_arrow(x, y) { inside } else { outside })).collect()
+    };
+    let (pitch, data) = match kind {
+        PointerShapeKind::Color => (ARROW * 4, pixels([0x10, 0x20, 0x30, 0xFF], [0, 0, 0, 0])),
+        // Alpha 0: the colour replaces the screen; 0xFF: XORed with it (0 leaves it as it is).
+        PointerShapeKind::MaskedColor => (ARROW * 4, pixels([0x10, 0x20, 0x30, 0x00], [0, 0, 0, 0xFF])),
+        // The AND mask (1 outside: transparent), then the XOR mask (0: black inside).
+        PointerShapeKind::Monochrome => {
+            let and: Vec<u8> = (0..ARROW)
+                .flat_map(|y| {
+                    let bits = (0..ARROW).fold(0u32, |bits, x| if in_arrow(x, y) { bits } else { bits | (0x8000_0000 >> x) });
+                    bits.to_be_bytes()
+                })
+                .collect();
+            (ARROW / 8, [and, vec![0; (ARROW * ARROW / 8) as usize]].concat())
+        }
+    };
+    PointerShape { kind, width: ARROW, height: ARROW, pitch, hot_x: ARROW_HOT.0, hot_y: ARROW_HOT.1, data }
+}
+
+/// The scripted machine's pointer.
+struct DeskState {
+    /// The hot spot, where the client's input last put it.
+    at: (u32, u32),
+    /// `at` changed since the capture last reported it.
+    moved: bool,
+    dragging: bool,
+    /// The capture reports the pointer as not visible.
+    hidden: bool,
+    /// The capture stops reporting the pointer visible from the first button press on, as the
+    /// real machine seemed to when a window was dragged.
+    hide_on_drag: bool,
+    /// The capture reports the pointer visible again when the button is let go.
+    show_on_release: bool,
+    kind: PointerShapeKind,
+    /// What the system says about its pointer while the capture reports it not visible.
+    cursor: Option<CursorState>,
+}
+
+type Desk = Arc<std::sync::Mutex<DeskState>>;
+
+fn desk(kind: PointerShapeKind, hide_on_drag: bool, cursor: Option<CursorState>) -> Desk {
+    Arc::new(std::sync::Mutex::new(DeskState { at: (100, 100), moved: false, dragging: false, hidden: false, hide_on_drag, show_on_release: false, kind, cursor }))
+}
+
+struct DeskInput(Desk);
+
+impl InputSink for DeskInput {
+    fn send(&mut self, input: Input) -> std::io::Result<()> {
+        let mut desk = self.0.lock().unwrap();
+        match input {
+            Input::MoveTo { x, y } | Input::Button { at: Some((x, y)), .. } => {
+                desk.at = (x, y);
+                desk.moved = true;
+            }
+            _ => {}
+        }
+        if let Input::Button { button: Button::Left, down, .. } = input {
+            desk.dragging = down;
+            if down && desk.hide_on_drag {
+                desk.hidden = true;
+            }
+            if !down && desk.show_on_release {
+                desk.hidden = false;
+            }
+        }
+        Ok(())
+    }
+
+    fn holds_any(&self) -> bool {
+        false
+    }
+
+    fn release_all(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn set_screen_map(&mut self, _map: ScreenMap) {}
+}
+
+struct DeskScreen(Desk);
+
+impl ScreenAccess for DeskScreen {
+    fn primary_output(&self) -> Result<OutputInfo, CaptureError> {
+        Ok(fake_output())
+    }
+
+    fn open(&self) -> Result<Box<dyn ScreenSource>, CaptureError> {
+        Ok(Box::new(DeskSource { desk: self.0.clone(), started: false }))
+    }
+
+    fn display_state(&self) -> Option<DisplayState> {
+        Some(DisplayState::On)
+    }
+
+    fn wake_display(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn keep_display_on(&self) -> std::io::Result<Box<dyn std::any::Any>> {
+        Ok(Box::new(()))
+    }
+}
+
+struct DeskSource {
+    desk: Desk,
+    started: bool,
+}
+
+impl ScreenSource for DeskSource {
+    fn output(&self) -> OutputInfo {
+        fake_output()
+    }
+
+    fn next_event(&mut self, timeout: Duration) -> Result<SourceEvent, CaptureError> {
+        std::thread::sleep(timeout.min(Duration::from_millis(8)));
+        let mut desk = self.desk.lock().unwrap();
+        let position = |desk: &DeskState| PointerPosition {
+            x: i32::try_from(desk.at.0).unwrap() - i32::try_from(ARROW_HOT.0).unwrap(),
+            y: i32::try_from(desk.at.1).unwrap() - i32::try_from(ARROW_HOT.1).unwrap(),
+            visible: !desk.hidden,
+        };
+        let whole = Rect::new(0, 0, u32::from(WIDTH), u32::from(HEIGHT));
+        if !self.started {
+            self.started = true;
+            desk.moved = false;
+            return Ok(SourceEvent::Frame(FrameInfo {
+                desktop_updated: true,
+                dirty: vec![whole],
+                pointer_position: Some(position(&desk)),
+                pointer_shape: Some(arrow(desk.kind)),
+                ..FrameInfo::default()
+            }));
+        }
+        if !desk.moved {
+            return Ok(SourceEvent::NoChange);
+        }
+        desk.moved = false;
+        // A dragged window repaints much of the desktop with every move.
+        let dirty = if desk.dragging { vec![whole] } else { Vec::new() };
+        Ok(SourceEvent::Frame(FrameInfo {
+            desktop_updated: desk.dragging,
+            dirty,
+            pointer_position: Some(position(&desk)),
+            ..FrameInfo::default()
+        }))
+    }
+
+    fn has_image(&self) -> bool {
+        self.started
+    }
+
+    fn cursor_state(&self) -> Option<CursorState> {
+        self.desk.lock().unwrap().cursor
+    }
+
+    fn copy_to_memory(&mut self, rects: &[Rect]) -> Result<Vec<Vec<u8>>, CaptureError> {
+        Ok(rects
+            .iter()
+            .map(|r| FAKE_BGRX.repeat(usize::try_from(r.clip(u32::from(WIDTH), u32::from(HEIGHT)).width * r.height).unwrap()))
+            .collect())
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum GraphicsPath {
+    Bitmaps,
+    H264,
+    H264OverUdp,
+}
+
+/// What the client's window was told about the pointer, in order.
+type PointerLog = Arc<std::sync::Mutex<Vec<PointerEvent>>>;
+
+/// Whether the client shows a pointer after `events`: it starts with its own arrow, and only a
+/// hide takes it away until the next shape.
+fn client_shows_a_pointer(events: &[PointerEvent]) -> bool {
+    !matches!(events.iter().rev().find(|e| !matches!(e, PointerEvent::Position { .. })), Some(PointerEvent::Hidden))
+}
+
+/// Connects our client over `path` to a server on `desk`, drags a window (button down, sixty moves
+/// that repaint the whole desktop, button up), then moves on without a button. Returns what the
+/// client was told about the pointer and the positions it sent.
+async fn drag_a_window(desk: &Desk, path: GraphicsPath) -> (Vec<PointerEvent>, Vec<(u16, u16)>) {
+    use ironrdp_input::{Database, MouseButton, MousePosition, Operation};
+    let (screen, sink) = (InjectedScreen(Arc::new(DeskScreen(desk.clone()))), Arc::new(std::sync::Mutex::new(DeskInput(desk.clone()))));
+    let server = spawn_server(move |c| {
+        c.display = DisplaySource::Injected(screen);
+        c.injected_input = Some(InjectedInput(sink));
+    })
+    .await;
+    let base = target(server.addr, "user", "pass", server.sha256);
+    let target = match path {
+        GraphicsPath::Bitmaps => base,
+        GraphicsPath::H264 => Target { h264: true, ..base },
+        GraphicsPath::H264OverUdp => Target { h264: true, udp: Some(UdpOffer::Default), ..base },
+    };
+    let engine = IronRdpEngine::new(&target).unwrap();
+    let udp = engine.udp();
+    let (input, source) = input_channel(256);
+    let supervisor = Supervisor::new(engine, ReconnectController::new(Backoff::default(), Limits::default())).with_input(source);
+    let (tx, mut rx) = mpsc::channel(256);
+    let close = CancellationToken::new();
+    let task = tokio::spawn(supervisor.run(tx, close.clone()));
+    wait_for(&mut rx, |e| matches!(e, SessionEvent::Connected)).await;
+    let log: PointerLog = Arc::default();
+    let frames = Arc::new(AtomicU64::new(0));
+    {
+        let (log, frames) = (log.clone(), frames.clone());
+        tokio::spawn(async move {
+            while let Some(event) = rx.recv().await {
+                match event {
+                    SessionEvent::Pointer(pointer) => log.lock().unwrap().push(pointer),
+                    SessionEvent::FrameReady => drop(frames.fetch_add(1, Ordering::SeqCst)),
+                    _ => {}
+                }
+            }
+        });
+    }
+    eventually("the first pointer shape", || log.lock().unwrap().iter().any(|e| matches!(e, PointerEvent::Shape(_)))).await;
+    eventually("the first picture", || frames.load(Ordering::SeqCst) > 0).await;
+
+    let mut db = Database::new();
+    let mut sent = Vec::new();
+    let mut send = |op: Operation, sent: &mut Vec<(u16, u16)>| {
+        if let Operation::MouseMove(MousePosition { x, y }) = op {
+            sent.push((x, y));
+        }
+        assert!(input.send(SessionInput::FastPath(db.apply([op]))));
+    };
+    send(Operation::MouseMove(MousePosition { x: 200, y: 200 }), &mut sent);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    send(Operation::MouseButtonPressed(MouseButton::Left), &mut sent);
+    for i in 1..=60u16 {
+        send(Operation::MouseMove(MousePosition { x: 200 + 5 * i, y: 200 + 2 * i }), &mut sent);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    send(Operation::MouseButtonReleased(MouseButton::Left), &mut sent);
+    for i in 1..=20u16 {
+        send(Operation::MouseMove(MousePosition { x: 500 + i, y: 320 + i }), &mut sent);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let last = sent.last().copied().unwrap();
+    eventually("the capture reported the last move", || {
+        let d = desk.lock().unwrap();
+        d.at == (u32::from(last.0), u32::from(last.1)) && !d.moved
+    })
+    .await;
+    // Whatever the server says about that move has time to arrive.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    if matches!(path, GraphicsPath::H264OverUdp) {
+        assert_eq!(udp.get(), UdpState::InUse, "the graphics came over UDP");
+    }
+    if !matches!(path, GraphicsPath::Bitmaps) {
+        assert!(ServerStats::get(&server.stats.h264_frames) >= 5, "the drag went as H.264");
+    }
+    close.cancel();
+    assert_eq!(task.await.unwrap(), StopReason::UserClosed);
+    let events = log.lock().unwrap().clone();
+    let count = |f: fn(&PointerEvent) -> bool| events.iter().filter(|e| f(e)).count();
+    println!(
+        "{path:?}: {} shapes, {} defaults, {} hides, {} positions",
+        count(|e| matches!(e, PointerEvent::Shape(_))),
+        count(|e| matches!(e, PointerEvent::Default)),
+        count(|e| matches!(e, PointerEvent::Hidden)),
+        count(|e| matches!(e, PointerEvent::Position { .. })),
+    );
+    (events, sent)
+}
+
+/// The pointer events without the shapes' pixels.
+fn summary(events: &[PointerEvent]) -> String {
+    let names: Vec<String> = events
+        .iter()
+        .map(|e| match e {
+            PointerEvent::Shape(s) => format!("Shape {}x{}", s.width, s.height),
+            other => format!("{other:?}"),
+        })
+        .collect();
+    names.join(", ")
+}
+
+/// The client is never pulled away from where it put its own pointer: every position the server
+/// sends is one the client sent (an echo is not sent at all).
+fn no_position_pulls_the_pointer_away(events: &[PointerEvent], sent: &[(u16, u16)]) {
+    for event in events {
+        if let PointerEvent::Position { x, y } = *event {
+            assert!(
+                sent.iter().any(|(sx, sy)| sx.abs_diff(x) <= 1 && sy.abs_diff(y) <= 1),
+                "a position the client did not send: ({x}, {y})"
+            );
+        }
+    }
+}
+
+async fn the_pointer_survives_a_drag(path: GraphicsPath) {
+    limit(async {
+        let desk = desk(PointerShapeKind::Color, false, None);
+        let (events, sent) = drag_a_window(&desk, path).await;
+        assert!(client_shows_a_pointer(&events), "{path:?}: the client shows a pointer after the drag: {}", summary(&events));
+        assert!(!events.iter().any(|e| matches!(e, PointerEvent::Hidden)), "{path:?}: never hidden");
+        no_position_pulls_the_pointer_away(&events, &sent);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_pointer_survives_a_window_drag_with_bitmaps() {
+    the_pointer_survives_a_drag(GraphicsPath::Bitmaps).await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn the_pointer_survives_a_window_drag_with_h264() {
+    the_pointer_survives_a_drag(GraphicsPath::H264).await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn the_pointer_survives_a_window_drag_with_h264_over_udp() {
+    the_pointer_survives_a_drag(GraphicsPath::H264OverUdp).await;
+}
+
+/// The capture stops reporting the pointer visible when the drag starts and never again, though
+/// nothing hid it on purpose (the system says it is suppressed, on a machine without a mouse): the
+/// client that keeps moving it must still see one.
+async fn a_pointer_the_system_stops_drawing_still_shows(path: GraphicsPath) {
+    limit(async {
+        let suppressed = CursorState { visibility: CursorVisibility::Suppressed, has_shape: false, mouse_present: false };
+        let desk = desk(PointerShapeKind::Color, true, Some(suppressed));
+        let (events, sent) = drag_a_window(&desk, path).await;
+        assert!(client_shows_a_pointer(&events), "{path:?}: the client shows a pointer after the drag: {}", summary(&events));
+        no_position_pulls_the_pointer_away(&events, &sent);
+    })
+    .await;
+}
+
+/// What the Intel machine did (2026-12-12): during a window drag the capture reported the pointer
+/// not visible while the system said it showed it, and it was not in the picture either. The
+/// client keeps its pointer.
+async fn a_pointer_the_capture_loses_while_the_system_shows_it_still_shows(path: GraphicsPath) {
+    limit(async {
+        let showing = CursorState { visibility: CursorVisibility::Showing, has_shape: true, mouse_present: true };
+        let desk = desk(PointerShapeKind::Color, true, Some(showing));
+        let (events, sent) = drag_a_window(&desk, path).await;
+        assert!(client_shows_a_pointer(&events), "{path:?}: the client shows a pointer after the drag: {}", summary(&events));
+        assert!(!events.iter().any(|e| matches!(e, PointerEvent::Hidden)), "{path:?}: never hidden: {}", summary(&events));
+        no_position_pulls_the_pointer_away(&events, &sent);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_pointer_the_capture_loses_while_the_system_shows_it_still_shows_with_bitmaps() {
+    a_pointer_the_capture_loses_while_the_system_shows_it_still_shows(GraphicsPath::Bitmaps).await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn a_pointer_the_capture_loses_while_the_system_shows_it_still_shows_with_h264_over_udp() {
+    a_pointer_the_capture_loses_while_the_system_shows_it_still_shows(GraphicsPath::H264OverUdp).await;
+}
+
+/// A program hides the pointer during the drag and shows it again when the button is let go,
+/// without a new shape: the client gets the last shape again.
+#[tokio::test]
+async fn a_pointer_a_program_shows_again_comes_back_with_its_shape() {
+    limit(async {
+        let hidden = CursorState { visibility: CursorVisibility::Hidden, has_shape: true, mouse_present: true };
+        let desk = desk(PointerShapeKind::Color, true, Some(hidden));
+        desk.lock().unwrap().show_on_release = true;
+        let (events, _) = drag_a_window(&desk, GraphicsPath::Bitmaps).await;
+        let after_hide = events.iter().skip_while(|e| !matches!(e, PointerEvent::Hidden)).skip(1);
+        assert!(
+            after_hide.filter(|e| matches!(e, PointerEvent::Shape(_))).count() == 1 && client_shows_a_pointer(&events),
+            "hidden, then the shape again: {}",
+            summary(&events)
+        );
+    })
+    .await;
+}
+
+/// A program hides the pointer on purpose (a mouse installed): the client hides it too.
+#[tokio::test]
+async fn a_pointer_a_program_hides_is_hidden_on_the_client() {
+    limit(async {
+        let hidden = CursorState { visibility: CursorVisibility::Hidden, has_shape: true, mouse_present: true };
+        let desk = desk(PointerShapeKind::Color, true, Some(hidden));
+        let (events, sent) = drag_a_window(&desk, GraphicsPath::Bitmaps).await;
+        assert!(!client_shows_a_pointer(&events), "the client hides its pointer: {}", summary(&events));
+        no_position_pulls_the_pointer_away(&events, &sent);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_pointer_the_system_stops_drawing_during_a_drag_still_shows_with_bitmaps() {
+    a_pointer_the_system_stops_drawing_still_shows(GraphicsPath::Bitmaps).await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn a_pointer_the_system_stops_drawing_during_a_drag_still_shows_with_h264_over_udp() {
+    a_pointer_the_system_stops_drawing_still_shows(GraphicsPath::H264OverUdp).await;
+}
+
+/// Each kind of pointer shape the capture gives reaches the client as the same arrow, the right
+/// way up, with its hot spot.
+#[tokio::test]
+async fn every_pointer_shape_kind_reaches_the_client_as_the_same_arrow() {
+    limit(async {
+        for kind in [PointerShapeKind::Color, PointerShapeKind::MaskedColor, PointerShapeKind::Monochrome] {
+            let desk = desk(kind, false, None);
+            let (events, _) = drag_a_window(&desk, GraphicsPath::Bitmaps).await;
+            let Some(PointerEvent::Shape(shape)) = events.iter().find(|e| matches!(e, PointerEvent::Shape(_))) else {
+                panic!("{kind:?}: no shape reached the client: {}", summary(&events))
+            };
+            assert_eq!((u32::from(shape.width), u32::from(shape.height)), (ARROW, ARROW), "{kind:?}");
+            assert_eq!((u32::from(shape.hotspot_x), u32::from(shape.hotspot_y)), ARROW_HOT, "{kind:?}");
+            for y in 0..ARROW {
+                for x in 0..ARROW {
+                    let alpha = shape.rgba[usize::try_from((y * ARROW + x) * 4 + 3).unwrap()];
+                    let wanted = if in_arrow(x, y) { 0xFF } else { 0 };
+                    assert_eq!(alpha, wanted, "{kind:?}: alpha at ({x}, {y})");
+                }
+            }
+        }
+    })
+    .await;
+}

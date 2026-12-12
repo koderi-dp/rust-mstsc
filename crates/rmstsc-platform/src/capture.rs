@@ -76,6 +76,43 @@ pub struct PointerPosition {
     pub visible: bool,
 }
 
+/// Whether the system draws the pointer, as the system itself says (on Windows `GetCursorInfo`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorVisibility {
+    /// The system shows the pointer.
+    Showing,
+    /// The system does not draw the pointer because it takes the input to come from touch or a
+    /// pen, or from no pointing device at all: no program asked for it to be hidden.
+    Suppressed,
+    /// The pointer is hidden: a program hid it, or the system has no mouse and hides it from the
+    /// start.
+    Hidden,
+}
+
+/// What the system says about its pointer, beyond the capture's "visible or not": enough to tell
+/// a pointer that a program hid on purpose from one the system merely does not draw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CursorState {
+    pub visibility: CursorVisibility,
+    /// The pointer has a shape (a program may set none, which hides it as well).
+    pub has_shape: bool,
+    /// The system counts a mouse as installed.
+    pub mouse_present: bool,
+}
+
+/// What the system says about its pointer now; `None` where it cannot be told (no interactive
+/// desktop, or an OS without the question).
+pub fn cursor_state() -> Option<CursorState> {
+    #[cfg(windows)]
+    {
+        crate::windows::capture::cursor_state()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 /// How a pointer shape's pixels are stored (on Windows `DXGI_OUTDUPL_POINTER_SHAPE_TYPE`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PointerShapeKind {
