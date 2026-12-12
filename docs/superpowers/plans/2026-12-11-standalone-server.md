@@ -1,7 +1,7 @@
 # Standalone Server Implementation Plan (plan 5)
 
-> **Status: accepted (2026-12-11); tasks 1 to 6 implemented on `feat/standalone-server`, not
-> merged; task 7's documentation written 2026-12-12, its hand checks open.** The decisions at the
+> **Status: accepted (2026-12-11); tasks 1 to 7 implemented and merged into `master` on
+> 2026-12-12 (pull request 9); some of task 7's hand checks are open (`docs/verification.md`).** The decisions at the
 > end were made by the user on 2026-12-11.
 
 **Goal:** A Windows program, `rmstsc-server`, that shares the desktop of the session it runs in

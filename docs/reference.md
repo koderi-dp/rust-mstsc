@@ -96,7 +96,7 @@ Certificates in the window: when the server's certificate is not trusted by the 
 
 ## Server
 
-`rmstsc-server` (plan 5, `docs/superpowers/plans/2026-12-11-standalone-server.md`; on the branch `feat/standalone-server`, not yet merged) shares the desktop of the Windows session it runs in over RDP. Our client and mstsc connect to it, see the primary display, type and click, share the clipboard and hear the machine's sound. It is Windows only: its core names no OS types and reaches capture, input, the account check, display power, the encoder, clipboard and sound through interfaces that only `rmstsc-platform` implements, for Windows. On other systems it builds and its tests run, but it cannot share a screen.
+`rmstsc-server` (plan 5, `docs/superpowers/plans/2026-12-11-standalone-server.md`) shares the desktop of the Windows session it runs in over RDP. Our client and mstsc connect to it, see the primary display, type and click, share the clipboard and hear the machine's sound. It is Windows only: its core names no OS types and reaches capture, input, the account check, display power, the encoder, clipboard and sound through interfaces that only `rmstsc-platform` implements, for Windows. On other systems it builds and its tests run, but it cannot share a screen.
 
 What it is not: it does not replace Windows' own Remote Desktop service (that is plan 6). It is an ordinary program inside a logged-on session, so:
 

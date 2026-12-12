@@ -32,7 +32,7 @@ When the server's certificate is not trusted (self-signed, for example), the win
 asks; the headless client needs `--cert-sha256 <fingerprint>` and logs the fingerprint when it
 rejects the certificate.
 
-A server, `rmstsc-server`, is in progress (not merged yet): run inside a logged-on Windows
+A server, `rmstsc-server`, is included (Windows only): run inside a logged-on Windows
 session, it shares that desktop with our client or mstsc, as H.264 encoded on the GPU. See the
 [reference](docs/reference.md#server) for what it can and cannot do.
 

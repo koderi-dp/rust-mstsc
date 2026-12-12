@@ -213,8 +213,8 @@ frames per second with GPU decode over UDP; one of four default runs ended by th
 
 ## Plan 5: standalone server on Windows (2026-12-11 and 2026-12-12)
 
-Branch `feat/standalone-server` (tasks 1 to 6, last commit `01b9473`), not merged; IronRDP from
-the fork at `658bf387`. Server: `rmstsc-server` on `nuck10` (inventory below), started in the
+Merged into `master` on 2026-12-12 (pull request 9, merge commit `9249eb1`); IronRDP from
+the fork at `4af131df` (the first tables below were measured at `658bf387`). Server: `rmstsc-server` on `nuck10` (inventory below), started in the
 desktop session; client: the Snapdragon laptop. Details and the tables behind these rows are in
 `docs/superpowers/plans/2026-12-11-standalone-server.md`.
 
@@ -251,25 +251,42 @@ hardware encoder work but screen capture does not):
 | Thin coloured text through AVC420 at QP 16 | Black strokes 0.7 to 0.8 mean channel error, red, green and blue strokes 28 to 32: AVC444 would fix it (estimated 2 x 9 ms on Intel, 2 x 8 ms on Qualcomm at 2560 x 1600); not implemented |
 | Sound loopback on the laptop (silence playing) | First frame of a packet 10.1 ms old when read (median; 95th percentile 10.3 ms, longest 165 ms in the first packets); the server's pipeline adds well under 1 ms |
 
+Checked by hand on 2026-12-12 through `rmstsc-gui` on the laptop (release, ARM64), server on
+`nuck10` in the console session of `test`, Intel Quick Sync with GPU input, graphics over UDP:
+
+| Check | Result |
+|---|---|
+| Pointer during and after a window drag | Stays shown. The capture reported no pointer for 542 ms while Windows reported it showing; before `bc903b7` that hid the client's pointer |
+| Frame rate, text scrolling in a console window | 60 frames in every second for 13 s; about 5 kB a frame, decode 0.3 ms (GPU) |
+| Frame rate, a full screen of moving text | 60 frames a second; about 64 kB a frame (about 30 Mbit/s), decode 0.3 ms |
+| Info panel | Codec `H.264 (AVC420)`, Decode and Composition `GPU`, Transport `TCP + UDP (traffic rows: TCP only)`, Resolution `2560 × 1600 (the server's size)`, Round trip, UDP `8.5 ms (lowest 3.0 ms, 11 samples)`, Round trip, TCP `3.2 ms lowest (smoothed 49 ms)` |
+| Sound | A sound played on `nuck10` started playback on the laptop; the delay was not judged |
+| Resolution change on `nuck10`, 2560 x 1600 to 1920 x 1200 and back | The server captured again after 1.1 s and 0.2 s and frames kept arriving; the picture was not looked at |
+| File from `nuck10` to the laptop, 4 MB, pasted in Explorer | SHA-256 identical; no file name in the client's log |
+| Maximise | Goes to full screen |
+
+CI (GitHub Actions, pull request 9, commit `b06dffa`): Linux x64, Windows x64 and Windows ARM64
+pass. The runners have no GPU video device: the GPU encoder tests print SKIPPED there. On Linux
+the server's H.264 end-to-end tests do not exist (our client decodes H.264 only on Windows), and a
+client that stops reading is ended by the OS (`TCP_USER_TIMEOUT` also covers a closed window)
+before the server's stall watch; which of the two ended it in CI was not read from a log.
+
 Still to check by hand (all against `nuck10`, server in its desktop session):
 
-- H.264 end to end with `rmstsc-gui`: frames per second while scrolling and dragging a window,
-  the encoder line in the server's log (Intel Quick Sync, GPU input), H.264 in the info panel,
-  text sharp after motion, coloured text, the round trip; `--no-gpu-encode` and `--no-h264` for
-  comparison. mstsc with H.264. The test `the_captured_screen_is_encoded_from_the_gpu` in a
-  desktop session (skipped on 2026-12-12: the laptop's lock screen was in front).
-- The real clipboard: `--no-clipboard` (copies on the laptop during a session and files both
-  ways pass, scripted; see below).
+- Text sharp after motion and coloured text, by eye; `--no-gpu-encode` and `--no-h264` for
+  comparison; mstsc with H.264.
 - Sound: delay against a video's picture by ear, switching or unplugging the output device while
-  it plays; `--no-sound`; the start-up lines.
-- Transport: UDP in use (the info panel's Transport row reads `TCP + UDP`, no "continuing
-  TCP-only" warning, small TCP traffic rows while a video plays); the laptop's network pulled for 10 s and for 75 s (resumes without a password prompt);
-  the time the server takes to notice a really dead link; the client process killed (the session
-  ends at once); `--no-udp`; the firewall's UDP rule missing.
-- Display: a resolution change and a rotation on `nuck10` during a session; the lock screen, a
-  UAC prompt, more than one monitor.
-- Rate control on a congested real link (unit tests only so far; since 2026-12-12 it gets the
-  round trip, see below), and the round trip the server measures against `nuck10`.
+  it plays; `--no-sound`.
+- Transport: the laptop's network pulled for 10 s and for 75 s (resumes without a password
+  prompt); the time the server takes to notice a really dead link; the client process killed;
+  `--no-udp`; the firewall's UDP rule missing.
+- Display: a rotation on `nuck10` during a session; the lock screen, a UAC prompt, more than one
+  monitor.
+- The clipboard: `--no-clipboard`; a copy and paste by hand.
+- Rate control on a congested real link (unit tests only so far). With the graphics on UDP it has
+  no bandwidth figure: a full screen of moving text went out at about 30 Mbit/s.
+- One "client write stalled" warning on the server during a 4 MB file copy over TCP: not looked
+  into.
 
 Fixes of 2026-12-12 (rate control's round trip, the input test, the Transport row), laptop,
 built against the local fork clone at `a1deb0e1` through a temporary `[patch]` section:

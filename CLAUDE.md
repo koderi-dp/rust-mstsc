@@ -192,12 +192,16 @@ GPU decode and a 3 to 5 ms round trip against the test host (`nuck10`, a
 physical x64 machine with Intel Iris Xe that runs Windows' own RDP host).
 
 Plan 5 (standalone server,
-`docs/superpowers/plans/2026-12-11-standalone-server.md`): tasks 1 to 6 are
-implemented on `feat/standalone-server`, not merged. The server runs on
-`nuck10`, the client on the laptop. Done by hand: our client and mstsc see
-the real screen, input works, start with the display asleep. Still to check
-by hand: H.264 end to end (frames per second, sharp and coloured text,
-mstsc with H.264), `--no-gpu-encode`, the real clipboard and files, sound
-delay and device switch, UDP in use, network drops of 10 s and 75 s, a killed
-client, resolution change and rotation, the missing UDP firewall rule, lock
-screen and UAC.
+`docs/superpowers/plans/2026-12-11-standalone-server.md`) is merged into
+`master` (2026-12-12). The server runs on `nuck10` in the console session of
+the account `test`, the client on the laptop. Verified by hand
+(`docs/verification.md`): our client and mstsc see the real screen, input,
+start with the display asleep, 60 frames per second with H.264 from Intel
+Quick Sync over UDP (scrolling text and a full screen of moving text), the
+pointer during window drags, the info panel's rows, sound playback, clipboard
+text, images and files both ways, a resolution change. Still to check by
+hand: sound delay and device switch, network drops of 10 s and 75 s, a killed
+client, rotation, the missing UDP firewall rule, lock screen and UAC, more
+than one monitor, mstsc with H.264, `--no-gpu-encode`, rate control on a
+congested link. Open: AVC444 (coloured thin text), no bandwidth figure for
+rate control while graphics go over UDP, a Linux implementation.
