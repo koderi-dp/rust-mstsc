@@ -120,10 +120,5 @@ fn main() -> anyhow::Result<()> {
 /// The account this program runs as, for the start message only (the logon check compares
 /// security identifiers, not names).
 fn current_account() -> String {
-    let user = std::env::var("USERNAME").unwrap_or_default();
-    match std::env::var("USERDOMAIN") {
-        Ok(domain) if !domain.is_empty() && !user.is_empty() => format!("{domain}\\{user}"),
-        _ if !user.is_empty() => user,
-        _ => "(unknown)".to_owned(),
-    }
+    rmstsc_platform::logon::current_account_name().unwrap_or_else(|| "(unknown)".to_owned())
 }

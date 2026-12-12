@@ -6,6 +6,10 @@
 //! can stand in for the screen.
 //!
 //! [`Server`] is not `Send` (IronRDP's server is not): run it on a current-thread runtime.
+//!
+//! The core names no OS: the screen ([`ScreenAccess`]), the input ([`InputSink`]) and the account
+//! check (`auth::SessionLogon`) are interfaces, implemented through `rmstsc-platform`, which holds
+//! every OS-specific part (Windows only so far).
 
 pub mod address;
 mod auth;
@@ -34,7 +38,9 @@ pub use address::AddressPolicy;
 pub use auth::Authentication;
 pub use certificate::{default_data_dir, format_sha256};
 pub use ironrdp_server::Credentials;
+pub use input::InputSink;
 pub use rmstsc_platform::capture::{CaptureError, FrameInfo, OutputInfo, Rect, Refusal, primary_output as primary_display};
+pub use rmstsc_platform::inject::{Button, Held, Input, ScreenMap};
 pub use rmstsc_platform::power::DisplayState;
 pub use screen::{ScreenAccess, ScreenSource, SourceEvent};
 pub use stats::ServerStats;
@@ -73,6 +79,17 @@ impl PartialEq for InjectedScreen {
 
 impl Eq for InjectedScreen {}
 
+/// A caller's [`InputSink`] that takes the client's input in place of this machine's (tests: a
+/// fake that records it), whatever the display.
+#[derive(Clone)]
+pub struct InjectedInput(pub Arc<Mutex<dyn InputSink>>);
+
+impl std::fmt::Debug for InjectedInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("InjectedInput(..)")
+    }
+}
+
 /// Everything the server is started with.
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
@@ -88,6 +105,8 @@ pub struct ServerConfig {
     /// With [`DisplaySource::Screen`]: put the client's keys and mouse into this machine's input.
     /// Off, input is only counted (for tests).
     pub inject_input: bool,
+    /// Put the client's input here instead (tests); `inject_input` then does not matter for input.
+    pub injected_input: Option<InjectedInput>,
     /// How repeated failed logons from one address are slowed down.
     pub throttle: ThrottlePolicy,
     /// Offer the graphics pipeline and send the screen as H.264 to clients that take it. Off,
@@ -96,8 +115,8 @@ pub struct ServerConfig {
 }
 
 impl ServerConfig {
-    /// Both wildcard addresses (IPv4 and IPv6) on `port`, private networks only, Windows accounts
-    /// restricted to the current user, the screen with input injected.
+    /// Both wildcard addresses (IPv4 and IPv6) on `port`, private networks only, the OS's accounts
+    /// restricted to the session's user, the screen with input injected.
     pub fn new(port: u16, data_dir: PathBuf) -> Self {
         Self {
             listen: vec![
@@ -106,9 +125,10 @@ impl ServerConfig {
             ],
             address_policy: AddressPolicy::PrivateNetworks,
             data_dir,
-            authentication: Authentication::WindowsCurrentUser,
+            authentication: Authentication::SessionUser,
             display: DisplaySource::Screen,
             inject_input: true,
+            injected_input: None,
             throttle: ThrottlePolicy::default(),
             h264: true,
         }
@@ -172,8 +192,8 @@ impl Server {
     /// wildcard pair, an IPv6 listener that cannot be bound (no IPv6 on the machine) is skipped
     /// with a warning; any other bind failure is an error.
     pub async fn bind(config: ServerConfig) -> anyhow::Result<Self> {
-        if matches!(config.authentication, Authentication::WindowsCurrentUser) && !cfg!(windows) {
-            anyhow::bail!("checking Windows accounts is possible on Windows only; this server cannot run here");
+        if matches!(config.authentication, Authentication::SessionUser) && !rmstsc_platform::logon::is_supported() {
+            anyhow::bail!("checking the session user's password is not supported on this operating system; this server cannot run here");
         }
         anyhow::ensure!(!config.listen.is_empty(), "no address to listen on");
 
@@ -222,21 +242,20 @@ impl Server {
         let logon_id = getrandom::u32().map_err(|e| anyhow::anyhow!("no random numbers for the reconnect cookie: {e}"))?;
 
         let validator: Arc<dyn ironrdp_server::CredentialValidator> = match &config.authentication {
-            Authentication::WindowsCurrentUser => Arc::new(auth::CurrentUserValidator),
+            Authentication::SessionUser => Arc::new(auth::SessionUserValidator),
             Authentication::FixedForTests { allowed_user, .. } => {
                 Arc::new(auth::FixedValidator { allowed_user: allowed_user.clone() })
             }
         };
 
         let echo = Arc::new(Mutex::new(input::PointerEcho::default()));
-        let injector = match &config.display {
-            DisplaySource::Screen if config.inject_input => {
-                let output = rmstsc_platform::capture::primary_output().context("cannot find the display")?;
-                let injector = rmstsc_platform::inject::Injector::new(rmstsc_platform::inject::ScreenMap::from_output(&output))
-                    .context("cannot inject input")?;
-                Some(Arc::new(Mutex::new(injector)))
+        let injector: Option<input::SharedInput> = match (&config.injected_input, &config.display, &screen) {
+            (Some(injected), _, _) => Some(injected.0.clone()),
+            (None, DisplaySource::Screen, Some(access)) if config.inject_input => {
+                let output = access.primary_output().context("cannot find the display")?;
+                Some(input::platform_input(&output).context("cannot inject input")?)
             }
-            DisplaySource::Screen | DisplaySource::TestPattern { .. } | DisplaySource::Injected(_) => None,
+            (None, DisplaySource::Screen | DisplaySource::TestPattern { .. } | DisplaySource::Injected(_), _) => None,
         };
         let gfx_events: Option<gfx::EventSlot> = config.h264.then(Default::default);
         let mut gfx_factory: Option<Box<dyn ironrdp_server::GfxServerFactory>> = None;
@@ -287,11 +306,12 @@ impl Server {
             .build();
 
         match &config.authentication {
-            Authentication::WindowsCurrentUser => {
-                #[cfg(windows)]
-                {
+            Authentication::SessionUser => {
+                // The OS checks the password inside CredSSP (Windows: Negotiate); checked above
+                // that there is a provider.
+                if let Some(backend) = rmstsc_platform::logon::credssp_backend() {
                     rdp.set_credentials(None);
-                    rdp.set_credssp_backend(ironrdp_server::CredsspBackend::Windows);
+                    rdp.set_credssp_backend(backend);
                 }
             }
             Authentication::FixedForTests { accounts, .. } => {

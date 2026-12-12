@@ -538,7 +538,7 @@ mod tests {
     #[ignore = "a measurement, not a check; run by hand in a release build"]
     fn encode_speed() {
         // The real screen where one can be captured, cut to size; desktop-like text otherwise.
-        let screen = rmstsc_platform::capture::Duplication::open().ok().and_then(|mut d| {
+        let screen = rmstsc_platform::capture::ScreenCapture::open().ok().and_then(|mut d| {
             let output = d.output().clone();
             let deadline = Instant::now() + Duration::from_secs(5);
             while !d.has_image() && Instant::now() < deadline {

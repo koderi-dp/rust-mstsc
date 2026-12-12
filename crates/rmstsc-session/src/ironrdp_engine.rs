@@ -174,8 +174,8 @@ pub struct Target {
     /// the setup succeeds, the dynamic channels the server moves (graphics) go over UDP from then on.
     pub udp: Option<UdpOffer>,
     /// Ask the server for H.264 by advertising the graphics capability sets mstsc advertises.
-    /// Off: IronRDP's default sets, to which a Windows host answers with ClearCodec and RemoteFX
-    /// Progressive.
+    /// Off: IronRDP's default sets with AVC disabled in each, to which a Windows host answers with
+    /// ClearCodec and RemoteFX Progressive and no server sends H.264.
     pub h264: bool,
     /// Where H.264 pictures are decoded; the CPU by default (at 2880 x 1800 GPU decode with
     /// read-back took 12.0 ms per frame, CPU decode 6.3 ms; measured 2026-12-10). Has an effect on
@@ -262,6 +262,44 @@ fn mstsc_graphics_capabilities() -> Vec<CapabilitySet> {
         CapabilitySet::V8_1 { flags: CapabilitiesV81Flags::SMALL_CACHE },
         CapabilitySet::V8 { flags: CapabilitiesV8Flags::SMALL_CACHE },
     ]
+}
+
+/// The graphics capability sets advertised with H.264 off: IronRDP's default sets with AVC turned
+/// off in each (`AVC_DISABLED` in 10.x, no `AVC420_ENABLED` in 8.1), and without 10.1, which has
+/// no flags to turn it off.
+///
+/// IronRDP's defaults alone are not enough: it keeps their AVC sets whenever an H.264 decoder is
+/// configured, which it always is on Windows, and MS-RDPEGFX lets a server send AVC420 for any
+/// 10.x set that does not say `AVC_DISABLED`. A Windows host sends H.264 only to a set with
+/// `AVC_THIN_CLIENT`, so it never did; `rmstsc-server` follows the specification and did.
+fn graphics_capabilities_without_avc() -> Vec<CapabilitySet> {
+    use ironrdp_client::config::CapabilitiesV107Flags;
+    ironrdp_client::config::default_capabilities()
+        .into_iter()
+        .filter_map(|set| {
+            Some(match set {
+                CapabilitySet::V8 { flags } => CapabilitySet::V8 { flags },
+                CapabilitySet::V8_1 { flags } => CapabilitySet::V8_1 { flags: flags - CapabilitiesV81Flags::AVC420_ENABLED },
+                CapabilitySet::V10 { flags } => CapabilitySet::V10 { flags: flags | CapabilitiesV10Flags::AVC_DISABLED },
+                CapabilitySet::V10_1 => return None,
+                CapabilitySet::V10_2 { flags } => CapabilitySet::V10_2 { flags: flags | CapabilitiesV10Flags::AVC_DISABLED },
+                CapabilitySet::V10_3 { flags } => CapabilitySet::V10_3 {
+                    flags: (flags - CapabilitiesV103Flags::AVC_THIN_CLIENT) | CapabilitiesV103Flags::AVC_DISABLED,
+                },
+                CapabilitySet::V10_4 { flags } => CapabilitySet::V10_4 { flags: no_avc_104(flags) },
+                CapabilitySet::V10_5 { flags } => CapabilitySet::V10_5 { flags: no_avc_104(flags) },
+                CapabilitySet::V10_6 { flags } => CapabilitySet::V10_6 { flags: no_avc_104(flags) },
+                CapabilitySet::V10_6Err { flags } => CapabilitySet::V10_6Err { flags: no_avc_104(flags) },
+                CapabilitySet::V10_7 { flags } => CapabilitySet::V10_7 {
+                    flags: (flags - CapabilitiesV107Flags::AVC_THIN_CLIENT) | CapabilitiesV107Flags::AVC_DISABLED,
+                },
+            })
+        })
+        .collect()
+}
+
+fn no_avc_104(flags: CapabilitiesV104Flags) -> CapabilitiesV104Flags {
+    (flags - CapabilitiesV104Flags::AVC_THIN_CLIENT) | CapabilitiesV104Flags::AVC_DISABLED
 }
 
 pub struct IronRdpEngine {
@@ -364,9 +402,11 @@ impl IronRdpEngine {
         if let Some(version) = udp_version {
             builder = builder.with_udp_offer_version(version);
         }
-        if target.h264 {
-            builder = builder.with_graphics_capabilities(Some(mstsc_graphics_capabilities()));
-        }
+        builder = builder.with_graphics_capabilities(Some(if target.h264 {
+            mstsc_graphics_capabilities()
+        } else {
+            graphics_capabilities_without_avc()
+        }));
         // On the GPU, Media Foundation falls back to the CPU by itself when the GPU cannot decode.
         // A decoder is made for each connection; with a sink factory that follows the window's
         // display, its settings are those of the display when the connection starts.
@@ -1109,7 +1149,21 @@ mod tests {
             CapabilitiesV103Flags as V103, CapabilitiesV104Flags as V104, CapabilitySet as Set,
         };
         let off = IronRdpEngine::new(&secure_target()).unwrap();
-        assert_eq!(off.config.channels().egfx_capabilities, None, "off: IronRDP's default sets");
+        // Off: IronRDP's default sets with AVC turned off in each, so that no server sends H.264
+        // (a server may send AVC420 for any 10.x set without AVC_DISABLED, whatever else it says).
+        // 10.1 has no flags to turn it off and is left out. Raw bits: 0x02 small cache, 0x20 AVC
+        // disabled (0x10 in 8.1 is AVC420 enabled, so it is not set).
+        assert_eq!(off.config.channels().egfx_capabilities, Some(vec![
+            Set::V10_7 { flags: ironrdp_client::config::CapabilitiesV107Flags::from_bits_retain(0x22) },
+            Set::V10_6 { flags: V104::from_bits_retain(0x22) },
+            Set::V10_5 { flags: V104::from_bits_retain(0x22) },
+            Set::V10_4 { flags: V104::from_bits_retain(0x22) },
+            Set::V10_3 { flags: V103::from_bits_retain(0x20) },
+            Set::V10_2 { flags: V10::from_bits_retain(0x22) },
+            Set::V10 { flags: V10::from_bits_retain(0x22) },
+            Set::V8_1 { flags: V81::from_bits_retain(0x02) },
+            Set::V8 { flags: V8::from_bits_retain(0x02) },
+        ]));
         let mut t = secure_target();
         t.h264 = true;
         let on = IronRdpEngine::new(&t).unwrap();

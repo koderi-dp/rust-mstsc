@@ -5,9 +5,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ironrdp_server::{ConnectionHandler, ConnectionInfo, PostConnectionAction, ServerError};
-use rmstsc_platform::inject::Injector;
 use tracing::info;
 
+use crate::input::SharedInput;
 use crate::stats::ServerStats;
 use crate::throttle::LogonThrottle;
 
@@ -15,7 +15,7 @@ pub(crate) struct Hooks {
     pub throttle: Arc<Mutex<LogonThrottle>>,
     pub stats: Arc<ServerStats>,
     /// Keys and buttons a client held are released when it goes or another takes its place.
-    pub injector: Option<Arc<Mutex<Injector>>>,
+    pub injector: Option<SharedInput>,
 }
 
 impl ConnectionHandler for Hooks {

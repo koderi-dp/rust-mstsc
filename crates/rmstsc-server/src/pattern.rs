@@ -149,7 +149,7 @@ impl RdpServerDisplayUpdates for PatternUpdates {
 
 /// The pattern in place of the screen: what the capture thread gets from it is what it would get
 /// from the display. Frames follow the clock, so a frame taken late is the newest picture and its
-/// changed areas add up everything since the last one, as with Desktop Duplication.
+/// changed areas add up everything since the last one, as with the OS's screen capture.
 pub struct PatternScreen {
     width: u16,
     height: u16,

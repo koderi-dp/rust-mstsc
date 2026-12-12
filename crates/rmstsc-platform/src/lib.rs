@@ -169,3 +169,17 @@ pub fn lock_keys() -> LockKeyState {
         fallback::lock_keys()
     }
 }
+
+/// The directory for a program's data that belongs to the user and this machine, when the
+/// environment names an absolute one: `%LOCALAPPDATA%` on Windows; elsewhere `$XDG_DATA_HOME`,
+/// or `~/.local/share`.
+pub fn local_data_dir() -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    #[cfg(windows)]
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    #[cfg(not(windows))]
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local").join("share")));
+    base.filter(|b| b.is_absolute())
+}

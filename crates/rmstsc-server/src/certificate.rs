@@ -30,17 +30,10 @@ pub fn format_sha256(digest: &[u8; 32]) -> String {
 }
 
 /// The data directory a user's server keeps its certificate in, when none is given:
-/// `%LOCALAPPDATA%\rmstsc-server` on Windows, `$XDG_DATA_HOME/rmstsc-server` or
-/// `~/.local/share/rmstsc-server` elsewhere.
+/// `rmstsc-server` in the user's local data directory ([`rmstsc_platform::local_data_dir`]:
+/// `%LOCALAPPDATA%` on Windows).
 pub fn default_data_dir() -> Option<PathBuf> {
-    let base = if cfg!(windows) {
-        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
-    } else {
-        std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local").join("share")))
-    };
-    base.filter(|b| b.is_absolute()).map(|b| b.join("rmstsc-server"))
+    rmstsc_platform::local_data_dir().map(|b| b.join("rmstsc-server"))
 }
 
 /// Reads the certificate kept in `dir`, or makes one there if there is none (or only half of one).

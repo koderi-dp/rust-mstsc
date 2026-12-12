@@ -5155,6 +5155,7 @@ name = "rmstsc-platform"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ironrdp-acceptor",
  "ironrdp-cliprdr",
  "ironrdp-cliprdr-native",
  "keyring",
@@ -5196,6 +5197,7 @@ dependencies = [
  "getrandom 0.3.4",
  "ironrdp-dvc",
  "ironrdp-egfx",
+ "ironrdp-input",
  "ironrdp-pdu",
  "ironrdp-server",
  "ironrdp-svc",

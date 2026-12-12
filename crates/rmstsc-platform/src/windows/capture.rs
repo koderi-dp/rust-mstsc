@@ -53,18 +53,18 @@ fn os(what: &'static str, error: &windows::core::Error) -> CaptureError {
 fn classify(what: &'static str, error: &windows::core::Error) -> CaptureError {
     let code = error.code();
     if code == E_ACCESSDENIED {
-        CaptureError::AccessDenied(Refusal {
+        CaptureError::Refused(Refusal {
             display_off: crate::windows::power::display_state().map(|s| s == DisplayState::Off),
             secure_desktop: secure_desktop_in_front(),
         })
     } else if code == DXGI_ERROR_ACCESS_LOST {
-        CaptureError::AccessLost
+        CaptureError::Lost
     } else if code == DXGI_ERROR_UNSUPPORTED {
-        CaptureError::Unsupported
+        CaptureError::ModeNotCapturable
     } else if code == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE {
-        CaptureError::TooManyCaptures
+        CaptureError::Busy
     } else if code == DXGI_ERROR_SESSION_DISCONNECTED {
-        CaptureError::SessionDisconnected
+        CaptureError::SessionInactive
     } else {
         os(what, error)
     }
@@ -544,7 +544,7 @@ impl Duplication {
 
     pub fn copy_to_memory(&mut self, rects: &[Rect]) -> Result<Vec<Vec<u8>>, CaptureError> {
         let (width, height) = (self.output.width, self.output.height);
-        let Some(live) = self.live.as_mut() else { return Err(CaptureError::AccessLost) };
+        let Some(live) = self.live.as_mut() else { return Err(CaptureError::Lost) };
         if !live.has_image {
             // Not a fault: no frame has brought a picture yet. The duplication stays.
             return Err(CaptureError::Os { what: "copy_to_memory", code: 0, message: "no picture captured yet".into() });
@@ -552,7 +552,7 @@ impl Duplication {
         match live.copy_to_memory(rects, width, height) {
             Ok(out) => Ok(out),
             Err(error) => {
-                if matches!(error, CaptureError::AccessLost | CaptureError::Os { .. }) {
+                if matches!(error, CaptureError::Lost | CaptureError::Os { .. }) {
                     // A removed device or lost duplication: start again at the next frame.
                     self.live = None;
                     self.retry_at = Instant::now();
@@ -578,12 +578,12 @@ mod tests {
     }
 
     /// Opens the real duplication, or says why this machine cannot (the test is then skipped).
-    fn open_or_skip() -> Option<capture::Duplication> {
-        match capture::Duplication::open() {
+    fn open_or_skip() -> Option<capture::ScreenCapture> {
+        match capture::ScreenCapture::open() {
             Ok(duplication) => Some(duplication),
             // No display, session 0 (SSH, a service), a disconnected session or a mode that cannot
             // be duplicated; or the lock screen showing while the tests run.
-            Err(error) if error.is_unavailable_here() || matches!(error, CaptureError::AccessDenied(_)) => {
+            Err(error) if error.is_unavailable_here() || matches!(error, CaptureError::Refused(_)) => {
                 eprintln!("SKIPPED: screen capture is not available here: {error}");
                 None
             }
@@ -636,7 +636,7 @@ mod tests {
                     let info = frame.info();
                     let mut desc = D3D11_TEXTURE2D_DESC::default();
                     // SAFETY: valid texture of a held frame.
-                    unsafe { frame.texture().GetDesc(&mut desc) };
+                    unsafe { frame.gpu().d3d11_texture().GetDesc(&mut desc) };
                     assert_eq!((desc.Width, desc.Height), (output.width, output.height), "the frame has the display's size");
                     println!(
                         "frame {frames}: acquired in {:?}, desktop updated {}, {} dirty, {} moved, pointer position {:?}, shape {:?}",
@@ -688,7 +688,7 @@ mod tests {
         let _serial = serial();
         let Some(first) = open_or_skip() else { return };
         // A process may duplicate a display only once; the server stops the old capture first.
-        let second = capture::Duplication::open();
+        let second = capture::ScreenCapture::open();
         assert!(second.is_err(), "Windows allowed a second duplication of the same display");
         drop(second);
         drop(first);

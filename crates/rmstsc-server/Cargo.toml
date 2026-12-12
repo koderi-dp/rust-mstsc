@@ -6,8 +6,8 @@ license.workspace = true
 description = "Standalone RDP server that shares the desktop of the session it runs in (plan 5)."
 
 [dependencies]
-# Checks a Windows account's password and compares it with the account the server runs as.
-rmstsc-platform = { path = "../rmstsc-platform" }
+# Every OS-specific part: screen capture, input, the account check, display power.
+rmstsc-platform = { path = "../rmstsc-platform", features = ["credssp"] }
 # Geometry types in the display trait.
 ironrdp-pdu.workspace = true
 # Without its default `qoi`/`qoiz` features, like the session crate's test server: Cargo feature
@@ -51,6 +51,8 @@ rmstsc-resilience = { path = "../rmstsc-resilience" }
 rmstsc-chaos = { path = "../rmstsc-chaos" }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-util.workspace = true
+# The client's input, as the window sends it, in the input test.
+ironrdp-input.workspace = true
 
 [lints]
 workspace = true

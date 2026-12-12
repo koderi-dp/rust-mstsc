@@ -70,6 +70,19 @@ Other facts that shape the plan:
   through interfaces, implemented for Windows in `rmstsc-platform` (the encoder in the fork's
   native crate), so that a Linux server (PipeWire and the portals, PAM, VA-API or Vulkan Video) is
   a set of new implementations. Only Windows is implemented and tested in this plan.
+  - Cleanup done 2026-12-12: the server reaches the screen through `ScreenAccess` and the
+    platform's `ScreenCapture` (no DXGI names), input through `InputSink` (the platform's
+    `Injector`, or a fake via `ServerConfig::injected_input`), and the account check through
+    `SessionLogon` (`Authentication::SessionUser`); the CredSSP provider, `LogonUserW`, the
+    account's name and the data directory come from `rmstsc_platform` (`logon`,
+    `local_data_dir`). A captured frame's picture is a neutral `GpuFrame` whose Direct3D 11
+    texture only a Windows-only accessor reaches, and `CaptureError`'s cases read as conditions
+    (`Refused`, `Lost`, `ModeNotCapturable`, `Busy`, `SessionInactive`), Windows causes as detail.
+    Still Windows-shaped: the neutral types carry what DXGI gives (`OutputInfo`'s virtual-desktop
+    rectangle, `PointerShapeKind`'s three DXGI formats, `Refusal`'s secure desktop), the messages
+    of `Refused` and `Lost` name Windows and duplication, `ScreenAccess::open()` assumes capture
+    starts without a consent step (see "Later"), `Os { code }` is an HRESULT on Windows, and one
+    validator test is `cfg(windows)` because only Windows can check a password.
 
 ## Task 1: A server our client can connect to (no capture yet)
 
@@ -156,6 +169,12 @@ The purpose is to get the pipeline glue right with an encoder that already exist
   frames per second on the CPU without assembly, against the goal of 60: task 4.
 - [ ] Hand check with `rmstsc-gui` against `nuck10`: H.264 in the info panel, text sharp after
   motion. Also mstsc, which now gets H.264 too (it takes AVC420), and the server's `--no-h264`.
+- Fixed 2026-12-12: our client with `--no-h264` still got H.264 from this server. It advertised
+  IronRDP's default capability sets, which IronRDP keeps whenever a decoder is configured (always
+  on Windows); none of them says AVC is disabled, so the server rightly took AVC420 (a Windows host
+  sends H.264 only to `AVC_THIN_CLIENT` sets, so it never did). The client now advertises those
+  sets with `AVC_DISABLED` (10.1 left out, no AVC420 in 8.1); end-to-end test
+  `a_client_that_does_not_ask_for_h264_gets_bitmaps`.
 
 ## Task 4: Hardware encode without copying the frame
 
@@ -176,10 +195,11 @@ The purpose is to get the pipeline glue right with an encoder that already exist
   sent AVC444 to our client in every measurement of plan 3.
 - [ ] Measured with the server in the test VM: encode time per frame, frames per second end to end with
   `rmstsc-gui` as the client, compared with the Windows host's numbers in `verification.md`.
-- [ ] The GPU frame handle is an OS-specific type inside a neutral wrapper (a D3D11 texture on
+- [x] The GPU frame handle is an OS-specific type inside a neutral wrapper (a D3D11 texture on
   Windows; a DMA-BUF would be the Linux one), so the pipeline code above capture and encode never
   names Direct3D. The capture error type keeps OS-neutral cases; Windows-only causes are detail
-  inside them.
+  inside them. (Done 2026-12-12 ahead of the encoder: `capture::GpuFrame` from `Frame::gpu()`,
+  its texture through the Windows-only `GpuFrame::d3d11_texture()`; see "Global constraints".)
 
 ## Task 5: Clipboard and sound
 

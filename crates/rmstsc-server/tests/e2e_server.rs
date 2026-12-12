@@ -12,10 +12,11 @@ use std::time::{Duration, Instant};
 use rmstsc_chaos::ChaosProxy;
 use rmstsc_resilience::{Backoff, Limits, ReconnectController, StopReason};
 use rmstsc_server::{
-    AddressPolicy, Authentication, CaptureError, Credentials, DisplaySource, DisplayState, FrameInfo, InjectedScreen, OutputInfo,
-    Rect, Refusal, ScreenAccess, ScreenSource, Server, ServerConfig, ServerStats, SourceEvent, ThrottlePolicy, pattern,
+    AddressPolicy, Authentication, Button, CaptureError, Credentials, DisplaySource, DisplayState, FrameInfo, Held as HeldInput, InjectedInput,
+    InjectedScreen, Input, InputSink, OutputInfo, Rect, Refusal, ScreenAccess, ScreenMap, ScreenSource, Server, ServerConfig,
+    ServerStats, SourceEvent, ThrottlePolicy, pattern,
 };
-use rmstsc_session::{IronRdpEngine, Secret, SessionEvent, SharedFramebuffer, Supervisor, Target};
+use rmstsc_session::{IronRdpEngine, InputHandle, Secret, SessionEvent, SessionInput, SharedFramebuffer, Supervisor, Target, input_channel};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -458,7 +459,7 @@ impl ScreenAccess for FakeScreen {
             Ok(Box::new(FakeSource { delivered: false }))
         } else {
             self.refused_opens.fetch_add(1, Ordering::SeqCst);
-            Err(CaptureError::AccessDenied(Refusal { display_off: Some(true), secure_desktop: Some(false) }))
+            Err(CaptureError::Refused(Refusal { display_off: Some(true), secure_desktop: Some(false) }))
         }
     }
 
@@ -533,7 +534,7 @@ async fn a_screen_that_is_unavailable_at_start_is_shared_once_it_comes_back() {
         })
         .await;
         assert!(
-            matches!(server.screen_unavailable, Some(CaptureError::AccessDenied(_))),
+            matches!(server.screen_unavailable, Some(CaptureError::Refused(_))),
             "the server reports the screen as unavailable: {:?}",
             server.screen_unavailable
         );
@@ -699,6 +700,30 @@ async fn a_full_acknowledgement_window_stops_submissions_until_acknowledgements_
     .await;
 }
 
+/// A client that does not ask for H.264 (`--no-h264`) gets bitmaps from a server that offers it,
+/// even where the client has an H.264 decoder.
+#[tokio::test]
+async fn a_client_that_does_not_ask_for_h264_gets_bitmaps() {
+    limit(async {
+        // H.264 on (the default): the pattern goes through the capture thread, as the screen does.
+        let server = spawn_server(|_| {}).await;
+        let mut c = start_client(&target(server.addr, "user", "pass", server.sha256), Limits::default());
+        wait_for(&mut c.rx, |e| matches!(e, SessionEvent::Connected)).await;
+        let mut positions = Vec::new();
+        while positions.len() < 2 || positions.iter().all(|p| *p == positions[0]) {
+            wait_for(&mut c.rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+            if let Some(x) = bar_position(&c.framebuffer) {
+                positions.push(x);
+            }
+            assert!(positions.len() < 200, "the bar never moved: {positions:?}");
+        }
+        assert_eq!(ServerStats::get(&server.stats.h264_frames), 0, "no H.264 for a client that did not ask for it");
+        c.close.cancel();
+        assert_eq!(c.task.await.unwrap(), StopReason::UserClosed);
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn with_h264_off_the_server_sends_the_pattern_as_bitmaps() {
     limit(async {
@@ -716,6 +741,112 @@ async fn with_h264_off_the_server_sends_the_pattern_as_bitmaps() {
         assert_eq!(ServerStats::get(&server.stats.h264_frames), 0, "no H.264 without the pipeline");
         c.close.cancel();
         assert_eq!(c.task.await.unwrap(), StopReason::UserClosed);
+    })
+    .await;
+}
+
+/// Records what the server would put into this machine's input, and what that would hold down. No
+/// real input is sent anywhere (CLAUDE.md).
+#[derive(Default)]
+struct FakeInput {
+    sent: Vec<Input>,
+    held: HeldInput,
+}
+
+impl InputSink for FakeInput {
+    fn send(&mut self, input: Input) -> std::io::Result<()> {
+        self.held.note(&input);
+        self.sent.push(input);
+        Ok(())
+    }
+
+    fn holds_any(&self) -> bool {
+        !self.held.is_empty()
+    }
+
+    fn release_all(&mut self) -> std::io::Result<()> {
+        let releases = self.held.take_releases();
+        self.sent.extend(releases);
+        Ok(())
+    }
+
+    fn set_screen_map(&mut self, _map: ScreenMap) {}
+}
+
+/// Our client with an input channel, as the window drives it. Its events are drained once it is
+/// connected, so the supervisor never waits on them.
+async fn connect_with_input(target: &Target) -> (InputHandle, CancellationToken, tokio::task::JoinHandle<StopReason>) {
+    let engine = IronRdpEngine::new(target).unwrap();
+    let (input, source) = input_channel(64);
+    let supervisor = Supervisor::new(engine, ReconnectController::new(Backoff::default(), Limits::default())).with_input(source);
+    let (tx, mut rx) = mpsc::channel(256);
+    let close = CancellationToken::new();
+    let task = tokio::spawn(supervisor.run(tx, close.clone()));
+    wait_for(&mut rx, |e| matches!(e, SessionEvent::Connected)).await;
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    (input, close, task)
+}
+
+/// Whether `wanted` appears in `sent` in this order (other events may come between).
+fn in_order(sent: &[Input], wanted: &[Input]) -> bool {
+    let mut rest = sent.iter();
+    wanted.iter().all(|w| rest.any(|s| s == w))
+}
+
+#[tokio::test]
+async fn the_clients_input_reaches_the_machines_input_and_what_it_holds_is_let_go() {
+    use ironrdp_input::{Database, MouseButton, MousePosition, Operation, Scancode, WheelRotations};
+    limit(async {
+        let fake = Arc::new(std::sync::Mutex::new(FakeInput::default()));
+        let sink: Arc<std::sync::Mutex<dyn InputSink>> = fake.clone();
+        let server = spawn_server(move |c| c.injected_input = Some(InjectedInput(sink))).await;
+        let sent = || fake.lock().unwrap().sent.clone();
+        let holds = || fake.lock().unwrap().holds_any();
+
+        // The first client presses a key, types a character, moves, holds a button, turns the wheel.
+        let (input, close_first, first) = connect_with_input(&target(server.addr, "user", "pass", server.sha256)).await;
+        let mut db = Database::new();
+        for op in [
+            Operation::KeyPressed(Scancode::from_u8(false, 0x1E)),
+            Operation::UnicodeKeyPressed('\u{e9}'),
+            Operation::MouseMove(MousePosition { x: 10, y: 20 }),
+            Operation::MouseButtonPressed(MouseButton::Left),
+            Operation::WheelRotations(WheelRotations { is_vertical: true, rotation_units: 120 }),
+        ] {
+            assert!(input.send(SessionInput::FastPath(db.apply([op]))));
+        }
+        let expected = [
+            Input::Key { scancode: 0x1E, extended: false, down: true },
+            Input::Unicode { unit: 0xE9, down: true },
+            Input::MoveTo { x: 10, y: 20 },
+            Input::Button { button: Button::Left, down: true, at: Some((10, 20)) },
+            Input::Wheel { delta: 120, horizontal: false },
+        ];
+        eventually("the client's input arrives as the platform's input", || in_order(&sent(), &expected)).await;
+        assert!(holds(), "the key, the character and the button are held");
+
+        // A second client takes the session over: what the first one held is let go.
+        let before = sent().len();
+        let (input, close_second, second) = connect_with_input(&target(server.addr, "user", "pass", server.sha256)).await;
+        close_first.cancel();
+        let releases = [
+            Input::Button { button: Button::Left, down: false, at: None },
+            Input::Unicode { unit: 0xE9, down: false },
+            Input::Key { scancode: 0x1E, extended: false, down: false },
+        ];
+        eventually("the first client's keys and button are let go", || !holds() && in_order(&sent()[before..], &releases)).await;
+        drop(first.await);
+
+        // The second client holds a key and leaves: it is let go when its session ends.
+        let mut db = Database::new();
+        assert!(input.send(SessionInput::FastPath(db.apply([Operation::KeyPressed(Scancode::from_u8(true, 0x1D))]))));
+        eventually("the second client's key arrives", holds).await;
+        let before = sent().len();
+        close_second.cancel();
+        assert_eq!(second.await.unwrap(), StopReason::UserClosed);
+        let release = [Input::Key { scancode: 0x1D, extended: true, down: false }];
+        eventually("the key is let go when the session ends", || !holds() && in_order(&sent()[before..], &release)).await;
+        assert_eq!(ServerStats::get(&server.stats.sessions_started), 2);
     })
     .await;
 }

@@ -1,15 +1,17 @@
 //! The client's input: IronRDP's events turned into the platform's OS-neutral [`Input`] (pure),
-//! and the input handler that injects them. Nothing here logs what was typed or where the pointer
-//! went: no key codes, characters or coordinates.
+//! and the input handler that puts them into this machine through an [`InputSink`]. Nothing here
+//! logs what was typed or where the pointer went: no key codes, characters or coordinates.
 
 use std::collections::VecDeque;
+use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ironrdp_pdu::input::fast_path::SynchronizeFlags;
 use ironrdp_server::{KeyboardEvent, MouseButton, MouseEvent, RdpServerInputHandler};
 use rmstsc_platform::LockKeyState;
-use rmstsc_platform::inject::{Button, Injector, Input};
+use rmstsc_platform::capture::OutputInfo;
+use rmstsc_platform::inject::{Button, Injector, Input, ScreenMap};
 use tracing::{info, warn};
 
 use crate::stats::ServerStats;
@@ -70,6 +72,47 @@ pub fn mouse_input(event: MouseEvent) -> Vec<Input> {
     }
 }
 
+/// Where the client's input goes: this machine's input ([`Injector`], from the platform crate), or
+/// a fake in tests. It remembers what it holds down, so that it can let go of it.
+pub trait InputSink: Send + 'static {
+    /// Sends one event. A refused event (for example while a secure desktop shows) is an error;
+    /// what is held is then unchanged.
+    fn send(&mut self, input: Input) -> io::Result<()>;
+    /// Whether any key or button is held down through this sink.
+    fn holds_any(&self) -> bool;
+    /// Lets go of every key and button held; everything is forgotten even if a release is refused
+    /// (the first error is returned).
+    fn release_all(&mut self) -> io::Result<()>;
+    /// The display moved or changed size.
+    fn set_screen_map(&mut self, map: ScreenMap);
+}
+
+impl InputSink for Injector {
+    fn send(&mut self, input: Input) -> io::Result<()> {
+        Injector::send(self, input)
+    }
+
+    fn holds_any(&self) -> bool {
+        !self.held().is_empty()
+    }
+
+    fn release_all(&mut self) -> io::Result<()> {
+        Injector::release_all(self)
+    }
+
+    fn set_screen_map(&mut self, map: ScreenMap) {
+        Injector::set_screen_map(self, map);
+    }
+}
+
+/// The sink shared by the input handler, the connection hooks and the capture thread.
+pub(crate) type SharedInput = Arc<Mutex<dyn InputSink>>;
+
+/// This machine's input, for the display `output`. Fails where input cannot be injected.
+pub(crate) fn platform_input(output: &OutputInfo) -> io::Result<SharedInput> {
+    Ok(Arc::new(Mutex::new(Injector::new(ScreenMap::from_output(output))?)))
+}
+
 /// Recent pointer positions the server injected, so that the pointer position the screen capture
 /// reports back for them is not sent to the client: the client's own pointer is already there,
 /// and an echo arriving a frame late would pull it back while it moves.
@@ -103,7 +146,7 @@ impl PointerEcho {
 /// Counts input and, with an injector, puts it into this machine's input.
 pub(crate) struct InputHandler {
     pub stats: Arc<ServerStats>,
-    pub injector: Option<Arc<Mutex<Injector>>>,
+    pub injector: Option<SharedInput>,
     pub echo: Arc<Mutex<PointerEcho>>,
     /// Whether the last injection failed, so a refusal is logged once, not per event.
     pub failing: bool,
@@ -158,10 +201,10 @@ impl RdpServerInputHandler for InputHandler {
 }
 
 /// Lets go of every key and button the client held, when it disconnects or is replaced.
-pub(crate) fn release_all(injector: Option<&Arc<Mutex<Injector>>>) {
+pub(crate) fn release_all(injector: Option<&SharedInput>) {
     let Some(injector) = injector else { return };
     let Ok(mut injector) = injector.lock() else { return };
-    if injector.held().is_empty() {
+    if !injector.holds_any() {
         return;
     }
     match injector.release_all() {

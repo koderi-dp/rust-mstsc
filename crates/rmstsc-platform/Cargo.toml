@@ -5,10 +5,17 @@ edition.workspace = true
 license.workspace = true
 description = "OS integration that needs unsafe code: the only crate in the workspace allowed to contain it."
 
+[features]
+# `logon::credssp_backend`, for `rmstsc-server`.
+credssp = ["dep:ironrdp-acceptor"]
+
 [dependencies]
 anyhow = "1"
 zeroize = "1"
 ironrdp-cliprdr.workspace = true
+# The standalone server's CredSSP provider choice (`logon`), with the `credssp` feature only: it
+# brings IronRDP's acceptor and its C dependencies, which the window and the CLI do not need.
+ironrdp-acceptor = { workspace = true, optional = true }
 # winit's key codes are the interface for captured system keys.
 winit.workspace = true
 # Shared GPU pictures are opened as wgpu textures (DirectX 12 on Windows).

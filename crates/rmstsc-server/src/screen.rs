@@ -30,14 +30,14 @@ use ironrdp_server::{
     BitmapUpdate, DesktopSize, DisplayContext, DisplayUpdate, PixelFormat, RdpServerDisplay, RdpServerDisplayUpdates,
     ServerResult,
 };
-use rmstsc_platform::capture::{CaptureError, CaptureEvent, Duplication, FrameInfo, OutputInfo, Rect};
-use rmstsc_platform::inject::{Injector, ScreenMap};
+use rmstsc_platform::capture::{CaptureError, CaptureEvent, FrameInfo, OutputInfo, Rect, ScreenCapture};
+use rmstsc_platform::inject::ScreenMap;
 use rmstsc_platform::power::DisplayState;
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
 use crate::gfx::{EventSlot, H264Stream};
-use crate::input::PointerEcho;
+use crate::input::{PointerEcho, SharedInput};
 use crate::pointer::PointerTracker;
 use crate::stats::ServerStats;
 
@@ -75,9 +75,9 @@ pub trait ScreenSource {
     fn copy_to_memory(&mut self, rects: &[Rect]) -> Result<Vec<Vec<u8>>, CaptureError>;
 }
 
-impl ScreenSource for Duplication {
+impl ScreenSource for ScreenCapture {
     fn output(&self) -> OutputInfo {
-        Duplication::output(self).clone()
+        ScreenCapture::output(self).clone()
     }
 
     fn next_event(&mut self, timeout: Duration) -> Result<SourceEvent, CaptureError> {
@@ -90,11 +90,11 @@ impl ScreenSource for Duplication {
     }
 
     fn has_image(&self) -> bool {
-        Duplication::has_image(self)
+        ScreenCapture::has_image(self)
     }
 
     fn copy_to_memory(&mut self, rects: &[Rect]) -> Result<Vec<Vec<u8>>, CaptureError> {
-        Duplication::copy_to_memory(self, rects)
+        ScreenCapture::copy_to_memory(self, rects)
     }
 }
 
@@ -112,7 +112,7 @@ pub trait ScreenAccess: Send + Sync + 'static {
     fn keep_display_on(&self) -> io::Result<Box<dyn Any>>;
 }
 
-/// The real screen: DXGI Desktop Duplication and the OS's display power.
+/// The real screen: the platform's capture of the primary display and the OS's display power.
 pub(crate) struct RealScreen {
     /// Whether the display may be woken by a mouse nudge: only when the server puts input into
     /// this machine at all (a server that only counts input, as in tests, sends none).
@@ -125,7 +125,7 @@ impl ScreenAccess for RealScreen {
     }
 
     fn open(&self) -> Result<Box<dyn ScreenSource>, CaptureError> {
-        Ok(Box::new(Duplication::open()?))
+        Ok(Box::new(ScreenCapture::open()?))
     }
 
     fn display_state(&self) -> Option<DisplayState> {
@@ -261,7 +261,7 @@ pub(crate) struct ScreenShared {
     pub access: Arc<dyn ScreenAccess>,
     pub redraw: AtomicBool,
     pub echo: Arc<Mutex<PointerEcho>>,
-    pub injector: Option<Arc<Mutex<Injector>>>,
+    pub injector: Option<SharedInput>,
     /// The display's size when last seen, for when it cannot be asked.
     pub last_size: Mutex<DesktopSize>,
     /// With H.264 on: where the server puts the event sender the frames go through.
@@ -298,8 +298,8 @@ impl ScreenDisplay {
         Self { shared, current: None }
     }
 
-    /// Stops the capture of an earlier session and waits for it: Windows lets a process duplicate
-    /// a display only once at a time.
+    /// Stops the capture of an earlier session and waits for it: a process may capture a display
+    /// only once at a time (Windows refuses a second duplication).
     async fn stop_capture(&mut self) {
         if let Some(capture) = self.current.take() {
             capture.stop.store(true, Ordering::Relaxed);
@@ -416,12 +416,12 @@ fn capture_loop(
     let mut last_error = None;
     // The screen may be unavailable when the session starts (the display asleep until the wake
     // takes effect, the lock screen): the session stays up and this keeps trying.
-    let mut duplication = loop {
+    let mut capture = loop {
         if tx.is_closed() {
             return;
         }
         match access.open() {
-            Ok(duplication) => break duplication,
+            Ok(capture) => break capture,
             Err(error) => {
                 if last_error.as_ref() != Some(&error) {
                     warn!(%error, "cannot capture the screen yet; trying again every second");
@@ -434,7 +434,7 @@ fn capture_loop(
             }
         }
     };
-    let mut output = duplication.output();
+    let mut output = capture.output();
     shared.display_found(&output);
     info!(display = %output.name, width = output.width, height = output.height, "capturing the screen");
     if desktop_size(&output) != session_size {
@@ -528,7 +528,7 @@ fn capture_loop(
         };
         let mut batch = Vec::new();
         let mut changed = Vec::new();
-        match duplication.next_event(wait) {
+        match capture.next_event(wait) {
             Ok(SourceEvent::NoChange) => {}
             Ok(SourceEvent::Frame(info)) => {
                 changed.extend(info.moves.iter().map(|m| m.destination));
@@ -564,7 +564,7 @@ fn capture_loop(
         if shared.redraw.swap(false, Ordering::Relaxed) {
             full_frame = true;
         }
-        let whole = full_frame && duplication.has_image();
+        let whole = full_frame && capture.has_image();
         let rects = if whole {
             full_frame = false;
             vec![Rect::new(0, 0, output.width, output.height)]
@@ -580,7 +580,7 @@ fn capture_loop(
                     .filter(|r| !r.is_empty())
                     .collect();
                 if !rects.is_empty() {
-                    match duplication.copy_to_memory(&rects) {
+                    match capture.copy_to_memory(&rects) {
                         Ok(data) => {
                             stream.write(&rects, data);
                             match stream.send_motion(&rects, whole) {
@@ -598,7 +598,7 @@ fn capture_loop(
                     }
                 }
             }
-            None if !rects.is_empty() => match duplication.copy_to_memory(&rects) {
+            None if !rects.is_empty() => match capture.copy_to_memory(&rects) {
                 Ok(data) => batch.extend(bitmaps(&rects, data)),
                 Err(error) => {
                     debug!(%error, "copying the picture failed; the whole picture follows");
@@ -621,10 +621,10 @@ mod tests {
     #[test]
     fn the_server_starts_unless_the_screen_cannot_come_back_by_itself() {
         assert_eq!(startup_decision(Ok(())), Ok(None));
-        let asleep = CaptureError::AccessDenied(rmstsc_platform::capture::Refusal::default());
+        let asleep = CaptureError::Refused(rmstsc_platform::capture::Refusal::default());
         assert_eq!(startup_decision(Err(asleep.clone())), Ok(Some(asleep)));
-        assert_eq!(startup_decision(Err(CaptureError::AccessLost)), Ok(Some(CaptureError::AccessLost)));
-        assert_eq!(startup_decision(Err(CaptureError::Unsupported)), Ok(Some(CaptureError::Unsupported)));
+        assert_eq!(startup_decision(Err(CaptureError::Lost)), Ok(Some(CaptureError::Lost)));
+        assert_eq!(startup_decision(Err(CaptureError::ModeNotCapturable)), Ok(Some(CaptureError::ModeNotCapturable)));
         assert_eq!(startup_decision(Err(CaptureError::NotInteractive)), Err(CaptureError::NotInteractive));
         assert_eq!(startup_decision(Err(CaptureError::NoDisplay)), Err(CaptureError::NoDisplay));
     }

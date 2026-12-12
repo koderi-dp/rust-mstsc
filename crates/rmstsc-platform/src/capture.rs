@@ -1,9 +1,11 @@
 //! Screen capture for the standalone server: the primary display, frame by frame, with what
 //! changed in each frame. Windows: DXGI Desktop Duplication. Every other OS: [`CaptureError::NotSupported`].
 //!
-//! Frames stay on the GPU. A [`Frame`] says which rectangles changed, which moved and where the
-//! pointer is; on Windows it also gives the frame's Direct3D 11 texture. Copying pixels to memory
-//! is a separate, explicit step ([`Duplication::copy_to_memory`]), used only by the bitmap path.
+//! The types here are OS-neutral. Frames stay on the GPU. A [`Frame`] says which rectangles
+//! changed, which moved and where the pointer is, and gives its picture as a [`GpuFrame`], whose
+//! OS-specific content (a Direct3D 11 texture on Windows) only an OS-gated accessor reaches.
+//! Copying pixels to memory is a separate, explicit step ([`ScreenCapture::copy_to_memory`]),
+//! used only by the bitmap path.
 
 use std::fmt;
 use std::time::Duration;
@@ -74,7 +76,7 @@ pub struct PointerPosition {
     pub visible: bool,
 }
 
-/// How a pointer shape's pixels are stored (`DXGI_OUTDUPL_POINTER_SHAPE_TYPE`).
+/// How a pointer shape's pixels are stored (on Windows `DXGI_OUTDUPL_POINTER_SHAPE_TYPE`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PointerShapeKind {
     /// 1 bit per pixel: an AND mask of `height` rows followed by an XOR mask of `height` rows
@@ -132,45 +134,49 @@ pub struct OutputInfo {
     pub desktop: (i32, i32, u32, u32),
 }
 
-/// Why capture cannot run, or why it stopped.
+/// Why capture cannot run, or why it stopped, as conditions the server can act on. Each case says
+/// what happened; where the cause is specific to one OS, the case's documentation (and its
+/// message) names it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CaptureError {
     /// This OS has no screen capture here.
     NotSupported,
     /// No display is attached to the desktop.
     NoDisplay,
-    /// The process does not run in an interactive session with a desktop the user sees: started
-    /// from SSH, as a service, or in session 0.
+    /// The process does not run in an interactive session with a desktop the user sees. On
+    /// Windows: started from SSH, as a service, or in session 0.
     NotInteractive,
-    /// The session is disconnected (someone else's Remote Desktop client took it over, or it was
-    /// left without one); there is nothing to capture until it is connected again.
-    SessionDisconnected,
-    /// Windows refused to duplicate the desktop (`E_ACCESSDENIED`). The error code is the same
-    /// whether the display is asleep or a secure desktop (the lock screen, a UAC prompt,
-    /// Ctrl+Alt+Del, which only a SYSTEM process may capture) is showing; [`Refusal`] says what
-    /// could be found out besides.
-    AccessDenied(Refusal),
-    /// The current display mode cannot be duplicated (for example 8 bits per pixel, or no DWM).
-    Unsupported,
-    /// Other programs already use all duplications Windows allows (four per session).
-    TooManyCaptures,
+    /// The session has no screen for now, and gets one back when it is in front again. On
+    /// Windows: the session is disconnected (someone else's Remote Desktop client took it over,
+    /// or it was left without one).
+    SessionInactive,
+    /// The system refuses capture for now; [`Refusal`] says what could be found out about why.
+    /// On Windows: `E_ACCESSDENIED`, the same code whether the display is asleep or a secure
+    /// desktop (the lock screen, a UAC prompt, Ctrl+Alt+Del, which only a SYSTEM process may
+    /// capture) is showing.
+    Refused(Refusal),
+    /// The display's current mode cannot be captured (it may change). On Windows: the mode cannot
+    /// be duplicated, for example 8 bits per pixel, or no DWM.
+    ModeNotCapturable,
+    /// Other programs already use every capture the system allows. On Windows: four duplications
+    /// per session.
+    Busy,
     /// The display is rotated; rotated pictures are not supported yet.
     Rotated,
-    /// The duplication was lost (mode change, desktop switch, full-screen program). It is
-    /// recreated by itself.
-    AccessLost,
-    /// Any other OS error.
+    /// The capture was lost (mode change, desktop switch, full-screen program). It is recreated
+    /// by itself.
+    Lost,
+    /// Any other OS error: what failed, the OS's code and its message.
     Os { what: &'static str, code: i32, message: String },
 }
 
-/// What was found out when Windows refused to duplicate the screen; `None` where it could not be
-/// told.
+/// What was found out when the system refused capture; `None` where it could not be told.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Refusal {
     /// The console display is off (asleep). Unknown outside the console session.
     pub display_off: Option<bool>,
-    /// A desktop other than this process's is taking the input: the lock screen, a UAC prompt or
-    /// Ctrl+Alt+Del (the secure desktop), or a screen saver's.
+    /// A desktop other than this process's is taking the input: the lock screen, or on Windows a
+    /// UAC prompt or Ctrl+Alt+Del (the secure desktop), or a screen saver's.
     pub secure_desktop: Option<bool>,
 }
 
@@ -200,11 +206,7 @@ impl CaptureError {
     /// unexplained OS errors.
     pub fn is_transient(&self) -> bool {
         match self {
-            Self::AccessDenied(_)
-            | Self::AccessLost
-            | Self::Unsupported
-            | Self::TooManyCaptures
-            | Self::SessionDisconnected => true,
+            Self::Refused(_) | Self::Lost | Self::ModeNotCapturable | Self::Busy | Self::SessionInactive => true,
             Self::NotSupported | Self::NoDisplay | Self::NotInteractive | Self::Rotated | Self::Os { .. } => false,
         }
     }
@@ -214,7 +216,7 @@ impl CaptureError {
     pub fn is_unavailable_here(&self) -> bool {
         matches!(
             self,
-            Self::NotSupported | Self::NoDisplay | Self::NotInteractive | Self::SessionDisconnected | Self::Unsupported
+            Self::NotSupported | Self::NoDisplay | Self::NotInteractive | Self::SessionInactive | Self::ModeNotCapturable
         )
     }
 }
@@ -229,12 +231,12 @@ impl fmt::Display for CaptureError {
                 "this program does not run in an interactive session (started from SSH, as a service or in session 0); \
                  start it in the logged-on user's desktop session"
             ),
-            Self::SessionDisconnected => write!(f, "the session is disconnected, so it has no screen to capture"),
-            Self::AccessDenied(refusal) => write!(f, "Windows refused to duplicate the screen: {refusal}"),
-            Self::Unsupported => write!(f, "the current display mode cannot be duplicated"),
-            Self::TooManyCaptures => write!(f, "too many programs are capturing the screen already"),
+            Self::SessionInactive => write!(f, "the session is disconnected, so it has no screen to capture"),
+            Self::Refused(refusal) => write!(f, "Windows refused to duplicate the screen: {refusal}"),
+            Self::ModeNotCapturable => write!(f, "the current display mode cannot be duplicated"),
+            Self::Busy => write!(f, "too many programs are capturing the screen already"),
             Self::Rotated => write!(f, "the display is rotated, which screen capture does not support yet"),
-            Self::AccessLost => write!(f, "the screen duplication was lost (mode change or desktop switch)"),
+            Self::Lost => write!(f, "the screen duplication was lost (mode change or desktop switch)"),
             Self::Os { what, code, message } => write!(f, "{what} failed: {message} (0x{code:08X})"),
         }
     }
@@ -271,7 +273,7 @@ pub struct FrameInfo {
     pub pointer_shape: Option<PointerShape>,
 }
 
-/// A captured frame. Dropping it gives it back to the OS (`ReleaseFrame`).
+/// A captured frame. Dropping it gives it back to the OS (on Windows `ReleaseFrame`).
 pub struct Frame<'a> {
     info: FrameInfo,
     #[cfg(windows)]
@@ -290,11 +292,16 @@ impl<'a> Frame<'a> {
         self.info
     }
 
-    /// The desktop picture of this frame, valid while the frame is held. Always
-    /// `DXGI_FORMAT_B8G8R8A8_UNORM`, the output's size.
-    #[cfg(windows)]
-    pub fn texture(&self) -> &::windows::Win32::Graphics::Direct3D11::ID3D11Texture2D {
-        self.held.texture()
+    /// The desktop picture of this frame on the GPU, valid while the frame is held.
+    pub fn gpu(&self) -> GpuFrame<'_> {
+        #[cfg(windows)]
+        {
+            GpuFrame { texture: self.held.texture() }
+        }
+        #[cfg(not(windows))]
+        {
+            match self._never.0 {}
+        }
     }
 
     #[cfg(windows)]
@@ -303,17 +310,45 @@ impl<'a> Frame<'a> {
     }
 }
 
-/// Duplication of the primary display. One per process and display at a time: Windows refuses a
-/// second one for the same display, so drop the old one first.
-pub struct Duplication {
+/// A frame's picture on the GPU: BGRA, the display's size, valid while its [`Frame`] is held.
+/// What it is made of depends on the OS, and only an accessor for that OS reaches it: on Windows
+/// [`GpuFrame::d3d11_texture`] (a Linux capture would give a DMA-BUF). Code above capture and
+/// encode passes it on without looking inside.
+#[derive(Clone, Copy)]
+pub struct GpuFrame<'f> {
+    #[cfg(windows)]
+    texture: &'f ::windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+    #[cfg(not(windows))]
+    _never: (std::convert::Infallible, std::marker::PhantomData<&'f ()>),
+}
+
+impl<'f> GpuFrame<'f> {
+    /// Windows: the picture as a Direct3D 11 texture on the capture's device, always
+    /// `DXGI_FORMAT_B8G8R8A8_UNORM`.
+    #[cfg(windows)]
+    pub fn d3d11_texture(&self) -> &'f ::windows::Win32::Graphics::Direct3D11::ID3D11Texture2D {
+        self.texture
+    }
+}
+
+impl fmt::Debug for GpuFrame<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("GpuFrame(..)")
+    }
+}
+
+/// Capture of the primary display. One per process and display at a time (Windows refuses a
+/// second duplication of the same display), so drop the old one first. Windows: DXGI Desktop
+/// Duplication.
+pub struct ScreenCapture {
     #[cfg(windows)]
     inner: crate::windows::capture::Duplication,
     #[cfg(not(windows))]
     _never: std::convert::Infallible,
 }
 
-impl Duplication {
-    /// Starts duplicating the primary display. On Windows this also makes the process aware of
+impl ScreenCapture {
+    /// Starts capturing the primary display. On Windows this also makes the process aware of
     /// per-monitor DPI (if nothing else did so first), so that sizes and positions are in real pixels.
     pub fn open() -> Result<Self, CaptureError> {
         #[cfg(windows)]
@@ -338,7 +373,7 @@ impl Duplication {
         }
     }
 
-    /// Waits up to `timeout` for the next frame. Recovers from a lost duplication by itself
+    /// Waits up to `timeout` for the next frame. Recovers from a lost capture by itself
     /// ([`CaptureEvent::Unavailable`] while it cannot, [`CaptureEvent::Restarted`] when it can).
     /// An error is returned only for a failure that retrying cannot fix.
     pub fn next_frame(&mut self, timeout: Duration) -> Result<CaptureEvent<'_>, CaptureError> {
@@ -353,7 +388,7 @@ impl Duplication {
         }
     }
 
-    /// Whether a desktop picture has been captured since the duplication (re)started, so that
+    /// Whether a desktop picture has been captured since the capture (re)started, so that
     /// [`Self::copy_to_memory`] has something to copy.
     pub fn has_image(&self) -> bool {
         #[cfg(windows)]
@@ -382,7 +417,7 @@ impl Duplication {
     }
 }
 
-/// The primary display, without duplicating it (cheap: for the desktop size a client is told).
+/// The primary display, without capturing it (cheap: for the desktop size a client is told).
 pub fn primary_output() -> Result<OutputInfo, CaptureError> {
     #[cfg(windows)]
     {
@@ -417,19 +452,19 @@ mod tests {
     fn only_missing_capability_counts_as_unavailable_here() {
         assert!(CaptureError::NotInteractive.is_unavailable_here());
         assert!(CaptureError::NoDisplay.is_unavailable_here());
-        assert!(!CaptureError::AccessDenied(Refusal::default()).is_unavailable_here());
+        assert!(!CaptureError::Refused(Refusal::default()).is_unavailable_here());
         assert!(!CaptureError::Os { what: "x", code: 1, message: String::new() }.is_unavailable_here());
     }
 
     #[test]
     fn only_conditions_that_can_pass_are_transient() {
         let transient = [
-            CaptureError::AccessDenied(Refusal::default()),
-            CaptureError::AccessDenied(Refusal { display_off: Some(true), secure_desktop: Some(false) }),
-            CaptureError::AccessLost,
-            CaptureError::Unsupported,
-            CaptureError::TooManyCaptures,
-            CaptureError::SessionDisconnected,
+            CaptureError::Refused(Refusal::default()),
+            CaptureError::Refused(Refusal { display_off: Some(true), secure_desktop: Some(false) }),
+            CaptureError::Lost,
+            CaptureError::ModeNotCapturable,
+            CaptureError::Busy,
+            CaptureError::SessionInactive,
         ];
         for error in transient {
             assert!(error.is_transient(), "{error:?} can pass");
@@ -448,7 +483,7 @@ mod tests {
 
     #[test]
     fn a_refusal_claims_only_what_was_found_out() {
-        let text = |display_off, secure_desktop| CaptureError::AccessDenied(Refusal { display_off, secure_desktop }).to_string();
+        let text = |display_off, secure_desktop| CaptureError::Refused(Refusal { display_off, secure_desktop }).to_string();
         // Nothing known: both causes are named as possible, neither is claimed.
         let unknown = text(None, None);
         assert!(unknown.contains("may be off") && unknown.contains("may be showing"), "{unknown}");
@@ -479,7 +514,7 @@ mod tests {
     #[cfg(not(windows))]
     #[test]
     fn other_systems_say_capture_is_not_supported() {
-        assert_eq!(Duplication::open().err(), Some(CaptureError::NotSupported));
+        assert_eq!(ScreenCapture::open().err(), Some(CaptureError::NotSupported));
         assert_eq!(primary_output().err(), Some(CaptureError::NotSupported));
     }
 }
