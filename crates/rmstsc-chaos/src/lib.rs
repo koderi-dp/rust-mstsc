@@ -35,6 +35,9 @@ type Recording = Arc<Mutex<Vec<u8>>>;
 /// At most this much is recorded per connection; tests look at the start of a connection.
 const RECORD_LIMIT: usize = 1 << 20;
 
+/// Idle time before the proxy probes its upstream connection, and the time between probes.
+const UPSTREAM_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// A TCP proxy that forwards to an upstream address and can inject faults.
 #[derive(Debug)]
 pub struct ChaosProxy {
@@ -163,6 +166,13 @@ async fn handle_connection(
     let Ok(server) = TcpStream::connect(upstream).await else {
         return;
     };
+    // A server may end a connection without a word: Linux ends one on `TCP_USER_TIMEOUT` (also
+    // after a receive window stayed closed) without sending a reset. On a direct path the client's
+    // keepalive would reach the server's host and get the reset; through the proxy its probes are
+    // answered by the proxy's own kernel. So the proxy probes the upstream side itself, and a reset
+    // there ends both sides as it would end the client's connection.
+    let keepalive = socket2::TcpKeepalive::new().with_time(UPSTREAM_KEEPALIVE).with_interval(UPSTREAM_KEEPALIVE);
+    let _ = socket2::SockRef::from(&server).set_tcp_keepalive(&keepalive);
     let (mut client_read, mut client_write) = client.into_split();
     let (mut server_read, mut server_write) = server.into_split();
     tokio::select! {

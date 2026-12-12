@@ -8,11 +8,16 @@
 //!   power or its network, a cable pulled, a NAT entry dropped. Idle, that takes 5 s plus 5 probes
 //!   1 s apart (10 s); with data in flight, 15 s of no acknowledgement. It cannot see a client
 //!   whose OS still answers while the program is stuck, nor anything behind a proxy whose own
-//!   kernel answers for the client.
+//!   kernel answers for the client. On Linux the bound (`TCP_USER_TIMEOUT`) also ends a connection
+//!   whose receive window stayed closed for it, although the client's OS answers the window
+//!   probes: a client that stopped reading is then ended by the OS, about 15 s after its window
+//!   closed, before the stall watch below (which starts only when the send buffer is full) runs
+//!   out. Windows' bound does not cover a closed window. Either way the OS's timeout is counted
+//!   (`connections_timed_out_by_the_os`).
 //! - **A write that makes no progress** for [`STALL_LIMIT`] ends the connection
 //!   ([`GuardedStream`]). That is a client whose OS is alive but whose program stopped reading:
-//!   its receive window stays closed, which TCP itself waits out for ever (its probes of a closed
-//!   window are answered). It cannot see a client that reads but stopped doing anything else; an
+//!   its receive window stays closed, which TCP itself waits out for ever where nothing bounds it
+//!   (its probes of a closed window are answered). It cannot see a client that reads but stopped doing anything else; an
 //!   idle user looks the same.
 //! - **Graphics frames that are not acknowledged**: the client's acknowledgement window full for
 //!   [`STALL_LIMIT`] ends the session (`gfx::H264Stream`). That is a client that reads but whose
@@ -77,6 +82,8 @@ impl Ended {
 #[derive(Default)]
 struct KillState {
     ended: Option<Ended>,
+    /// The OS ended the connection with a timeout (counted once).
+    timed_out: bool,
     read: Option<Waker>,
     write: Option<Waker>,
 }
@@ -107,6 +114,18 @@ impl KillSwitch {
             Ended::FramesUnacknowledged => &self.stats.sessions_ended_frames_unacknowledged,
         });
         read.into_iter().chain(write).for_each(Waker::wake);
+    }
+
+    /// A read or write failed with a timeout: the OS ended the connection (its bound on
+    /// unacknowledged data or on a closed window, or keepalive). Counted once per connection, and
+    /// not when the connection was already ended here.
+    fn os_timed_out(&self) {
+        let Ok(mut state) = self.state.lock() else { return };
+        if state.ended.is_some() || state.timed_out {
+            return;
+        }
+        state.timed_out = true;
+        ServerStats::bump(&self.stats.connections_timed_out_by_the_os);
     }
 
     /// Why the connection was ended, if it was.
@@ -156,6 +175,13 @@ impl<S> GuardedStream<S> {
         self.stalled_since = None;
     }
 
+    /// Notes an OS timeout in what the inner stream returned.
+    fn note<T>(&self, result: &io::Result<T>) {
+        if result.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::TimedOut) {
+            self.kill.os_timed_out();
+        }
+    }
+
     /// The write waits: arms the timer from the first wait, and fails once the limit has passed.
     fn waiting(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
         let deadline = *self.stalled_since.get_or_insert_with(Instant::now) + self.write_limit;
@@ -177,7 +203,11 @@ impl<S: AsyncRead + Unpin> AsyncRead for GuardedStream<S> {
         if let Some(error) = this.kill.check(cx, false) {
             return Poll::Ready(Err(error));
         }
-        Pin::new(&mut this.inner).poll_read(cx, buf)
+        let polled = Pin::new(&mut this.inner).poll_read(cx, buf);
+        if let Poll::Ready(result) = &polled {
+            this.note(result);
+        }
+        polled
     }
 }
 
@@ -190,6 +220,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for GuardedStream<S> {
         match Pin::new(&mut this.inner).poll_write(cx, buf) {
             Poll::Ready(result) => {
                 this.progressed();
+                this.note(&result);
                 Poll::Ready(result)
             }
             Poll::Pending => this.waiting(cx),
@@ -201,7 +232,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for GuardedStream<S> {
         if let Some(error) = this.kill.check(cx, true) {
             return Poll::Ready(Err(error));
         }
-        Pin::new(&mut this.inner).poll_flush(cx)
+        let polled = Pin::new(&mut this.inner).poll_flush(cx);
+        if let Poll::Ready(result) = &polled {
+            this.note(result);
+        }
+        polled
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -358,6 +393,61 @@ mod tests {
         assert_eq!(kill.ended(), Some(Ended::FramesUnacknowledged), "the first reason counts");
         assert_eq!(ServerStats::get(&stats.sessions_ended_frames_unacknowledged), 1);
         assert_eq!(ServerStats::get(&stats.connections_ended_write_stalled), 0);
+    }
+
+    /// A stream whose every read and write fails with `kind`, as a socket the OS has ended.
+    struct Failing(io::ErrorKind);
+
+    impl AsyncRead for Failing {
+        fn poll_read(self: Pin<&mut Self>, _cx: &mut Context<'_>, _buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(self.0.into()))
+        }
+    }
+
+    impl AsyncWrite for Failing {
+        fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, _buf: &[u8]) -> Poll<io::Result<usize>> {
+            Poll::Ready(Err(self.0.into()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(self.0.into()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn failing(kind: io::ErrorKind) -> (GuardedStream<Failing>, Arc<KillSwitch>, Arc<ServerStats>) {
+        let stats = Arc::new(ServerStats::default());
+        let kill = Arc::new(KillSwitch::new(stats.clone()));
+        (GuardedStream::new(Failing(kind), kill.clone(), STALL_LIMIT), kill, stats)
+    }
+
+    /// The OS ending the connection with a timeout (on Linux also for a client whose window stayed
+    /// closed: a client that stopped reading) is counted, once, and is not the stall watch's end.
+    #[tokio::test]
+    async fn a_connection_the_os_times_out_is_counted_once() {
+        let (mut stream, kill, stats) = failing(io::ErrorKind::TimedOut);
+        assert_eq!(stream.write(&[1]).await.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(stream.read(&mut [0u8; 4]).await.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(stream.flush().await.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(ServerStats::get(&stats.connections_timed_out_by_the_os), 1);
+        assert_eq!(ServerStats::get(&stats.connections_ended_write_stalled), 0);
+        assert_eq!(kill.ended(), None, "the OS ended it, not the server");
+
+        // Other errors are not timeouts.
+        let (mut stream, _kill, stats) = failing(io::ErrorKind::ConnectionReset);
+        assert!(stream.write(&[1]).await.is_err());
+        assert!(stream.read(&mut [0u8; 4]).await.is_err());
+        assert_eq!(ServerStats::get(&stats.connections_timed_out_by_the_os), 0);
+
+        // A connection the server already ended is not counted again.
+        let (mut stream, kill, stats) = failing(io::ErrorKind::TimedOut);
+        kill.kill(Ended::WriteStalled);
+        assert!(stream.write(&[1]).await.is_err());
+        assert_eq!(ServerStats::get(&stats.connections_timed_out_by_the_os), 0);
+        assert_eq!(ServerStats::get(&stats.connections_ended_write_stalled), 1);
     }
 
     #[test]

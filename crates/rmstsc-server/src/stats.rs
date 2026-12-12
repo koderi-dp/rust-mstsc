@@ -19,6 +19,10 @@ pub struct ServerStats {
     pub sessions_resumed_with_cookie: AtomicU64,
     /// Connections ended because a write to the client made no progress for the stall limit.
     pub connections_ended_write_stalled: AtomicU64,
+    /// Connections the OS ended with a timeout: its bound on unacknowledged data (on Linux also on
+    /// a receive window that stayed closed, so a client that stopped reading usually ends here
+    /// before the stall limit's own watch) or keepalive without an answer.
+    pub connections_timed_out_by_the_os: AtomicU64,
     /// Sessions ended because the client acknowledged no graphics frame for the stall limit while
     /// its window was full.
     pub sessions_ended_frames_unacknowledged: AtomicU64,

@@ -5102,6 +5102,7 @@ dependencies = [
 name = "rmstsc-chaos"
 version = "0.1.0"
 dependencies = [
+ "socket2",
  "tokio",
  "tokio-util",
 ]

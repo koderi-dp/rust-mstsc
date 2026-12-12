@@ -2348,7 +2348,8 @@ async fn a_client_that_stops_reading_is_ended_after_15_s_and_resumes_with_the_co
         })
         .await;
         let proxy = ChaosProxy::start(server.addr).await.unwrap();
-        // Bitmaps: the moving bar fills the socket's buffers quickly once nothing is read.
+        // Bitmaps: the moving bar (about 250 KB/s, measured 2026-12-12) keeps the server writing,
+        // so the socket's buffers fill once nothing is read.
         let mut c = start_client(&target(proxy.addr(), "user", "pass", server.sha256), Limits::default());
         wait_for(&mut c.rx, |e| matches!(e, SessionEvent::Connected)).await;
         wait_for(&mut c.rx, |e| matches!(e, SessionEvent::FrameReady)).await;
@@ -2357,12 +2358,24 @@ async fn a_client_that_stops_reading_is_ended_after_15_s_and_resumes_with_the_co
 
         // The client stops reading (its OS still acknowledges what it has room for).
         proxy.set_hold_downstream(true);
-        let took = eventually_within("the server ends the connection", Duration::from_secs(40), || {
-            ServerStats::get(&stats.connections_ended_write_stalled) == 1
-        })
-        .await;
-        println!("a client that stopped reading: its connection ended {took:?} later (the buffers fill first)");
+        let ended = || {
+            (ServerStats::get(&stats.connections_ended_write_stalled), ServerStats::get(&stats.connections_timed_out_by_the_os))
+        };
+        let took = eventually_within("the server ends the connection", Duration::from_secs(40), || ended() != (0, 0)).await;
+        let (stalled, timed_out) = ended();
+        println!(
+            "a client that stopped reading: its connection ended {took:?} later; by the stall watch {stalled}, by the OS's timeout {timed_out}"
+        );
         assert!(took >= Duration::from_secs(15) && took < Duration::from_secs(25), "ended after {took:?}");
+        // Windows' bound on unacknowledged data does not cover a closed receive window: the stall
+        // watch ends the connection, 15 s after the send buffer filled. Linux's (`TCP_USER_TIMEOUT`)
+        // does, 15 s after the window closed, which is before the send buffer has filled and the
+        // stall watch has even started; there the OS ends it (`liveness.rs`).
+        if cfg!(windows) {
+            assert_eq!((stalled, timed_out), (1, 0), "the stall watch ended it");
+        } else {
+            assert_eq!(stalled + timed_out, 1, "ended once: {stalled} by the stall watch, {timed_out} by the OS");
+        }
         eventually("the display is let go", || held.load(Ordering::SeqCst) == 0).await;
 
         // It reads again: it finds the connection gone and resumes with the cookie.
