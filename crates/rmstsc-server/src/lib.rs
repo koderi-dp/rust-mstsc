@@ -27,6 +27,7 @@ mod listen;
 pub mod liveness;
 pub mod pattern;
 pub mod pointer;
+pub mod probe;
 pub mod rate;
 pub mod refine;
 pub mod screen;
@@ -192,17 +193,25 @@ impl ServerConfig {
 }
 
 /// The display the configuration chose (the builder takes one concrete type).
-enum AnyDisplay {
+enum DisplayKind {
     Screen(screen::ScreenDisplay),
     Pattern(pattern::PatternDisplay),
+}
+
+/// The chosen display, whose sessions also probe the round trip (see `probe`).
+struct AnyDisplay {
+    kind: DisplayKind,
+    /// The server's event sender, set once the server is built.
+    events: gfx::EventSlot,
+    stats: Arc<ServerStats>,
 }
 
 #[async_trait::async_trait]
 impl ironrdp_server::RdpServerDisplay for AnyDisplay {
     async fn size(&mut self) -> ironrdp_server::DesktopSize {
-        match self {
-            Self::Screen(d) => d.size().await,
-            Self::Pattern(d) => d.size().await,
+        match &mut self.kind {
+            DisplayKind::Screen(d) => d.size().await,
+            DisplayKind::Pattern(d) => d.size().await,
         }
     }
 
@@ -210,23 +219,24 @@ impl ironrdp_server::RdpServerDisplay for AnyDisplay {
         &mut self,
         ctx: ironrdp_server::DisplayContext,
     ) -> ironrdp_server::ServerResult<Box<dyn ironrdp_server::RdpServerDisplayUpdates>> {
-        match self {
-            Self::Screen(d) => d.updates(ctx).await,
-            Self::Pattern(d) => d.updates(ctx).await,
-        }
+        let updates = match &mut self.kind {
+            DisplayKind::Screen(d) => d.start_updates(ctx).await?,
+            DisplayKind::Pattern(d) => d.start_updates(ctx),
+        };
+        Ok(Box::new(probe::ProbingUpdates::new(updates, self.events.clone(), self.stats.clone())))
     }
 
     fn request_redraw(&mut self, area: ironrdp_pdu::geometry::InclusiveRectangle) {
-        match self {
-            Self::Screen(d) => d.request_redraw(area),
-            Self::Pattern(d) => d.request_redraw(area),
+        match &mut self.kind {
+            DisplayKind::Screen(d) => d.request_redraw(area),
+            DisplayKind::Pattern(d) => d.request_redraw(area),
         }
     }
 
     async fn offers_display_control(&mut self) -> bool {
-        match self {
-            Self::Screen(d) => d.offers_display_control().await,
-            Self::Pattern(d) => d.offers_display_control().await,
+        match &mut self.kind {
+            DisplayKind::Screen(d) => d.offers_display_control().await,
+            DisplayKind::Pattern(d) => d.offers_display_control().await,
         }
     }
 }
@@ -319,7 +329,7 @@ impl Server {
         };
         let gfx_events: Option<gfx::EventSlot> = config.h264.then(Default::default);
         let mut gfx_factory: Option<Box<dyn ironrdp_server::GfxServerFactory>> = None;
-        let display = match (screen, &config.display) {
+        let kind = match (screen, &config.display) {
             (Some(access), _) => {
                 let shared = Arc::new(screen::ScreenShared {
                     access,
@@ -342,11 +352,13 @@ impl Server {
                         }),
                     }));
                 }
-                AnyDisplay::Screen(screen::ScreenDisplay::new(shared))
+                DisplayKind::Screen(screen::ScreenDisplay::new(shared))
             }
-            (None, DisplaySource::TestPattern { width, height }) => AnyDisplay::Pattern(pattern::PatternDisplay::new(*width, *height)),
+            (None, DisplaySource::TestPattern { width, height }) => DisplayKind::Pattern(pattern::PatternDisplay::new(*width, *height)),
             (None, DisplaySource::Screen | DisplaySource::Injected(_)) => anyhow::bail!("no screen for the display"),
         };
+        let probe_events: gfx::EventSlot = Arc::default();
+        let display = AnyDisplay { kind, events: probe_events.clone(), stats: stats.clone() };
 
         // The clipboard and the sound: the caller's, or this machine's where the server acts on it
         // and the platform supports them.
@@ -402,8 +414,12 @@ impl Server {
             None => builder,
         };
         let mut rdp = builder.build();
-        // Round trip and bandwidth measurements, which rate control reads (see `rate`).
+        // Round trip and bandwidth measurements, which rate control reads (see `rate`); each
+        // session's display updates ask for the round-trip probes (see `probe`).
         rdp.enable_autodetect();
+        if let Ok(mut slot) = probe_events.lock() {
+            *slot = Some(rdp.event_sender().clone());
+        }
         // Every 5 s of silence the client gets a heartbeat (if it asks for them), so it notices a
         // dead server; the server learns nothing from them (see `liveness`).
         rdp.enable_heartbeat(ironrdp_server::heartbeat::HeartbeatConfig::default());

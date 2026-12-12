@@ -831,7 +831,7 @@ impl App {
                     "NETWORK",
                     vec![
                         ("State", state),
-                        ("Transport", media_rows::transport_row(self.settings.udp)),
+                        ("Transport", media_rows::transport_row(self.session.as_ref().map_or(rmstsc_session::UdpState::Unknown, |s| s.udp.get()))),
                         ("Round-trip time", round_trip),
                         ("Receiving", receiving),
                         ("Sending", sending),

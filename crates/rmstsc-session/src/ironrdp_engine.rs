@@ -32,6 +32,7 @@ use crate::graphics_adapter::{GraphicsFrame, SinkAdapter};
 use crate::input::SessionInput;
 use crate::link::SharedLink;
 use crate::media::SharedMedia;
+use crate::udp::{SharedUdp, UdpState};
 use crate::pointer::{PointerEvent, PointerShape};
 
 /// IronRDP's own cookie-reconnect budget; our supervisor applies the real policy
@@ -313,6 +314,8 @@ pub struct IronRdpEngine {
     link: SharedLink,
     /// The recent graphics frames and H.264 pictures, kept across reconnects.
     media: SharedMedia,
+    /// The UDP side channel of the current connection.
+    udp: SharedUdp,
     /// With a graphics sink: where the current run hears of the sink's completed frames.
     graphics_frames: Option<GraphicsFrameSlot>,
     /// With `Target::ask_about_certificate`: where the validation callback leaves a certificate it
@@ -487,6 +490,7 @@ impl IronRdpEngine {
             framebuffer: SharedFramebuffer::new(),
             link,
             media,
+            udp: SharedUdp::default(),
             graphics_frames,
             rejected,
         })
@@ -508,6 +512,12 @@ impl IronRdpEngine {
     /// connection-info panel.
     pub fn media(&self) -> SharedMedia {
         self.media.clone()
+    }
+
+    /// The UDP side channel of the current connection, for the window's connection-info panel.
+    /// [`UdpState::Unknown`] between runs.
+    pub fn udp(&self) -> SharedUdp {
+        self.udp.clone()
     }
 }
 
@@ -654,6 +664,7 @@ impl Engine for IronRdpEngine {
         let framebuffer = self.framebuffer.clone();
         let clipboard = self.clipboard.clone();
         let link = self.link.clone();
+        let udp = self.udp.clone();
         let graphics_frames = self.graphics_frames.clone();
         let rejected = self.rejected.clone();
         let (done_tx, done_rx) = oneshot::channel::<()>();
@@ -665,11 +676,12 @@ impl Engine for IronRdpEngine {
                 Ok(rt) => {
                     let local = tokio::task::LocalSet::new();
                     let picture = Picture { framebuffer, graphics_frames };
-                    let run = drive(config, clipboard, silence_timeout, picture, rejected, thread_events.clone(), input, close);
+                    let run = drive(config, clipboard, silence_timeout, picture, rejected, udp.clone(), thread_events.clone(), input, close);
                     let end = local.block_on(&rt, run);
                     // However the run ended, the duplicate must not keep its connection open. Before
                     // `Ended`: the supervisor may then start the next run, which attaches its own socket.
                     link.detach();
+                    udp.set(UdpState::Unknown);
                     if let Some(end) = end {
                         drop(thread_events.blocking_send(EngineEvent::Ended(end)));
                     }
@@ -702,6 +714,8 @@ pub(crate) enum Action {
     /// A changed part of the remote desktop, to apply to the framebuffer.
     Update(DesktopUpdate),
     Pointer(PointerEvent),
+    /// The UDP side channel's state changed.
+    Udp(UdpState),
     /// IronRDP asks whether to resume with the reconnect cookie; `response` carries our answer back.
     Prompt { attempt: u32, response: oneshot::Sender<AutoReconnectDecision> },
     /// The engine run is over.
@@ -734,6 +748,10 @@ pub(crate) fn map_output_event(event: RdpOutputEvent) -> Action {
             rgba: pointer.bitmap_data.as_slice().into(),
         })),
         RdpOutputEvent::AutoReconnecting { response, attempt, .. } => Action::Prompt { attempt, response },
+        RdpOutputEvent::UdpTransport(state) => {
+            tracing::info!(?state, "UDP side channel");
+            Action::Udp(state.into())
+        }
         RdpOutputEvent::LogonError(info) => {
             // Only the type is logged; the notification data can contain user details.
             tracing::warn!(error_type = ?info.error_type, "server reported a logon error");
@@ -834,6 +852,7 @@ async fn drive(
     silence_timeout: Option<Duration>,
     Picture { framebuffer, graphics_frames }: Picture,
     rejected: Option<RejectedSlot>,
+    udp: SharedUdp,
     events: mpsc::Sender<EngineEvent>,
     mut input_rx: mpsc::Receiver<SessionInput>,
     close: CancellationToken,
@@ -994,6 +1013,10 @@ async fn drive(
                     return None;
                 }
                 break SessionEnd::ConnectFailed(ConnectFailure::Certificate);
+            }
+            Action::Udp(state) => {
+                udp.set(state);
+                None
             }
             Action::End(end) => break end,
             Action::Ignore => None,
@@ -1481,6 +1504,8 @@ mod tests {
         assert!(matches!(map_output_event(RdpOutputEvent::AutoReconnected), Action::Reconnected));
         // Pointer events reach the window (pointer_events_are_mapped); other unhandled events are ignored.
         assert!(matches!(map_output_event(RdpOutputEvent::LoginComplete), Action::Ignore));
+        let udp = RdpOutputEvent::UdpTransport(ironrdp_client::rdp::UdpTransportState::InUse);
+        assert!(matches!(map_output_event(udp), Action::Udp(UdpState::InUse)));
         let user = RdpOutputEvent::Terminated(Ok(R::UserInitiated));
         assert!(matches!(map_output_event(user), Action::End(SessionEnd::UserClosed)));
         let server = RdpOutputEvent::Terminated(Ok(R::ServerInitiated));

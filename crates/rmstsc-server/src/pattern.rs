@@ -59,6 +59,11 @@ impl PatternDisplay {
     pub fn new(width: u16, height: u16) -> Self {
         Self { size: DesktopSize { width, height }, redraw: Arc::new(AtomicBool::new(false)) }
     }
+
+    /// A session's updates, as [`RdpServerDisplay::updates`] gives them but known to be `Send`.
+    pub(crate) fn start_updates(&mut self, _ctx: DisplayContext) -> Box<dyn RdpServerDisplayUpdates + Send> {
+        Box::new(PatternUpdates::new(self.size, self.redraw.clone()))
+    }
 }
 
 #[async_trait::async_trait]
@@ -67,8 +72,8 @@ impl RdpServerDisplay for PatternDisplay {
         self.size
     }
 
-    async fn updates(&mut self, _ctx: DisplayContext) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
-        Ok(Box::new(PatternUpdates::new(self.size, self.redraw.clone())))
+    async fn updates(&mut self, ctx: DisplayContext) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
+        Ok(self.start_updates(ctx) as Box<dyn RdpServerDisplayUpdates>)
     }
 
     fn request_redraw(&mut self, _area: ironrdp_pdu::geometry::InclusiveRectangle) {

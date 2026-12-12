@@ -155,8 +155,9 @@ values for a moment during a cookie reconnect.
   not answer costs 10 s on every connect and reconnect. `--udp` offers version 2.
 - [x] e2e: a session that asks for UDP against the test server (which offers none) connects and
   closes normally.
-- [ ] Not done: a "Transport: TCP + UDP" row. IronRDP only logs that the UDP transport is up
-  (`ironrdp_rdpeudp_tokio::transport`); telling the embedder needs one more fork change.
+- [x] A "Transport: TCP + UDP" row. (Done 2026-12-12 in plan 5: the fork reports the UDP side
+  channel's state, `RdpOutputEvent::UdpTransport`, fork commit `a1deb0e1`; the row reads `TCP`,
+  `TCP (UDP being set up)`, `TCP + UDP`, `TCP (UDP failed: <reason>)` or `TCP (UDP closed)`.)
 - [ ] Not done: with UDP up, graphics travel over UDP, so the info panel's "Receiving" and the
   round-trip time describe only the TCP connection (5.7 kB received in 20 s in the version 2 run,
   against 300 to 470 kB without UDP). The rows need a UDP source before UDP can become a default.

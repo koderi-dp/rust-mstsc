@@ -223,7 +223,7 @@ Automated checks:
 | Command (laptop, 2026-12-12, at `01b9473`) | Result |
 |---|---|
 | `just check` (x64 and ARM64, clippy `-D warnings`) | pass |
-| `just test`'s commands, with `--no-fail-fast` | 601 pass, 4 ignored, 1 fails: `the_system_takes_a_move_by_nothing` ("Access is denied"), because the laptop's lock screen was in front. The capture tests and `the_captured_screen_is_encoded_from_the_gpu` printed "SKIPPED" for the same reason. Not run again unlocked |
+| `just test`'s commands, with `--no-fail-fast` | 601 pass, 4 ignored, 1 fails: `the_system_takes_a_move_by_nothing` ("Access is denied"), because the laptop's lock screen was in front. The capture tests and `the_captured_screen_is_encoded_from_the_gpu` printed "SKIPPED" for the same reason. Not run again unlocked. (Since 2026-12-12 that test prints "SKIPPED" too while another desktop takes the input, and only then) |
 | `just e2e` | pass: 1 input and 27 reconnect tests of the client, 36 server tests (about 145 s) |
 
 CI has not run on this branch (no pull request yet).
@@ -262,13 +262,25 @@ Still to check by hand (all against `nuck10`, server in its desktop session):
   `--no-clipboard`.
 - Sound: delay against a video's picture by ear, switching or unplugging the output device while
   it plays; `--no-sound`; the start-up lines.
-- Transport: UDP in use (no "continuing TCP-only" warning, small TCP traffic rows while a video
-  plays); the laptop's network pulled for 10 s and for 75 s (resumes without a password prompt);
+- Transport: UDP in use (the info panel's Transport row reads `TCP + UDP`, no "continuing
+  TCP-only" warning, small TCP traffic rows while a video plays); the laptop's network pulled for 10 s and for 75 s (resumes without a password prompt);
   the time the server takes to notice a really dead link; the client process killed (the session
   ends at once); `--no-udp`; the firewall's UDP rule missing.
 - Display: a resolution change and a rotation on `nuck10` during a session; the lock screen, a
   UAC prompt, more than one monitor.
-- Rate control on a congested real link (unit tests only so far).
+- Rate control on a congested real link (unit tests only so far; since 2026-12-12 it gets the
+  round trip, see below), and the round trip the server measures against `nuck10`.
+
+Fixes of 2026-12-12 (rate control's round trip, the input test, the Transport row), laptop,
+built against the local fork clone at `a1deb0e1` through a temporary `[patch]` section:
+
+| Check | Result |
+|---|---|
+| `just check` | pass |
+| `just test` | pass (607 tests, 4 ignored) with the laptop locked: the input test printed SKIPPED before and after the run. Unlocked, the input test alone took the strict path (the move by nothing accepted); a whole `just test` run unlocked was not recorded |
+| `just e2e` | pass: 1 input and 27 reconnect tests of the client, 38 server tests (about 225 s) |
+| Rate control's round trip, loopback, debug build | 0 to 2 ms (one 7 ms) at every frame after the first answer, over TCP and with the graphics on UDP; 13 probes in about 3.5 s; none before a client or after it left |
+| Transport row states, end to end | `TCP + UDP` (graphics over UDP), `TCP (UDP being set up)` then `TCP (UDP failed: handshake-timeout)` with UDP dropped, `TCP` against a server without UDP |
 
 ## Hardware inventory
 

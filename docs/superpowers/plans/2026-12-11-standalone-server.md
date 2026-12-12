@@ -256,7 +256,12 @@ conversion.
   over its baseline, the frames' acknowledgement round trip over its minimum and the bytes of the
   last second against auto-detect's bandwidth each count as congestion; the motion quantiser
   rises by 2 at most every 150 ms up to +12 (capped at 42) and comes down by 1 per calm second.
-  The server now runs auto-detect. Unit tests only; not yet watched on a congested real link.)
+  The server now runs auto-detect. Unit tests only; not yet watched on a congested real link.
+  Until 2026-12-12 (task 6) no round trip reached it: see task 6's note. Since then each session
+  asks for a round-trip probe every 250 ms (`probe.rs`), and the bandwidth it compares with is
+  only a measurement around one large write (the fork's `AutoDetectHandles::burst_bandwidth`): a
+  measurement over a window of ordinary traffic counts our own frames, which made it raise the
+  quantiser on an idle loopback (+12 over UDP, +2 over TCP) as soon as the probes ran.)
 - [ ] AVC444 for exact colour in text: decided from measurements (decision 4). The Windows host
   sent AVC444 to our client in every measurement of plan 3. (Measured 2026-12-12, 1-pixel text
   on white at QP 16 through AVC420: black strokes 0.7 to 0.8 mean channel error, red, blue and
@@ -392,9 +397,25 @@ input, the machine's own clipboard and sound are used only with the real screen 
   its pipeline on the reactivation (it advertised its capabilities once). A redraw request and a
   client that resets its pipeline each give a key frame, the reset on a new surface: tested on
   the capture thread with a pipeline driven by the test, since our client sends neither.)
-- Found, not changed: rate control never gets auto-detect's round trip or bandwidth, because the
-  server never sends `ServerEvent::AutoDetectRttRequest` (IronRDP sends RTT probes only on that
-  event).
+- Found and fixed (2026-12-12): rate control never got auto-detect's round trip, because the
+  server never sent `ServerEvent::AutoDetectRttRequest` (IronRDP sends RTT probes only on that
+  event, and the same event paces its bandwidth window over ordinary traffic). Bandwidth was
+  measured only around a graphics write of 10 KiB or more (at most once a second, without
+  probes), which the test pattern never makes. Now each session's display updates send the event
+  every 250 ms, from the session's start to its end, one at a time after a stall (`probe.rs`,
+  `ProbeSchedule` tested with a fake clock); nothing while no client is connected. IronRDP sends
+  the probes only to a client that set `RNS_UD_CS_SUPPORT_NETCHAR_AUTODETECT` and has the message
+  channel (fork commit `a0b7fe23`; before it, any client with the message channel got them);
+  mstsc and our client set both. The probes travel on the TCP connection's message channel, also
+  while the graphics go over UDP, so the round trip is TCP's. Rate control reads only the
+  bandwidth measured around one large write (fork commit `f280524b`): with the probes on, the
+  window measurement counted our own frames (122 kbit/s over TCP) or nothing (0 kbit/s with the
+  graphics on UDP), and rate control took that for the link's limit. Our client does not answer
+  the bandwidth measurement on the UDP tunnel (it drops the tunnel's sub-headers), so over UDP no
+  bandwidth reaches rate control. End-to-end on loopback (debug build): round trips of 0 to 2 ms,
+  one 7 ms, at every frame after the first answer, over TCP and with the graphics on UDP
+  (`rate_control_gets_round_trips_*`); 13 probes in about 3.5 s; none before the client or after
+  it left.
 - [ ] Hand check against `nuck10` with `rmstsc-gui`: UDP in use (the server's start-up line
   offers it, its log has no "continuing TCP-only" warning, and the info panel's traffic rows,
   which count TCP only, stay small while a video plays); pull the laptop's network for 10 s and for 75 s during

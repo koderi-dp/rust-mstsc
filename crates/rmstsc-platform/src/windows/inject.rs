@@ -222,6 +222,12 @@ mod tests {
         match result {
             // Not asserted: the person at the machine may move the mouse meanwhile.
             Ok(()) => println!("pointer before {before:?}, after {:?}", cursor()),
+            // While another desktop takes the input (the lock screen, a screen saver, a UAC prompt)
+            // the system refuses input from this one ("Access is denied"); only then is the test
+            // skipped. With this session's own desktop in front the refusal is a failure.
+            Err(error) if crate::windows::capture::secure_desktop_in_front() == Some(true) => {
+                eprintln!("SKIPPED: another desktop takes the input (lock screen, screen saver or UAC prompt): {error}");
+            }
             // Without an interactive desktop (SSH, a service) the system takes no input at all.
             Err(error) => assert!(
                 crate::windows::capture::check_interactive().is_err(),

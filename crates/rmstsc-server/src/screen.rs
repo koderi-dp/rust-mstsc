@@ -350,6 +350,23 @@ impl RdpServerDisplay for ScreenDisplay {
     }
 
     async fn updates(&mut self, ctx: DisplayContext) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
+        Ok(self.start_updates(ctx).await? as Box<dyn RdpServerDisplayUpdates>)
+    }
+
+    fn request_redraw(&mut self, _area: ironrdp_pdu::geometry::InclusiveRectangle) {
+        self.shared.redraw.store(true, Ordering::Relaxed);
+    }
+
+    /// The server keeps the display's resolution and the client scales (decision 5), so a layout
+    /// request could never be honoured.
+    async fn offers_display_control(&mut self) -> bool {
+        false
+    }
+}
+
+impl ScreenDisplay {
+    /// A session's updates, as [`RdpServerDisplay::updates`] gives them but known to be `Send`.
+    pub(crate) async fn start_updates(&mut self, ctx: DisplayContext) -> ServerResult<Box<dyn RdpServerDisplayUpdates + Send>> {
         self.stop_capture().await;
         let session_size = self.size().await;
         let (tx, rx) = mpsc::channel(2);
@@ -368,16 +385,6 @@ impl RdpServerDisplay for ScreenDisplay {
             .map_err(|e| <ironrdp_server::ServerError as ironrdp_server::ServerErrorExt>::custom("start the screen capture thread", e))?;
         self.current = Some(CaptureThread { stop, thread });
         Ok(Box::new(ScreenUpdates { rx, pending: std::collections::VecDeque::new() }))
-    }
-
-    fn request_redraw(&mut self, _area: ironrdp_pdu::geometry::InclusiveRectangle) {
-        self.shared.redraw.store(true, Ordering::Relaxed);
-    }
-
-    /// The server keeps the display's resolution and the client scales (decision 5), so a layout
-    /// request could never be honoured.
-    async fn offers_display_control(&mut self) -> bool {
-        false
     }
 }
 

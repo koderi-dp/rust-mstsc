@@ -52,6 +52,16 @@ pub struct ServerStats {
     pub h264_encode_micros: AtomicU64,
     /// How much rate control raised the motion quantiser, at the last frame.
     pub h264_motion_qp_offset: AtomicU64,
+    /// Round-trip probes asked of a connection's auto-detect (see `probe`).
+    pub autodetect_probes: AtomicU64,
+    /// Frames for which rate control had a round trip from auto-detect.
+    pub rate_rtt_looks: AtomicU64,
+    /// That round trip at the last such frame, in milliseconds.
+    pub rate_rtt_ms: AtomicU64,
+    /// Frames for which rate control had a bandwidth from auto-detect.
+    pub rate_bandwidth_looks: AtomicU64,
+    /// That bandwidth at the last such frame, in kilobits per second.
+    pub rate_bandwidth_kbps: AtomicU64,
     /// Sessions whose clipboard channel started sharing this machine's clipboard.
     pub clipboard_shares_started: AtomicU64,
     /// Of those, shares stopped (their session ended or was taken over).

@@ -71,13 +71,13 @@ just e2e     # end-to-end client and server tests (host architecture only)
   connection crates is not audited for secrets. `--log-graphics` raises only
   `ironrdp_egfx` to debug.
 - IronRDP comes from our fork `koderi-dp/Iron-rdp`, pinned to commit
-  `658bf3876e64da13b9eaf565d968b6cbecb4ddba` (branch `rmstsc/tcp-stream-hook`:
+  `a1deb0e1f74803e83a1b45ef371d57e4329b17d7` (branch `rmstsc/tcp-stream-hook`:
   upstream `5f0c63d7db4e93ec759afaef003a968358e7eec2` plus our changes, since
   2026-12-10: the TCP stream hook, the disconnect code, per-frame timing
   in the graphics client, embedder-chosen graphics capability sets, and
   H.264 decode on a D3D11 device with pictures in shared textures, external composition of the graphics pipeline, and a UDP setup that runs
   alongside the connection, the server's bitmap scan width in bytes, which
-  mstsc requires, and a Media Foundation H.264 encoder that takes Direct3D 11 textures). Never depend on a branch; moving the pin or the upstream base
+  mstsc requires, a Media Foundation H.264 encoder that takes Direct3D 11 textures, auto-detect only for clients that support it, the bandwidth of a single write, and the UDP side channel's state reported to the embedder). Never depend on a branch; moving the pin or the upstream base
   is a deliberate task. A change to IronRDP is made in a clone of the fork,
   tested there, pushed, and then pinned here. Keep each change small enough
   to propose upstream.
@@ -125,8 +125,10 @@ just e2e     # end-to-end client and server tests (host architecture only)
   (`docs/reference.md`).
 - Windows refuses Desktop Duplication with access denied both while the
   display is asleep and while a secure desktop (lock screen, UAC) is in
-  front. The injection and wake tests that call `SendInput` fail with
-  "Access is denied" while a lock screen or screen saver is in front.
+  front. `SendInput` fails with "Access is denied" while a lock screen,
+  screen saver or UAC prompt takes the input: the injection test then
+  prints SKIPPED (only then; with the session's own desktop in front a
+  refusal fails it), the wake test passes without a word.
 - mstsc takes AVC420, so it gets H.264 from our server; the bitmap path is
   exercised with mstsc only with the server's `--no-h264`.
 

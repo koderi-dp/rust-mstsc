@@ -359,7 +359,10 @@ impl H264Stream {
             window_was_full: self.waiting,
             rtt_ms: self.autodetect.as_ref().and_then(|a| load(&a.rtt)),
             baseline_rtt_ms: self.autodetect.as_ref().and_then(|a| load(&a.baseline_rtt)),
-            bandwidth_kbps: self.autodetect.as_ref().and_then(|a| load(&a.bandwidth)),
+            // Only a measurement around one large write says what the link can carry; one over a
+            // window of ordinary traffic counts our own frames (and nothing while they go over
+            // UDP), so comparing them with it would always look like congestion.
+            bandwidth_kbps: self.autodetect.as_ref().and_then(|a| load(&a.burst_bandwidth)),
             ack_rtt_ms: qoe.as_ref().filter(|q| q.total_rtt_samples > 0).map(|q| q.avg_rtt_ms),
             ack_rtt_min_ms: qoe.as_ref().filter(|q| q.total_rtt_samples > 0).map(|q| q.min_rtt_ms),
         }
@@ -368,7 +371,16 @@ impl H264Stream {
     fn send(&mut self, rects: &[Rect], quality: Quality, picture: Option<GpuFrame<'_>>) -> Result<(), SendError> {
         let surface = self.surface.ok_or_else(|| SendError::Pipeline("no surface yet".into()))?;
         let timestamp = self.started.elapsed();
-        let (offset, raised) = self.rate.update(Instant::now(), &self.network());
+        let network = self.network();
+        if let Some(rtt) = network.rtt_ms {
+            ServerStats::bump(&self.stats.rate_rtt_looks);
+            self.stats.rate_rtt_ms.store(u64::from(rtt), std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(kbps) = network.bandwidth_kbps {
+            ServerStats::bump(&self.stats.rate_bandwidth_looks);
+            self.stats.rate_bandwidth_kbps.store(u64::from(kbps), std::sync::atomic::Ordering::Relaxed);
+        }
+        let (offset, raised) = self.rate.update(Instant::now(), &network);
         if let Some(why) = raised {
             debug!(offset, why, "the link backs up: motion frames go coarser");
         }

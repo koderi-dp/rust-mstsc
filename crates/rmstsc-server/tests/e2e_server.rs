@@ -16,7 +16,9 @@ use rmstsc_server::{
     InjectedScreen, Input, InputSink, OutputInfo, Rect, Refusal, ScreenAccess, ScreenMap, ScreenSource, Server, ServerConfig,
     ServerStats, SourceEvent, ThrottlePolicy, pattern,
 };
-use rmstsc_session::{IronRdpEngine, InputHandle, Secret, SessionEvent, SessionInput, SharedFramebuffer, Supervisor, Target, input_channel};
+use rmstsc_session::{
+    IronRdpEngine, InputHandle, Secret, SessionEvent, SessionInput, SharedFramebuffer, SharedUdp, Supervisor, Target, UdpState, input_channel,
+};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -135,6 +137,8 @@ fn target(addr: SocketAddr, user: &str, password: &str, pin: [u8; 32]) -> Target
 
 struct Client {
     framebuffer: SharedFramebuffer,
+    /// The UDP side channel as the client reports it.
+    udp: SharedUdp,
     rx: mpsc::Receiver<SessionEvent>,
     close: CancellationToken,
     task: tokio::task::JoinHandle<StopReason>,
@@ -143,11 +147,12 @@ struct Client {
 fn start_client(target: &Target, limits: Limits) -> Client {
     let engine = IronRdpEngine::new(target).unwrap();
     let framebuffer = engine.framebuffer();
+    let udp = engine.udp();
     let (tx, rx) = mpsc::channel(256);
     let close = CancellationToken::new();
     let supervisor = Supervisor::new(engine, ReconnectController::new(Backoff::default(), limits));
     let task = tokio::spawn(supervisor.run(tx, close.clone()));
-    Client { framebuffer, rx, close, task }
+    Client { framebuffer, udp, rx, close, task }
 }
 
 async fn wait_for(rx: &mut mpsc::Receiver<SessionEvent>, pred: impl Fn(&SessionEvent) -> bool) -> SessionEvent {
@@ -1742,11 +1747,68 @@ async fn the_graphics_go_over_udp_when_the_client_offers_it() {
         println!("in 2 s: {frames} frames, {h264} bytes of H.264 handed over, {down} bytes over UDP to the client, {} from it in all", relay.up());
         assert!(frames >= 20, "frames flow: {frames} in 2 s");
         assert!(down >= h264 * 9 / 10, "the graphics go over UDP: {down} bytes over UDP for {h264} of H.264");
+        assert_eq!(c.udp.get(), UdpState::InUse, "the client says its graphics come over UDP");
         assert_eq!(ServerStats::get(&stats.sessions_started), 1);
         c.close.cancel();
         assert_eq!(c.task.await.unwrap(), StopReason::UserClosed);
     })
     .await;
+}
+
+/// Rate control gets auto-detect's round trip from our client: the server probes while the session
+/// lasts, never before a client or after it went. With `udp` the graphics go over UDP; the probes
+/// still travel on the TCP connection's message channel.
+#[cfg(windows)]
+async fn rate_control_gets_round_trips(udp: bool) {
+    let screen = Arc::new(pattern::PatternScreen::new(WIDTH, HEIGHT));
+    let server = spawn_server(pattern_server_config(&screen)).await;
+    let stats = server.stats.clone();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(ServerStats::get(&stats.autodetect_probes), 0, "no probes without a client");
+
+    let proxy = ChaosProxy::start(server.addr).await.unwrap();
+    let relay = if udp { Some(UdpRelay::start(proxy.addr(), server.addr).await) } else { None };
+    let target = if udp { udp_target(proxy.addr(), &server) } else { h264_target(proxy.addr(), &server) };
+    let mut c = start_client(&target, Limits::default());
+    wait_for(&mut c.rx, |e| matches!(e, SessionEvent::Connected)).await;
+    if let Some(relay) = &relay {
+        eventually("UDP carries the graphics", || relay.down() > 50_000).await;
+    }
+    eventually("rate control sees auto-detect's round trip", || ServerStats::get(&stats.rate_rtt_looks) > 0).await;
+    // A few seconds of frames, so the figures settle and a bandwidth measurement can complete.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let (looks, frames) = (ServerStats::get(&stats.rate_rtt_looks), ServerStats::get(&stats.h264_frames));
+    let rtt = ServerStats::get(&stats.rate_rtt_ms);
+    let probes = ServerStats::get(&stats.autodetect_probes);
+    println!(
+        "udp {udp}: {probes} probes, round trip {rtt} ms at {looks} of {frames} frames; bandwidth {} kbit/s at {} frames; \
+         motion quantiser raised by {}",
+        ServerStats::get(&stats.rate_bandwidth_kbps),
+        ServerStats::get(&stats.rate_bandwidth_looks),
+        ServerStats::get(&stats.h264_motion_qp_offset),
+    );
+    assert!(rtt < 1000, "a loopback round trip: {rtt} ms");
+    assert!(looks * 2 >= frames, "most frames see a round trip: {looks} of {frames}");
+    c.close.cancel();
+    assert_eq!(c.task.await.unwrap(), StopReason::UserClosed);
+
+    // The session is gone: the probes stop.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let after = ServerStats::get(&stats.autodetect_probes);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(ServerStats::get(&stats.autodetect_probes), after, "no probes once the client is gone");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn rate_control_gets_round_trips_from_our_client() {
+    limit(rate_control_gets_round_trips(false)).await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn rate_control_gets_round_trips_while_the_graphics_go_over_udp() {
+    limit(rate_control_gets_round_trips(true)).await;
 }
 
 /// Polls `condition` every 50 ms until it holds, for up to `within`; how long that took.
@@ -1840,8 +1902,11 @@ async fn when_udp_is_blocked_from_the_start_the_session_runs_on_tcp() {
         let stats = server.stats.clone();
         eventually("frames flow on TCP", || ServerStats::get(&stats.h264_frames_acknowledged) >= 20).await;
         println!("connected and 20 frames acknowledged {:?} after the start, UDP dropped", started.elapsed());
+        assert_eq!(c.udp.get(), UdpState::SettingUp, "the client is still setting UDP up");
         // The setup gives up after 15 s on both ends; the session goes on, on TCP.
         tokio::time::sleep(Duration::from_secs(17)).await;
+        println!("the client's UDP side channel: {:?}", c.udp.get());
+        assert!(matches!(c.udp.get(), UdpState::Failed(_)), "the client says why UDP failed: {:?}", c.udp.get());
         let acked = ServerStats::get(&stats.h264_frames_acknowledged);
         eventually("frames still flow", || ServerStats::get(&stats.h264_frames_acknowledged) > acked + 20).await;
         assert_eq!(relay.down(), 0);
@@ -1872,6 +1937,7 @@ async fn with_udp_off_nothing_is_offered() {
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!((relay.up(), relay.down()), (0, 0), "the client never tried UDP");
+        assert_eq!(c.udp.get(), UdpState::NotOffered);
         c.close.cancel();
         assert_eq!(c.task.await.unwrap(), StopReason::UserClosed);
     })

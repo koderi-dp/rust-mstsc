@@ -12,6 +12,7 @@ mod network;
 mod pointer;
 mod quant_stats;
 mod supervisor;
+pub mod udp;
 
 pub use certificate::{CertificateProblem, ServerCertificate, format_utc};
 pub use clipboard::ClipboardFactory;
@@ -25,6 +26,7 @@ pub use rmstsc_platform::LinkStats;
 pub use input::{InputHandle, InputSource, SessionInput, input_channel};
 pub use pointer::{PointerEvent, PointerShape};
 pub use supervisor::{DisplayReset, RetryNow, SessionEvent, Supervisor};
+pub use udp::{SharedUdp, UdpState};
 mod ironrdp_engine;
 mod pinning;
 

@@ -4,7 +4,7 @@ use std::thread::JoinHandle;
 
 use rmstsc_resilience::{Backoff, Limits, ReconnectController};
 use rmstsc_session::{
-    DisplayReset, InputHandle, IronRdpEngine, NetworkChanges, RetryNow, SessionEvent, SharedFramebuffer, SharedLink, SharedMedia, Supervisor, Target, input_channel, watch_route,
+    DisplayReset, InputHandle, IronRdpEngine, NetworkChanges, RetryNow, SessionEvent, SharedFramebuffer, SharedLink, SharedMedia, SharedUdp, Supervisor, Target, input_channel, watch_route,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -56,6 +56,8 @@ pub struct SessionHandle {
     pub link: SharedLink,
     /// The recent graphics frames and H.264 pictures, for the connection-info panel.
     pub media: SharedMedia,
+    /// The UDP side channel of the current connection, for the connection-info panel.
+    pub udp: SharedUdp,
     /// Ends the wait before the next reconnect attempt (the reconnect card's "Try now").
     pub retry_now: RetryNow,
     /// Resumes the connection after the window lost its graphics device (GPU composition), or with
@@ -96,6 +98,7 @@ pub fn start(
     let framebuffer = engine.framebuffer();
     let link = engine.link();
     let media = engine.media();
+    let udp = engine.udp();
     let (input, source) = input_channel(256);
     let close = CancellationToken::new();
     let network = NetworkChanges::default();
@@ -121,5 +124,5 @@ pub fn start(
             drop(supervisor.await);
         });
     })?;
-    Ok(SessionHandle { input, framebuffer, composed, link, media, retry_now, display_reset, close, thread: Some(thread) })
+    Ok(SessionHandle { input, framebuffer, composed, link, media, udp, retry_now, display_reset, close, thread: Some(thread) })
 }

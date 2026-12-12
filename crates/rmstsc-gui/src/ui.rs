@@ -555,7 +555,7 @@ mod tests {
                     "NETWORK",
                     vec![
                         ("State", "Reconnecting (attempt 12)".to_owned()),
-                        ("Transport", crate::media_rows::transport_row(true)),
+                        ("Transport", crate::media_rows::transport_row(rmstsc_session::UdpState::Failed("unsupported-protocol"))),
                         ("Round-trip time", "1250 ms".to_owned()),
                         ("Receiving", "1000.0 Mbit/s (34.5 GB in total)".to_owned()),
                         ("Sending", "850 kbit/s (34.5 MB in total)".to_owned()),

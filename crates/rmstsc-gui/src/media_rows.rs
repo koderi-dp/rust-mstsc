@@ -1,7 +1,8 @@
 //! The connection-info panel's rows about the picture and the transport: the codec being received,
 //! where H.264 is decoded, where the desktop is composed, the graphics adapter, decode time and
 //! frame size, and the transport. Pure: each row's text from the session's recent frames
-//! (`rmstsc_session::media`) and the window's display path, so every text is unit-tested.
+//! (`rmstsc_session::media`), the UDP side channel's state and the window's display path, so every
+//! text is unit-tested.
 //!
 //! "Recent" is the session's last `RECENT` graphics frames (or decoded pictures), not a time span,
 //! so an idle desktop still shows what the server sent last. A row reads "—" when what it describes
@@ -9,6 +10,7 @@
 
 use std::time::Duration;
 
+use rmstsc_session::UdpState;
 use rmstsc_session::media::{Codec, CodecSet, FrameRecord, MediaSnapshot};
 
 use crate::path::CpuDecode;
@@ -170,11 +172,18 @@ pub fn frame_size_row(snapshot: &MediaSnapshot, composer: Composer) -> String {
     averages(snapshot, composer).map_or(NONE.to_owned(), |(_, bytes, unit)| format!("{}{unit}", format_bytes(bytes)))
 }
 
-/// Transport. IronRDP does not tell its embedder whether the UDP side channel came up (it only
-/// logs it), so with UDP offered the row says just that. Round-trip time and traffic always come
-/// from the TCP socket.
-pub fn transport_row(udp_offered: bool) -> String {
-    if udp_offered { "TCP, UDP offered (use unknown; rows below: TCP only)".to_owned() } else { "TCP".to_owned() }
+/// Transport: TCP, and what the UDP side channel does as IronRDP reports it. Round-trip time and
+/// traffic always come from the TCP socket, which carries only part of the session once the
+/// graphics go over UDP.
+pub fn transport_row(udp: UdpState) -> String {
+    match udp {
+        UdpState::Unknown | UdpState::NotAsked | UdpState::NotOffered => "TCP".to_owned(),
+        UdpState::SettingUp => "TCP (UDP being set up)".to_owned(),
+        UdpState::Established => "TCP (UDP up, not used yet)".to_owned(),
+        UdpState::InUse => "TCP + UDP (rows below: TCP only)".to_owned(),
+        UdpState::Failed(reason) => format!("TCP (UDP failed: {reason})"),
+        UdpState::Closed => "TCP (UDP closed)".to_owned(),
+    }
 }
 
 #[cfg(test)]
@@ -309,8 +318,15 @@ mod tests {
     }
 
     #[test]
-    fn the_transport_says_only_what_the_client_knows() {
-        assert_eq!(transport_row(false), "TCP");
-        assert_eq!(transport_row(true), "TCP, UDP offered (use unknown; rows below: TCP only)");
+    fn the_transport_says_what_the_udp_side_channel_does() {
+        for tcp_only in [UdpState::Unknown, UdpState::NotAsked, UdpState::NotOffered] {
+            assert_eq!(transport_row(tcp_only), "TCP", "{tcp_only:?}");
+        }
+        assert_eq!(transport_row(UdpState::SettingUp), "TCP (UDP being set up)");
+        assert_eq!(transport_row(UdpState::Established), "TCP (UDP up, not used yet)");
+        // The round-trip and traffic rows read the TCP socket only.
+        assert_eq!(transport_row(UdpState::InUse), "TCP + UDP (rows below: TCP only)");
+        assert_eq!(transport_row(UdpState::Failed("handshake-timeout")), "TCP (UDP failed: handshake-timeout)");
+        assert_eq!(transport_row(UdpState::Closed), "TCP (UDP closed)");
     }
 }
