@@ -64,6 +64,13 @@ pub fn pin_bar_visible(shown: bool, pointer_y: f64, pixels_per_point: f64) -> bo
     if shown { pointer_y <= BAR_POINTS * pixels_per_point } else { pointer_y <= EDGE_PIXELS }
 }
 
+/// Whether a window that reports itself maximised goes to full screen instead, as in mstsc: only
+/// while a session is on, and not when it is full screen already (Windows may still report it
+/// maximised then).
+pub fn maximise_to_fullscreen(session: bool, maximised: bool, fullscreen: bool) -> bool {
+    session && maximised && !fullscreen
+}
+
 /// Why the session stopped, in plain words for the dialog.
 pub fn stop_message(reason: StopReason) -> &'static str {
     match reason {
@@ -138,6 +145,39 @@ mod pin_bar_tests {
         // Shown: stays while the pointer is over the bar (40 points tall at 175%: 70 pixels).
         assert!(pin_bar_visible(true, 60.0, ppp));
         assert!(!pin_bar_visible(true, 90.0, ppp));
+    }
+}
+
+#[cfg(test)]
+mod maximise_tests {
+    use super::*;
+
+    #[test]
+    fn maximising_a_session_window_means_full_screen() {
+        // As in mstsc: the maximise button, a double click on the title bar, Win+Up or snapping to
+        // the top edge put a session window into full screen.
+        assert!(maximise_to_fullscreen(true, true, false));
+    }
+
+    #[test]
+    fn without_a_session_maximise_keeps_its_meaning() {
+        // The connection dialog and the certificate prompt.
+        assert!(!maximise_to_fullscreen(false, true, false));
+    }
+
+    #[test]
+    fn a_full_screen_window_is_not_converted_again() {
+        // The window may still report itself maximised while (or just after) it goes full screen;
+        // that must not start another conversion.
+        assert!(!maximise_to_fullscreen(true, true, true));
+    }
+
+    #[test]
+    fn a_normal_window_stays_as_it_is() {
+        // After leaving full screen the window returns to its normal size: no bounce back.
+        assert!(!maximise_to_fullscreen(true, false, false));
+        assert!(!maximise_to_fullscreen(true, false, true));
+        assert!(!maximise_to_fullscreen(false, false, false));
     }
 }
 

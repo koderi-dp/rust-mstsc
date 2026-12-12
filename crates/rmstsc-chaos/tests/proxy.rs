@@ -118,6 +118,49 @@ async fn blackhole_stops_forwarding() {
 }
 
 #[tokio::test]
+async fn holding_upstream_delays_what_clients_send_without_losing_it_and_lets_the_server_speak() {
+    // The server's bytes still reach the client while the client's are held.
+    let greeter = greeting_server(b"hello").await;
+    let proxy = ChaosProxy::start(greeter).await.unwrap();
+    proxy.set_hold_upstream(true);
+    let mut client = TcpStream::connect(proxy.addr()).await.unwrap();
+    let mut buf = [0u8; 5];
+    timeout(Duration::from_secs(1), client.read_exact(&mut buf)).await.unwrap().unwrap();
+    assert_eq!(&buf, b"hello");
+
+    // What the client sends waits in the proxy, and arrives once the hold is lifted.
+    proxy.set_upstream(echo_server().await);
+    let mut client = TcpStream::connect(proxy.addr()).await.unwrap();
+    client.write_all(b"ping").await.unwrap();
+    let mut buf = [0u8; 4];
+    let res = timeout(Duration::from_millis(300), client.read_exact(&mut buf)).await;
+    assert!(res.is_err(), "nothing reaches the server while held");
+    proxy.set_hold_upstream(false);
+    timeout(Duration::from_secs(1), client.read_exact(&mut buf)).await.unwrap().unwrap();
+    assert_eq!(&buf, b"ping");
+}
+
+#[tokio::test]
+async fn holding_downstream_stops_reading_the_server_without_losing_anything() {
+    // While held, what the server sends is not read: it waits in the sockets and arrives once the
+    // hold is lifted. The client's bytes still reach the server.
+    let upstream = echo_server().await;
+    let proxy = ChaosProxy::start(upstream).await.unwrap();
+    let mut client = TcpStream::connect(proxy.addr()).await.unwrap();
+    client.write_all(b"warm").await.unwrap();
+    let mut buf = [0u8; 4];
+    timeout(Duration::from_secs(1), client.read_exact(&mut buf)).await.unwrap().unwrap();
+    proxy.set_hold_downstream(true);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    client.write_all(b"ping").await.unwrap();
+    let res = timeout(Duration::from_millis(300), client.read_exact(&mut buf)).await;
+    assert!(res.is_err(), "nothing comes back while the server is not read");
+    proxy.set_hold_downstream(false);
+    timeout(Duration::from_secs(1), client.read_exact(&mut buf)).await.unwrap().unwrap();
+    assert_eq!(&buf, b"ping");
+}
+
+#[tokio::test]
 async fn counts_accepted_connections() {
     let upstream = echo_server().await;
     let proxy = ChaosProxy::start(upstream).await.unwrap();

@@ -25,14 +25,16 @@ use crate::dialog::{ConnectRequest, ConnectionForm, DisplayChoice};
 use crate::display::{DisplayLadder, LossAction, Mode, REPEAT_LIMIT, StepDown};
 use crate::frame_log::{FrameLog, Redraw};
 use crate::gpu::{Gpu, UiFrame};
+use crate::media_rows::{self, Composer};
 use crate::path::{CpuDecode, Path};
 use crate::remember;
 use crate::resize::{clamp_size, scale_percent};
 use crate::session::{self, SessionHandle, UserEvent};
 use crate::stats::{
-    SessionStats, format_bit_rate, format_bytes, format_duration, format_rate, format_reconnects, format_round_trip,
+    SessionStats, format_bit_rate, format_bytes, format_duration, format_rate, format_reconnects, format_resolution, format_tcp_round_trip,
+    format_udp_round_trip,
 };
-use crate::status::{CARD_TICK, INFO_TICK, Status, next_wake, pin_bar_visible, stop_message};
+use crate::status::{CARD_TICK, INFO_TICK, Status, maximise_to_fullscreen, next_wake, pin_bar_visible, stop_message};
 use crate::ui::{self, InfoPanel, Link, Overlay, PinBar, Scrollbars, UiAction};
 
 /// How dark the frozen picture is drawn behind the reconnect card.
@@ -80,6 +82,8 @@ pub struct Settings {
     pub remote_keys: Option<crate::remote_keys::RemoteKeys>,
     /// `--debug-lose-device-at`: destroy the window's graphics device at these times.
     pub lose_device_at: Option<crate::dump::Schedule>,
+    /// `--log-info-panel`: log the connection-info panel's rows every few seconds while connected.
+    pub log_info_panel: bool,
 }
 
 impl Settings {
@@ -200,6 +204,8 @@ pub struct App {
     handled_gpu_failure: Option<u64>,
     /// `--debug-lose-device-at`, taken from the settings.
     lose_device: Option<crate::dump::Schedule>,
+    /// With `--log-info-panel`: when the panel's rows were last logged.
+    info_logged: Option<Instant>,
     egui: Option<Egui>,
     /// The dialog's fields while it is open.
     form: Option<ConnectionForm>,
@@ -292,6 +298,7 @@ impl App {
             pictures_off: None,
             handled_gpu_failure: None,
             lose_device,
+            info_logged: None,
             egui: None,
             form: None,
             session: None,
@@ -550,6 +557,21 @@ impl App {
         self.apply_size_cap();
     }
 
+    /// A session window that was maximised (title-bar button, double click, Win+Up, snapping to the
+    /// top edge; winit has no event for it, only `Resized`) goes to full screen instead, as in
+    /// mstsc. It is restored first: winit's Windows backend saves the window's placement on
+    /// entering full screen and puts it back on leaving, so a placement saved while maximised would
+    /// come back maximised and bounce straight into full screen again. Restored, leaving full
+    /// screen returns the normal window it had before.
+    fn maximised_to_fullscreen(&self) {
+        let Some(window) = &self.window else { return };
+        if maximise_to_fullscreen(self.session.is_some(), window.is_maximized(), window.fullscreen().is_some()) {
+            tracing::info!("maximised: full screen instead");
+            window.set_maximized(false);
+            self.set_fullscreen(true);
+        }
+    }
+
     fn disconnect(&mut self) {
         if let Some(session) = &self.session {
             session.close();
@@ -766,15 +788,17 @@ impl App {
         self.request_redraw();
     }
 
-    /// The connection-info panel's rows. Round-trip time and traffic come from the OS's statistics of
-    /// the session socket; while reconnecting, or where the OS has none, they read "—".
+    /// The connection-info panel's rows. The TCP round trip and the traffic come from the OS's
+    /// statistics of the session socket; while reconnecting, or where the OS has none, they read
+    /// "—". The UDP round trip is the UDP transport's own, shown while a tunnel is up. The picture
+    /// rows come from the session's recent graphics frames and the display path (`crate::media_rows`).
     fn info_panel(&mut self, link: Link, certificate: &str) -> InfoPanel {
         let now = Instant::now();
-        let (round_trip, receiving, sending) = match self.session.as_ref().and_then(|s| s.link.stats()) {
+        let (tcp_round_trip, receiving, sending) = match self.session.as_ref().and_then(|s| s.link.stats()) {
             Some(stats) => {
                 let traffic = |rate, total| format!("{} ({} in total)", format_bit_rate(rate), format_bytes(total));
                 (
-                    format_round_trip(stats.round_trip),
+                    format_tcp_round_trip(stats.round_trip, stats.min_round_trip),
                     traffic(self.stats.received.sample(now, stats.bytes_in), stats.bytes_in),
                     traffic(self.stats.sent.sample(now, stats.bytes_out), stats.bytes_out),
                 )
@@ -787,23 +811,39 @@ impl App {
             (Link::Connected, Status::Connected) => "Connected".to_owned(),
             (Link::Connected, _) => "Connecting".to_owned(),
         };
-        let (width, height) = self.session_size;
-        let resolution = match self.current.as_ref().and_then(|c| c.scale_factor) {
-            Some(scale) => format!("{width} × {height} at {scale}%"),
-            None => format!("{width} × {height}"),
-        };
+        // The desktop the window shows, which follows the server's size changes.
+        let resolution = format_resolution(
+            self.gpu.as_ref().and_then(Gpu::desktop_size),
+            self.session_size,
+            self.current.as_ref().and_then(|c| c.scale_factor),
+        );
         let scaling = match self.scale {
             ScaleMode::Native => "Native, 1:1 with scrollbars",
             ScaleMode::Fit => "Smart sizing (fit)",
             ScaleMode::Stretch => "Stretched",
         };
         let up_for = self.stats.connected_for(now).map_or("—".to_owned(), format_duration);
+        let composer = match &self.session {
+            None => Composer::None,
+            Some(session) if session.composed.is_some() => Composer::Sink { composing: self.composed_shown.composing },
+            Some(_) => Composer::Framebuffer,
+        };
+        let media = self.session.as_ref().map(|s| s.media.snapshot()).unwrap_or_default();
+        let adapter = media_rows::adapter_row(self.gpu.as_ref().map(|g| {
+            let (backend, name) = g.adapter();
+            (backend, name, g.is_software())
+        }));
+        let udp_state = self.session.as_ref().map_or(rmstsc_session::UdpState::Unknown, |s| s.udp.get());
+        let udp_round_trip = self.session.as_ref().and_then(|s| s.udp.round_trip());
+        let mut network = vec![("State", state), ("Transport", media_rows::transport_row(udp_state))];
+        // Only while a UDP tunnel is up; the graphics' path once they moved onto it.
+        if udp_round_trip.is_some() {
+            network.push(("Round trip, UDP", format_udp_round_trip(udp_round_trip)));
+        }
+        network.extend([("Round trip, TCP", tcp_round_trip), ("Receiving", receiving), ("Sending", sending)]);
         InfoPanel {
             sections: vec![
-                (
-                    "NETWORK",
-                    vec![("State", state), ("Round-trip time", round_trip), ("Receiving", receiving), ("Sending", sending)],
-                ),
+                ("NETWORK", network),
                 (
                     "DISPLAY",
                     vec![
@@ -812,6 +852,12 @@ impl App {
                         ("Regions updated", format_rate(self.stats.updates.per_second(now))),
                         ("Resolution", resolution),
                         ("Scaling", scaling.to_owned()),
+                        ("Codec", media_rows::codec_row(&media, composer)),
+                        ("Decode", media_rows::decode_row(&media, composer, self.path.cpu_decode.as_ref())),
+                        ("Composition", media_rows::composition_row(composer, self.path.cpu_compose.as_deref())),
+                        ("Graphics adapter", adapter),
+                        ("Decode time", media_rows::decode_time_row(&media, composer)),
+                        ("Frame size", media_rows::frame_size_row(&media, composer)),
                     ],
                 ),
                 (
@@ -825,6 +871,23 @@ impl App {
                     ],
                 ),
             ],
+        }
+    }
+
+    /// `--log-info-panel`: the panel's rows, as the panel would show them, at most every 5 s while
+    /// a session is connected. They hold no secrets (sizes, rates, the certificate's mode).
+    fn log_info_panel(&mut self, link: Link, certificate: &str) {
+        const EVERY: Duration = Duration::from_secs(5);
+        let now = Instant::now();
+        let due = self.info_logged.is_none_or(|at| now.duration_since(at) >= EVERY);
+        if !self.settings.log_info_panel || !due || !matches!(self.status, Status::Connected) {
+            return;
+        }
+        self.info_logged = Some(now);
+        for (section, rows) in self.info_panel(link, certificate).sections {
+            for (name, value) in rows {
+                tracing::info!(section, row = name, value = %value, "info panel");
+            }
         }
     }
 
@@ -1189,6 +1252,7 @@ impl App {
             fullscreen && self.session.is_some() && (self.pin_bar_pinned || self.pin_bar_shown || self.info_open);
         let link = if matches!(self.status, Status::Reconnecting { .. }) { Link::Reconnecting } else { Link::Connected };
         let info = (show_pin_bar && self.info_open).then(|| self.info_panel(link, &certificate));
+        self.log_info_panel(link, &certificate);
         let scrollbars = (self.session.is_some() && self.scale == ScaleMode::Native && layout.source.width > 0.0)
             .then(|| self.gpu.as_ref().and_then(|g| g.desktop_size().map(|d| (g.surface_size(), d))))
             .flatten()
@@ -1404,6 +1468,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(gpu) = &mut self.gpu {
                     gpu.resize(size.width, size.height);
                 }
+                self.maximised_to_fullscreen();
                 self.request_redraw();
             }
             WindowEvent::RedrawRequested => {

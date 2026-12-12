@@ -44,8 +44,10 @@ The client is portable: Windows (x64 and ARM64), Linux and macOS. Windows
 comes first and is verified by hand. Linux is built and tested locally (in
 WSL) and in CI from plan 2 on, and gets its features after the Windows work.
 macOS comes later, built and tested only on GitHub Actions macOS runners,
-since there is no Mac for development. The server (plans 5 and 6) stays Windows-only. Consequences for
-the client:
+since there is no Mac for development. The server (plans 5 and 6) is Windows-only: since 2026-12-12
+its core names no OS types and reaches capture, input, the account check, display power, the
+encoder, clipboard and sound through interfaces, but only the Windows implementations exist.
+Consequences for the client:
 
 - Window and input: `winit`. Rendering: `wgpu` (DirectX 12 on Windows, Vulkan
   on Linux, Metal on macOS) with WGSL shaders. Connection dialog and settings:
@@ -75,7 +77,9 @@ Each plan produces working, testable software on its own.
 | 7 | Own transport between our client and our server | A QUIC connection (see "Plan 7 direction" below): video as unreliable datagrams that skip stale frames, input and clipboard on reliable streams, bitrate driven by the congestion signal, connection migration so a network change needs no reconnect; fall back to plain RDP over TCP when UDP is blocked; evaluate AV1 | 4, 5 |
 | 8 | Benchmarks against mstsc and Moonlight | Reconnect time, input-to-photon latency, frame rate, CPU and GPU load on NVIDIA, Intel and Snapdragon; mstsc as the RDP baseline, Moonlight (with a Sunshine host) as the low-latency streaming baseline | 2, 3 (7 for the transport comparison) |
 
-State on 2026-12-11: plans 1 to 4 are merged into `master`. Plan 5 is next.
+State on 2026-12-12: plans 1 to 4 are merged into `master`. Plan 5
+(`docs/superpowers/plans/2026-12-11-standalone-server.md`) has tasks 1 to 6 implemented on
+`feat/standalone-server`, not merged; several hand checks are open (`verification.md`).
 
 Plan 1 is first because resilience is the stated priority, it needs no GPU
 work, and its fault-injection harness is reused by every later plan.
@@ -137,7 +141,7 @@ separate client mode without RDP's sessions, clipboard and drives, and is not pl
 - Live resize depends on an IronRDP change too. When the server has no Display
   Control channel, IronRDP answers a resize request with a full reconnect at the
   new size, and it does not report whether the channel is up. Against the test
-  VM (no Display Control; mstsc caps its window at the session size there) this
+  host (no Display Control; mstsc caps its window at the session size there) this
   dropped the session on every resize and could land on the lock screen. Until
   IronRDP reports Display Control readiness or lets the embedder turn the
   reconnect fallback off, the window scales only (decided 2026-12-10).

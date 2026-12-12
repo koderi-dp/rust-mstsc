@@ -86,8 +86,13 @@ pub fn keepalive_idle(socket: &SockRef<'_>) -> io::Result<Duration> {
 /// What the OS knows about a TCP connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LinkStats {
-    /// The smoothed round-trip time TCP measures from its own acknowledgements.
+    /// The smoothed round-trip time TCP measures from its own acknowledgements. On a link with
+    /// little traffic the receiver's delayed acknowledgements inflate it (tens of milliseconds on
+    /// a LAN whose real round trip is a few).
     pub round_trip: Duration,
+    /// The lowest round trip TCP measured on this connection; `None` where the OS does not say or
+    /// has no sample yet.
+    pub min_round_trip: Option<Duration>,
     /// Bytes received on this connection since it was opened.
     pub bytes_in: u64,
     /// Bytes sent on this connection since it was opened.

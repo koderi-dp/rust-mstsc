@@ -4,14 +4,20 @@
 //! window never calls an OS API itself.
 
 mod accent;
+pub mod capture;
 mod certificates;
 mod clipboard;
 pub mod console;
+pub mod encode;
 mod credentials;
 mod system_keys;
 mod fallback;
 mod gpu_share;
+pub mod inject;
 mod link;
+pub mod logon;
+pub mod power;
+pub mod sound;
 mod ui_font;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -21,7 +27,7 @@ mod windows;
 pub use certificates::{CertificateKey, CertificateStore, MemoryCertificateStore};
 pub use credentials::{CredentialKey, CredentialStore};
 pub use accent::AccentColours;
-pub use clipboard::ClipboardAdapter;
+pub use clipboard::{ClipboardAdapter, ServerClipboard, server_clipboard_supported};
 pub use gpu_share::{AdapterLuid, GpuShareError, ImportedNv12, Nv12Importer, SharedFenceValue, SharedNv12Texture, adapter_luid};
 pub use link::{LinkStats, Liveness, apply_liveness, keepalive_idle, link_stats, unacked_limit};
 pub use system_keys::{CaptureState, KeySink, SystemKeyCapture, is_system_combo, should_capture};
@@ -164,4 +170,18 @@ pub fn lock_keys() -> LockKeyState {
     {
         fallback::lock_keys()
     }
+}
+
+/// The directory for a program's data that belongs to the user and this machine, when the
+/// environment names an absolute one: `%LOCALAPPDATA%` on Windows; elsewhere `$XDG_DATA_HOME`,
+/// or `~/.local/share`.
+pub fn local_data_dir() -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    #[cfg(windows)]
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    #[cfg(not(windows))]
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local").join("share")));
+    base.filter(|b| b.is_absolute())
 }

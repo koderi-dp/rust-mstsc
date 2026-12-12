@@ -30,8 +30,12 @@ enum Step {
     CertificateRejected(u8),
 }
 
-/// Input received by the fake engine: (zero-based engine run, resize width used as a marker).
+/// Input received by the fake engine: (zero-based engine run, resize width used as a marker, or
+/// [`CLIPBOARD`]).
 type Received = Arc<Mutex<Vec<(u32, u16)>>>;
+
+/// Marks a clipboard message among the received input.
+const CLIPBOARD: u16 = u16::MAX;
 
 struct ScriptedEngine {
     scripts: Arc<Mutex<VecDeque<Vec<Step>>>>,
@@ -59,10 +63,13 @@ impl Engine for ScriptedEngine {
         let received = self.received.clone();
         tokio::spawn(async move {
             while let Some(i) = input.recv().await {
-                if let SessionInput::Resize { width, .. } = i {
-                    #[allow(clippy::unwrap_used)]
-                    received.lock().unwrap().push((run, width));
-                }
+                let marker = match i {
+                    SessionInput::Resize { width, .. } => width,
+                    SessionInput::Clipboard(_) => CLIPBOARD,
+                    SessionInput::FastPath(_) => continue,
+                };
+                #[allow(clippy::unwrap_used)]
+                received.lock().unwrap().push((run, marker));
             }
         });
         #[allow(clippy::unwrap_used)]
@@ -411,6 +418,37 @@ async fn input_while_disconnected_is_discarded() {
     #[allow(clippy::unwrap_used)]
     let received = h.received.lock().unwrap().clone();
     assert_eq!(received, [(1, 3)]);
+}
+
+fn clipboard() -> SessionInput {
+    SessionInput::Clipboard(ironrdp_cliprdr::backend::ClipboardMessage::SendInitiateCopy(Vec::new()))
+}
+
+#[tokio::test(start_paused = true)]
+async fn clipboard_messages_reach_the_engine_run_before_it_reports_connected() {
+    // The client's answer to the server's Monitor Ready is made while the engine processes the
+    // server's first messages, and can reach the supervisor before the engine's `Connected` does
+    // (seen against our own server, which sends Monitor Ready at once). Only the engine run knows
+    // whether its clipboard channel can take a message, so clipboard messages go to it whatever the
+    // supervisor has heard; keystrokes while connecting are still discarded.
+    let mut h = setup(vec![
+        vec![Step::Wait(s(1)), Step::Connected, Step::Wait(s(60)), Step::Ended(SessionEnd::TransportLost)],
+        vec![Step::Wait(s(1)), Step::Connected, Step::WaitForClose],
+    ]);
+    assert!(h.input.send(clipboard())); // while the first run connects
+    assert!(h.input.send(resize(1)));
+    settle().await;
+    next_labelled(&mut h, "connected").await;
+    next_labelled(&mut h, "reconnecting:1").await;
+    assert!(h.input.send(resize(2))); // during the backoff
+    assert!(h.input.send(clipboard())); // during the backoff: for the next run to decide
+    next_labelled(&mut h, "connected").await;
+    settle().await;
+    h.close.cancel();
+    collect(&mut h, None).await;
+    #[allow(clippy::unwrap_used)]
+    let received = h.received.lock().unwrap().clone();
+    assert_eq!(received, [(0, CLIPBOARD), (1, CLIPBOARD)]);
 }
 
 #[tokio::test(start_paused = true)]

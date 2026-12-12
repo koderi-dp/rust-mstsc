@@ -119,7 +119,7 @@ logs or the foreground window; "by hand" means the user did it.
 | 3 | Mouse | Pass: move, left click, drag. Right and middle click, double click and wheel not checked separately |
 | 4 | Window size and scaling | Pass by hand: native 1:1 with scrollbars, the window cannot grow past the session, Ctrl+Alt+S switches smart sizing, `--fullscreen` uses the monitor's resolution; no reconnect from any of it |
 | 5 | Full screen toggle; DPI change between monitors | Toggle passes. No second monitor, so the DPI change is not checked |
-| 6 | Clipboard | Pass: text local to remote and remote to local, an image local to remote. Image remote to local and file copy not checked |
+| 6 | Clipboard | Pass: text local to remote and remote to local, an image local to remote. Image remote to local and file copy both ways pass since 2026-12-12 (plan 5 section) |
 | 7 | Audio | Not checked (needs someone listening). The audio channel is on by default |
 | 8 | System keys | Pass by hand in full screen: the Windows key and Alt+Tab act on the VM only. Scripted in a normal window: the Windows key opens the local Start menu |
 | 9 | No stuck Alt after switching away with the mouse | Not checked |
@@ -211,9 +211,140 @@ explained: CPU decode 5 to 8 times slower for 10 s once on battery; one 6 s stre
 frames per second with GPU decode over UDP; one of four default runs ended by the host after
 10 s with "LogoffByUser".
 
+## Plan 5: standalone server on Windows (2026-12-11 and 2026-12-12)
+
+Branch `feat/standalone-server` (tasks 1 to 6, last commit `01b9473`), not merged; IronRDP from
+the fork at `658bf387`. Server: `rmstsc-server` on `nuck10` (inventory below), started in the
+desktop session; client: the Snapdragon laptop. Details and the tables behind these rows are in
+`docs/superpowers/plans/2026-12-11-standalone-server.md`.
+
+Automated checks:
+
+| Command (laptop, 2026-12-12, at `01b9473`) | Result |
+|---|---|
+| `just check` (x64 and ARM64, clippy `-D warnings`) | pass |
+| `just test`'s commands, with `--no-fail-fast` | 601 pass, 4 ignored, 1 fails: `the_system_takes_a_move_by_nothing` ("Access is denied"), because the laptop's lock screen was in front. The capture tests and `the_captured_screen_is_encoded_from_the_gpu` printed "SKIPPED" for the same reason. Not run again unlocked. (Since 2026-12-12 that test prints "SKIPPED" too while another desktop takes the input, and only then) |
+| `just e2e` | pass: 1 input and 27 reconnect tests of the client, 36 server tests (about 145 s) |
+
+CI has not run on this branch (no pull request yet).
+
+Hand checks done:
+
+| Check | Result |
+|---|---|
+| `rmstsc-gui` against the test pattern (2026-12-11) | Pass: the pattern shows; first logon by a real Windows account |
+| mstsc against the server | 2026-12-11: ended with protocol error 0xd06 right after the first picture (the bitmap header gave the scan width in pixels, mstsc requires bytes). Fixed in the fork 2026-12-12; mstsc now connects to `nuck10` and shows the real screen |
+| `rmstsc-gui` controls `nuck10` (2026-12-12) | Pass: the real desktop (2560 x 1600) arrives, keyboard and mouse act on it. The server ran in Administrator's session moved to the console with `tscon`. Started inside a Remote Desktop session it exited with code 1, cause not looked at |
+| Server started with `nuck10`'s display asleep (2026-12-12) | Before the fix it exited (`E_ACCESSDENIED` from `DuplicateOutput`). After it: the server said so in one line and kept running; a client's session started capture 0.8 s after it began |
+| H.264 on the CPU (OpenH264) in a real session on `nuck10`, 2560 x 1600, still desktop with a blinking text cursor | Before the fix of 2026-12-12: 124 s, 486 frames, 451 of them key frames, 71 KiB and 99 ms each on average. After it the end-to-end test sends 10 blinks as 10 ordinary sharp frames, 675 bytes in all (before: 20 frames, 18 key frames, 34 KB); not measured again on `nuck10` |
+
+Encoder measurements (release builds, 2026-12-12; Intel over SSH, where Direct3D 11 and the
+hardware encoder work but screen capture does not):
+
+| What | Result |
+|---|---|
+| OpenH264 on the laptop, its own screen, mains power | 2560 x 1600: about 71 ms for a key frame (250 KB motion quality, 410 KB sharp), 43 to 55 ms for a typed word or a scroll; 1920 x 1080: about 36 ms and 23 to 31 ms; I420 conversion 4 ms and 2 ms. About 14 to 23 frames per second. On battery about 5% slower |
+| GPU encode, Intel Iris Xe (`nuck10`), synthetic text scrolling, from a GPU texture, conversion included | 2560 x 1600: median 9.1 ms (95th percentile 11.9), about 24 KB at QP 30, 87 frames per second back to back; 1920 x 1080: 6.7 ms (8.5), 16 KB, 141 per second. Sharp pass at QP 16: 16.6 and 13.2 ms. Software encoder on its CPU: 24.8 and 14.1 ms |
+| GPU encode, Qualcomm Adreno X2-90 (laptop), same test | 2560 x 1600: median 8.0 ms (95th 9.6), 21 KB; 1920 x 1080: 4.2 ms, 14 KB; a 64 x 16 change 4 to 5 ms, 4 to 7 KB. Software encoder: 6.6 and 4.5 ms |
+| Colour through the video processor, both GPUs | Luma exact, chroma 0.7 to 1.3 levels low (an RGB channel up to about 2 off) |
+| Gradual intra refresh, all three encoders | Not usable: Qualcomm's frames grew to key-frame size after about 25 frames, Intel put an intra stripe in every frame (45 to 59 KB instead of 5 to 25 KB at 1920 x 1080), the software encoder ignored it |
+| Thin coloured text through AVC420 at QP 16 | Black strokes 0.7 to 0.8 mean channel error, red, green and blue strokes 28 to 32: AVC444 would fix it (estimated 2 x 9 ms on Intel, 2 x 8 ms on Qualcomm at 2560 x 1600); not implemented |
+| Sound loopback on the laptop (silence playing) | First frame of a packet 10.1 ms old when read (median; 95th percentile 10.3 ms, longest 165 ms in the first packets); the server's pipeline adds well under 1 ms |
+
+Still to check by hand (all against `nuck10`, server in its desktop session):
+
+- H.264 end to end with `rmstsc-gui`: frames per second while scrolling and dragging a window,
+  the encoder line in the server's log (Intel Quick Sync, GPU input), H.264 in the info panel,
+  text sharp after motion, coloured text, the round trip; `--no-gpu-encode` and `--no-h264` for
+  comparison. mstsc with H.264. The test `the_captured_screen_is_encoded_from_the_gpu` in a
+  desktop session (skipped on 2026-12-12: the laptop's lock screen was in front).
+- The real clipboard: `--no-clipboard` (copies on the laptop during a session and files both
+  ways pass, scripted; see below).
+- Sound: delay against a video's picture by ear, switching or unplugging the output device while
+  it plays; `--no-sound`; the start-up lines.
+- Transport: UDP in use (the info panel's Transport row reads `TCP + UDP`, no "continuing
+  TCP-only" warning, small TCP traffic rows while a video plays); the laptop's network pulled for 10 s and for 75 s (resumes without a password prompt);
+  the time the server takes to notice a really dead link; the client process killed (the session
+  ends at once); `--no-udp`; the firewall's UDP rule missing.
+- Display: a resolution change and a rotation on `nuck10` during a session; the lock screen, a
+  UAC prompt, more than one monitor.
+- Rate control on a congested real link (unit tests only so far; since 2026-12-12 it gets the
+  round trip, see below), and the round trip the server measures against `nuck10`.
+
+Fixes of 2026-12-12 (rate control's round trip, the input test, the Transport row), laptop,
+built against the local fork clone at `a1deb0e1` through a temporary `[patch]` section:
+
+| Check | Result |
+|---|---|
+| `just check` | pass |
+| `just test` | pass (607 tests, 4 ignored) with the laptop locked: the input test printed SKIPPED before and after the run. Unlocked, the input test alone took the strict path (the move by nothing accepted); a whole `just test` run unlocked was not recorded |
+| `just e2e` | pass: 1 input and 27 reconnect tests of the client, 38 server tests (about 225 s) |
+| Rate control's round trip, loopback, debug build | 0 to 2 ms (one 7 ms) at every frame after the first answer, over TCP and with the graphics on UDP; 13 probes in about 3.5 s; none before a client or after it left |
+| Transport row states, end to end | `TCP + UDP` (graphics over UDP), `TCP (UDP being set up)` then `TCP (UDP failed: handshake-timeout)` with UDP dropped, `TCP` against a server without UDP |
+
+The clipboard against `nuck10` (2026-12-12, after `bc903b7`, IronRDP unchanged at `a1deb0e1`, no
+`[patch]` section). Server started by the task `rmstsc-server-test` in the `test` console session;
+client `rmstsc-gui` (release, ARM64) on the laptop, graphics H.264 over UDP, sound on; texts set
+and read by scripts (in the `test` session through one-off scheduled tasks), no keys or clicks.
+
+| Check | Result |
+|---|---|
+| The fault as found | Text copied on `nuck10` did not arrive; the laptop's clipboard then stayed blocked about 10 s. Client log: `Dropping a clipboard message sent before the channel is ready` 3.5 min into the session, then `No answer from the remote clipboard`. The client's clipboard channel never became ready: its answer to the server's Monitor Ready was thrown away (cause below). The server saw nothing wrong |
+| Cause | Our server sends Monitor Ready as soon as the session starts, Windows' host only seconds later. The client's clipboard answers it at once; that answer reached the supervisor before the engine's `Connected` did, and the supervisor discards input while it thinks no connection is up (or drops it when `Connected` arrives). Reproduced in `the_clipboard_channel_comes_up_when_the_clients_answer_beats_connected` (fails every time without the fix) |
+| Text, laptop to `nuck10`, copied before connecting | Pass (fixed client, old and new server): `from-laptop-163131` and others read back on `nuck10` |
+| Text, `nuck10` to laptop | Pass: `from-nuck10-165018` and others; on the laptop by the time the script saw the setting task finish (polled every 0.5 s) |
+| Image, `nuck10` to laptop | Pass: a 37 x 23 bitmap of ARGB(255, 200, 40, 90) read back on the laptop with the same size and colour |
+| Text and image, laptop to `nuck10`, copied during the session | With the shipped client: not announced, because the session window stayed active (a test shell cannot move the activation; as in mstsc, local copies made while the window is active are not sent). With a diagnostic build that announces anyway (`WinClipboard::set_announce_while_active`, not kept): pass, text (`c-164120`, `d-164120`, `again-from-laptop-164208`) and a 41 x 19 bitmap of ARGB(255, 10, 180, 70) |
+| File, laptop to `nuck10` | Not verified. The client offered the file (`InitiateFileCopy`), the server's paste asked for the file list and got it, but no file contents were asked for and nothing was pasted. The paste was scripted (`Shell.Application`, `InvokeVerb('Paste')` on a folder), which may be the cause; not looked into further. (Later: that was the cause; passes, see below) |
+| File, `nuck10` to laptop | Fails: the client's clipboard is created on the window's thread before that thread has COM (`Clipboard thread is not a single-threaded apartment; remote files can't be pasted`, a debug line), so the client cannot put remote files on the laptop's clipboard. Applies against Windows' host too. Not fixed here. (Fixed later, see below) |
+| Server log | Now says `sharing the clipboard with the session` and `stopped sharing the clipboard` per session (info); a clipboard thread without COM would be a warning |
+
+Automated: `this_machines_clipboard_is_shared_both_ways` (ignored: it uses the machine's
+clipboard, puts its text back at the end) runs the real server-side clipboard against our client's
+channel: text and an image each way, about 5 s, passed 3 times on the laptop, and fails without the
+fix. A window station of its own (its own clipboard) would avoid touching the user's clipboard;
+creating one was refused ("Access is denied") in the agent's shell, so it was not used.
+
+Files through the clipboard, and the info panel's rows (2026-12-12, evening). Laptop and
+`nuck10` built against the local fork clone (IronRDP `a1deb0e1` plus `c682814d`, `09d7cf6e`,
+`48e4c07f`, `95b6a8e0`, `b75e996c`, `4af131df`) through a temporary `[patch]` section. `nuck10`
+had rebooted with nobody logged on: `test` was logged on through Windows' host (port 3389) with our
+client, that session moved to the console (`tscon` as SYSTEM) and `rmstsc-server-test` started in
+it. Files set on the clipboard with `Set-Clipboard -Path`; pasted in an Explorer window opened by
+the script on the target folder, through that window's own `Paste` verb (the paste runs in
+`explorer.exe`, as a user's does; IronRDP's live tests paste the same way). Each side: `tiny`
+(14 bytes), `big` (6 291 777 bytes from the laptop, 5 242 957 from `nuck10`), a folder with two
+files (12 or 20 bytes and 70 000 or 90 000 bytes) and a non-ASCII name (`Grüße-žčć-日.txt`,
+`Grüße-šđ-日-nuck.txt`); SHA-256 of every file compared.
+
+| Check | Result |
+|---|---|
+| Laptop to Windows' host (3389), copied before connecting | Pass: 5 files, all hashes equal |
+| Windows' host to laptop | Pass: 5 files, all hashes equal; before the paste the laptop's clipboard offered `FileGroupDescriptorW`, `FileContents`, `Preferred DropEffect` (the old client offered none) |
+| Laptop to `nuck10` (our server), copied before connecting | Pass: 5 files, hashes equal, twice (two server builds) |
+| The old scripted paste (`Shell.Application` `Paste` verb inside PowerShell, scheduled task) | 0 files after 30 s: the file list was fetched, the contents never asked for. Explorer's paste right after: pass. So the failure of the afternoon was the test's paste, not the server |
+| `nuck10` to laptop (our server) | Pass: 5 files, hashes equal, three times (two client builds) |
+| Laptop to `nuck10`, copied during the session | Pass: 2 files (92 bytes, 6 291 777 bytes), hashes equal. The client's window was made inactive by an Explorer window the script opened (no keys or clicks) |
+| Text and images (our server, the client of this section, no diagnostic build) | Pass: text `nuck10` to laptop (`clipset.cmd`), text laptop to `nuck10` copied during the session (`from-laptop-181327 Grüsse`; `clipget.cmd` writes ASCII, so `?` for `ü`), an image 43 x 17 ARGB(255, 30, 120, 210) to the laptop, an image 29 x 31 ARGB(255, 220, 90, 15) to `nuck10` copied during the session |
+| File names in the logs | Before the fork fix both logs had `Sanitized potentially dangerous file path from remote original=pair-…\a.txt` (warn) for each file of a copied folder; after it, none in either log. Contents never appeared |
+| Info panel, against Windows' host (`--log-info-panel`) | `Resolution`: `1280 × 800 at 175%`. `Transport`: `TCP + UDP (traffic rows: TCP only)`. `Round trip, UDP`: `14 ms (lowest 3.0 ms, 139 samples)`. `Round trip, TCP`: `2.4 ms lowest (smoothed 18 ms)` |
+| Info panel, against our server | `Resolution`: `2560 × 1600 (the server's size)` (the client asked for 1280 x 800 at 175%). `Round trip, UDP`: `8.2 ms (lowest 3.0 ms, 7 samples)`, later `5.8 ms (lowest 2.0 ms, 41 samples)`. `Round trip, TCP`: `2.1 ms lowest (smoothed 48 ms)`, `3.7 ms lowest (smoothed 73 ms)`: the idle socket's smoothed estimate is inflated by delayed acknowledgements (`ping` was not run alongside) |
+
+Not checked: a change of `nuck10`'s display mode during a session (the Resolution row follows the
+desktop the window receives; no setting was changed on `nuck10`); files with `--no-clipboard`;
+a paste with Ctrl+V by a person (the scripted Explorer paste uses the same verb).
+
 ## Hardware inventory
 
-For plans 2, 3 and 8. Reported only; no code uses it yet.
+For plans 2, 3, 5 and 8. Reported only; no code uses it yet.
+
+### `nuck10` (2026-12-11)
+
+The test host of plans 2 to 4 (Windows' own Remote Desktop service, `nuck10.lan`) and plan 5's
+server machine. Earlier sections call it "the test VM"; it is a physical machine. Checked over
+SSH on 2026-12-11: a GMKtec NucBox K10, x64, Windows 11 Pro 10.0.26300, Intel Iris Xe graphics
+(the hardware H.264 encoder of plan 5 is Intel's). One monitor, desktop 2560 x 1600. No keyboard
+attached: see "Running it on the test machine" in `reference.md`.
 
 ### Snapdragon X2 Elite Extreme laptop (2026-12-09)
 

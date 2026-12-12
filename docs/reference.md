@@ -1,7 +1,7 @@
 # Reference
 
-Build prerequisites, every option of both clients, certificate handling, exit codes and the manual
-check against a real host. The short version is in the [README](../README.md).
+Build prerequisites, every option of both clients and of the server, certificate handling, exit
+codes and the manual check against a real host. The short version is in the [README](../README.md).
 
 ## Prerequisites
 
@@ -21,7 +21,7 @@ On Linux (tested on Ubuntu 24.04, including WSL):
 ```powershell
 just check   # Windows: cargo check on x64 and ARM64, plus clippy; Linux/macOS: check and clippy for the host
 just test    # unit and supervisor tests (all crates)
-just e2e     # end-to-end reconnect tests against the chaos proxy (run on the host architecture)
+just e2e     # end-to-end tests: client reconnect and input against the chaos proxy, and the server with our client (run on the host architecture)
 ```
 
 ## Run
@@ -58,7 +58,7 @@ cargo run --release -p rmstsc-gui
 
 Without arguments it opens the connection dialog (computer, user name, password, display size, scaling). The password is typed there, held only in memory, and saved only if "Remember password" is ticked, then only in Windows Credential Manager and only after a successful login. `cargo run --release -p rmstsc-gui -- <host> --user <name>` skips the dialog when a saved password exists or `RMSTSC_PASSWORD` is set.
 
-Options: `--port`, `--domain`, `--width` and `--height` (1280 x 800), `--fullscreen` (the session gets the monitor's resolution), `--scale native|fit|stretch` (native 1:1 with scrollbars is the default, as in mstsc), `--cert-sha256`, `--insecure-accept-any-certificate`, `--allow-tls-only`, `--no-sound`, `--no-clipboard`, `--no-udp`, `--no-h264`, `--no-gpu-compose`, `--no-gpu-decode`, `--dump-frames`, `--dump-at`, `--smooth-coarse`, `--smooth-threshold`, `--smooth-debug`, `--remote-keys`, `--debug-lose-device-at`, `--log-graphics`. Exit codes are the same as below.
+Options: `--port`, `--domain`, `--width` and `--height` (1280 x 800), `--fullscreen` (the session gets the monitor's resolution), `--scale native|fit|stretch` (native 1:1 with scrollbars is the default, as in mstsc), `--cert-sha256`, `--insecure-accept-any-certificate`, `--allow-tls-only`, `--no-sound`, `--no-clipboard`, `--no-udp`, `--no-h264`, `--no-gpu-compose`, `--no-gpu-decode`, `--dump-frames`, `--dump-at`, `--smooth-coarse`, `--smooth-threshold`, `--smooth-debug`, `--remote-keys`, `--debug-lose-device-at`, `--log-graphics`, `--log-info-panel` (diagnostic: logs the connection-info panel's rows every 5 s while connected, at info level; they hold sizes, rates and the certificate's mode, nothing secret). Exit codes are the same as below.
 
 `rmstsc-gui` is a GUI-subsystem program on Windows: a double click opens no console window, and started from a terminal it attaches to that terminal's console for its output. PowerShell and cmd therefore do not wait for it, its output can appear after the prompt has returned, and in PowerShell `$LASTEXITCODE` is empty after `& rmstsc-gui`. To wait for it and get its exit code, use `(Start-Process rmstsc-gui -ArgumentList '<host>','--user','<name>' -Wait -PassThru).ExitCode` (PowerShell) or `start /wait rmstsc-gui ...` (cmd).
 
@@ -69,13 +69,16 @@ Display path: with no options the window takes the fastest path, as mstsc does. 
 - the GPU decoder's pictures cannot be used during a session: one warning, and the connection is resumed with the reconnect cookie with H.264 decoded on the CPU from then on (the card reads "The video decoder failed"). This resume does not count as a reconnect attempt, and a login that fails on it is never retried;
 - a graphics device lost three times within a minute steps down: first CPU decode, then the software adapter, then exit with an error (`crates/rmstsc-gui/src/display.rs`).
 
-The negative flags turn pieces off: `--no-h264` (ClearCodec and RemoteFX Progressive instead), `--no-gpu-compose` (compose on the CPU; implies `--no-gpu-decode`) and `--no-gpu-decode` (decode H.264 on the CPU, compose on the GPU). `--h264`, `--gpu-compose` and `--gpu-decode` are still accepted and change nothing. Every connection logs one `display path` line at info level with the codec request, the composition and the decode, and for anything not on the GPU, why. On the Snapdragon laptop the Adreno's decoder decoded one of four synthetic test streams wrongly; against the test host its pictures were identical to CPU decode (`docs/superpowers/plans/2026-12-10-hardware-decode.md`, task 4), so GPU decode stays on there; `--no-gpu-decode` turns it off.
+The negative flags turn pieces off: `--no-h264` (ClearCodec and RemoteFX Progressive instead; every graphics capability set then says AVC is disabled, so no server sends H.264), `--no-gpu-compose` (compose on the CPU; implies `--no-gpu-decode`) and `--no-gpu-decode` (decode H.264 on the CPU, compose on the GPU). `--h264`, `--gpu-compose` and `--gpu-decode` are still accepted and change nothing. Every connection logs one `display path` line at info level with the codec request, the composition and the decode, and for anything not on the GPU, why. On the Snapdragon laptop the Adreno's decoder decoded one of four synthetic test streams wrongly; against the test host its pictures were identical to CPU decode (`docs/superpowers/plans/2026-12-10-hardware-decode.md`, task 4), so GPU decode stays on there; `--no-gpu-decode` turns it off.
 
 Certificates in the window: when the server's certificate is not trusted by the system (and neither `--cert-sha256` nor `--insecure-accept-any-certificate` is given), the window shows the certificate (issued to, issued by, validity, SHA-256 fingerprint) and asks whether to connect. Nothing but the TLS handshake has reached the server at that point, so the password is not sent before the user decides. "Connect" trusts exactly that certificate for this run (reconnects do not ask again); with "Don't ask again for this computer" its fingerprint is also stored in Windows Credential Manager as `rmstsc-cert:<host>:<port>` (host in lower case; a generic credential, which Credential Manager lists with the account prefix as `sha256.rmstsc-cert:<host>:<port>`), and later connections accept it without asking. A computer that later presents a different certificate is asked about again, showing the previous and the new fingerprint. To forget a remembered certificate, remove that entry under Windows Credentials. "Cancel" returns to the connection dialog. The command-line client never asks: there a rejected certificate's fingerprint is logged with the hint to pass `--cert-sha256`.
 
-- The session's resolution is fixed at connect, as in mstsc. Ctrl+Alt+S switches smart sizing, Ctrl+Alt+Enter full screen.
+- The session's resolution is fixed at connect, as in mstsc. Ctrl+Alt+S switches smart sizing, Ctrl+Alt+Enter full screen; maximising the session window (title-bar button, double click, Win+Up) also goes to full screen, and leaving it returns the earlier window.
 - In full screen a toolbar appears at the top edge (pin, connection info, smart sizing, minimise, leave full screen, disconnect), and the Windows key, Alt+Tab, Alt+Esc, Alt+Space, Alt+F4 and Ctrl+Esc go to the remote computer. In a normal window they act locally. Ctrl+Alt+Del cannot be captured by any program.
-- The clipboard (text, images, files) is shared and the session's audio plays locally. As in mstsc, something copied locally while the session window is active is not offered to the remote side; copy it in the other program first, then switch.
+- The toolbar's connection info shows the network (state, transport, round trips, traffic of the TCP connection), the display and the session. Transport says what the UDP side channel does, as IronRDP reports it: `TCP` (UDP off, or the server offers none), `TCP (UDP being set up)`, `TCP (UDP up, not used yet)`, `TCP + UDP (traffic rows: TCP only)` once the graphics travel over UDP, `TCP (UDP failed: <reason>)` (for example `handshake-timeout`) or `TCP (UDP closed)`. The traffic rows always describe the TCP connection alone.
+- Round trips, in tenths of a millisecond below 10 ms. `Round trip, UDP` (only while a UDP tunnel is up) is the UDP transport's own smoothed estimate (RFC 6298; its samples come from the handshake and from acknowledgements of what the client sends over UDP, delayed acknowledgements left out), with its lowest sample and the number of samples: `4.2 ms (lowest 3.1 ms, 57 samples)`. Few samples mean the smoothed value is old. `Round trip, TCP` is the OS's view of the session socket (Windows `SIO_TCP_INFO`, Linux `TCP_INFO`): the lowest round trip measured on the connection first, then the smoothed estimate, which on a link with little traffic mostly measures the peer's delayed acknowledgements: `2.1 ms lowest (smoothed 48 ms)` on an idle LAN. Judge the network's latency by the lowest values and by the UDP row while the graphics go over UDP.
+- Resolution is the session's desktop as it arrives (it follows the server's size changes). The scale factor is shown only where the server gave the session the size the client asked for, since RDP does not confirm the scale factor: against a Windows host `1280 × 800 at 175%`; against a server that keeps its own display's size, as `rmstsc-server` does, `2560 × 1600 (the server's size)`. The display rows include what the last 30 graphics frames used: the codec (`H.264 (AVC444v2)`, `RemoteFX Progressive + ClearCodec`, `Bitmaps (no graphics pipeline)`), where H.264 is decoded and the desktop composed (GPU, or CPU with the reason), the graphics adapter and backend, and the average decode time and H.264 size per frame ("—" without H.264). With `--no-gpu-compose` the client sees only the decoder's pictures: the codec reads just "H.264", and times and sizes are per picture.
+- The clipboard (text, images, files) is shared and the session's audio plays locally. As in mstsc, something copied locally while the session window is active is not offered to the remote side; copy it in the other program first, then switch. Files go both ways, folders included, as in mstsc: copied files are pasted in Explorer (or any program that pastes `FileContents` streams); the remote side reads them only when the paste asks. A paste started by a script inside its own process (for example `Shell.Application`'s `Paste` verb from PowerShell) gets the file list but never the contents; open an Explorer window and paste there. File names and contents are never logged.
 - When the connection drops, a card shows the reconnect countdown with "Try now" and "Disconnect"; the picture stays, dimmed.
 - Windows is the verified platform ([docs/verification.md](verification.md)). On Linux the client builds and its tests run in CI, but saved passwords, clipboard, system keys and the Windows look are not implemented there yet.
 
@@ -90,6 +93,80 @@ Certificates in the window: when the server's certificate is not trusted by the 
 | 4 | Server ended the session deliberately (logoff, administrative disconnect, replaced by another connection, idle or session timeout, access or licensing denial, or a reason the client does not recognise). Recoverable server-side errors (out of memory, a crashed session component, server shutdown or reboot, RDP protocol errors) are retried like a lost link |
 | 5 | Reconnect attempts exhausted or outage too long |
 | 64 | `RMSTSC_PASSWORD` is not set |
+
+## Server
+
+`rmstsc-server` (plan 5, `docs/superpowers/plans/2026-12-11-standalone-server.md`; on the branch `feat/standalone-server`, not yet merged) shares the desktop of the Windows session it runs in over RDP. Our client and mstsc connect to it, see the primary display, type and click, share the clipboard and hear the machine's sound. It is Windows only: its core names no OS types and reaches capture, input, the account check, display power, the encoder, clipboard and sound through interfaces that only `rmstsc-platform` implements, for Windows. On other systems it builds and its tests run, but it cannot share a screen.
+
+What it is not: it does not replace Windows' own Remote Desktop service (that is plan 6). It is an ordinary program inside a logged-on session, so:
+
+- it cannot show the logon screen, the lock screen, a UAC prompt or Ctrl+Alt+Del (the secure desktop), and cannot start a session for a user who is not logged on;
+- it must run in the user's interactive desktop session. Started from SSH, as a service or in session 0 it does not start ("this program does not run in an interactive session"). On the test machine, started inside a Remote Desktop session it exited with code 1; the cause was not looked at. See "Running it on the test machine" below;
+- it serves one session at a time. A client that logs on while a session is live takes it over; since only one account can log on, that is the same user coming back, typically after a dropped link the old session has not noticed yet.
+
+Build (prerequisites as above; ARM64 needs `clang-cl`). H.264 on the CPU uses OpenH264, built from its bundled sources with the MSVC C++ compiler and without assembly (no NASM needed):
+
+```powershell
+cargo build --release -p rmstsc-server                                  # host architecture: target\release\rmstsc-server.exe
+cargo build --release -p rmstsc-server --target x86_64-pc-windows-msvc   # x64, also from an ARM64 machine
+cargo build --release -p rmstsc-server --target aarch64-pc-windows-msvc  # ARM64
+```
+
+Start it in the desktop session to be shared, from a terminal there: `rmstsc-server.exe`. It runs until Ctrl+C. There is no option that takes a password and no general log-level option. Options (all off unless a default is given):
+
+- `--address <IP>`: address to listen on; repeat for several. Default: all IPv4 and all IPv6 addresses (an IPv6 listener takes IPv6 clients only, so IPv4 has its own).
+- `--port <PORT>` (3390): 3389 belongs to Windows' own Remote Desktop service. The UDP side channel uses the same port number.
+- `--allow-any-address`: accept clients from any address. By default only loopback, private (10/8, 172.16/12, 192.168/16), link-local and IPv6 unique-local and link-local addresses may connect; any other connection is closed before anything is read from it.
+- `--data-dir <DIR>` (`%LOCALAPPDATA%\rmstsc-server`): where the certificate is kept.
+- `--test-pattern`: a moving test pattern instead of the screen; input is counted, not injected, and the clipboard and sound are not shared. `--width` (1280) and `--height` (720) set its size, 200 to 8192 each, and need `--test-pattern`.
+- `--no-h264`: every client gets bitmap updates; the graphics pipeline is not offered (for diagnosis).
+- `--no-gpu-encode`: encode H.264 with OpenH264 on the CPU instead of the GPU's encoder (for diagnosis).
+- `--no-clipboard`: do not share the clipboard.
+- `--no-sound`: do not send what the machine plays.
+- `--no-udp`: do not offer the UDP side channel; everything goes over TCP.
+
+At start it prints: the certificate's path and whether it was made now or kept from an earlier run; its SHA-256 fingerprint, to compare with what the client shows; each listening address; whether UDP is offered and on which port; that a client that stops answering is noticed within about 15 s and a dropped client resumes with the reconnect cookie; which client addresses may connect; the one Windows account that can log on; whether the screen or the test pattern is shared; H.264 off or on the CPU when so chosen; whether the clipboard and sound are shared. If the screen cannot be captured at that moment (the display asleep, the lock screen), one more line says why, and the server keeps running. When it cannot start at all it prints the reason and exits with code 1. Its log (info level) also names the H.264 encoder in use, each session's start (and whether it resumed with the cookie) and end, failed logons (without names, passwords or reasons) and whether each client gets H.264 or bitmaps.
+
+Certificate: on the first run it makes a self-signed certificate (RSA 2048, for the computer's name and `localhost`, subject `rmstsc-server`) and keeps it as `server-cert.pem` and `server-key.pem` in the data directory, so a client that accepted it once keeps recognising it. The fingerprint is printed as 64 lower-case hex digits, the SHA-256 over the certificate's DER bytes: the same value the window's certificate prompt shows and `--cert-sha256` takes. Check it against the prompt before clicking "Connect" (with "Don't ask again for this computer" the window remembers it, see "Certificates in the window" above); for the headless client pass it: `rmstsc <host> --port 3390 --user <name> --cert-sha256 <fingerprint>`. Deleting the two files makes a new certificate on the next start, which clients then ask about again.
+
+Firewall (the user adds these; elevated PowerShell, for port 3390):
+
+```powershell
+New-NetFirewallRule -DisplayName 'rmstsc-server (TCP)' -Direction Inbound -Protocol TCP -LocalPort 3390 -Action Allow
+New-NetFirewallRule -DisplayName 'rmstsc-server (UDP)' -Direction Inbound -Protocol UDP -LocalPort 3390 -Action Allow   # optional
+```
+
+TCP is required. UDP carries the graphics to clients that ask for it; without the rule the session stays on TCP (tested on loopback by dropping UDP; with the real firewall rule missing, not yet checked by hand).
+
+Who can log on: only the Windows account the server runs as, with its Windows password, over NLA (CredSSP inside TLS); there is no mode without authentication and encryption. Windows checks the password (Negotiate, as for its own Remote Desktop) and the server then compares the account's security identifier with its own, so another account with a valid password is refused. Failed logons are slowed down per source address: every connection counts as failed until a logon from that address succeeds; the first three cost nothing (a client closing its first connection to ask about the certificate counts as one), then the next one waits 1 s, doubling up to 60 s; an address starts afresh after 15 min without attempts. A connection that must wait is held, not refused, so a real user on a flaky network is slowed down, not locked out. A wrong password is refused and our client does not retry it.
+
+What is shared:
+
+- The screen: the primary display, captured with DXGI Desktop Duplication. To a client whose graphics pipeline takes AVC420 (ours, and mstsc) it goes as H.264 (AVC420), encoded on the capture's GPU with Media Foundation without leaving the GPU: the hardware encoder on that adapter, else Microsoft's software encoder, else OpenH264 on the CPU. At most 3 frames wait for the client's acknowledgement; while the window is full nothing is encoded and the newest picture wins. Areas that stop changing are sent again sharp (64-pixel tiles, still for 300 ms). A client without AVC420, a desktop larger than 3840 x 2160, or `--no-h264` gets bitmap updates of the changed areas. The pointer goes as pointer updates, not in the picture.
+- Input: keys by scancode (with the extended flag), Unicode characters, absolute mouse moves, five buttons and both wheels, and the client's Caps, Num and Scroll Lock state. Keys and buttons still held when a client leaves are released. Nothing logs what was typed or where the pointer went. Injected input goes to whatever window is in front, as a real keyboard's would.
+- The clipboard: text, images and files (folders included), both ways, from the moment the client's clipboard channel is up until the session ends; a client that takes over gets its own, and nothing the first session still sends reaches it. A client's files are pasted on this machine as in an mstsc session: Explorer reads them only when the paste asks (see the client's note above on scripted pastes). File names and contents are never logged.
+- Sound: what the default output device plays (WASAPI loopback), as 16-bit PCM (48 kHz stereo offered first, then 44.1 and 22.05 kHz stereo and mono), only while a client that asked for audio is connected. Silence is not sent. The default device is checked every 500 ms and a change reopens the capture; a removed device is retried every second. About 10 to 11 ms from the sound engine to the connection on the Snapdragon laptop, plus the client's playback buffer.
+
+Display asleep or locked: a display that is asleep, the lock screen, a UAC prompt or Ctrl+Alt+Del all make Windows refuse duplication with "access denied". The server does not stop for it: it says why in one line (what it could find out: the console display's state, whether another desktop takes the input) and each session tries again every second. While a client is connected the server asks Windows to keep the display and system on; at a session's start it wakes a display that is off with a one-pixel pointer move and back, and repeats that every 10 s while capture fails. Over the lock screen or a UAC prompt the client keeps the last picture and its input is refused until the normal desktop returns. Still fatal at start: no display, not an interactive session, a rotated display, OS errors the server cannot explain.
+
+Display changes: the session always has the display's resolution; the client's window size is not followed (no Display Control is offered) and the client scales. A mode change made on the server machine is followed: the client is reactivated at the new size with a new capture, surface and encoder and a key frame.
+
+Reconnect and dead clients: the reconnect cookie is on, so a client whose link dropped resumes the session without the password (the cookie stays inside IronRDP, never logged). After a server restart the cookie is refused and our client logs on once with the password it holds; if that fails it stops and does not retry. Every accepted socket gets the client's liveness settings: TCP keepalive after 5 s idle, 5 probes 1 s apart, and 15 s at most for unacknowledged data. A write that makes no progress for 15 s ends the connection, and no frame acknowledged for 15 s while the window is full ends the session (this also covers graphics lost on UDP; the client then resumes on TCP). A session's capture, display request, clipboard and sound end with it. Not detected: a stuck client while the screen is still (no frame goes missing), and a client that reads but does nothing else (an idle user looks the same). The RDP heartbeat is sent every 5 s of silence to clients that ask for it; it serves the client only.
+
+Known limits (details and numbers in the plan's task notes):
+
+- The secure desktop (lock screen, UAC prompt, Ctrl+Alt+Del) is neither shown nor usable; only plan 6 removes this. Injected input does not reach windows of programs with higher rights (elevated) either.
+- The client's window size is not followed; the client scales. More than one monitor: only the primary display is shared (other monitors not checked).
+- Pointer shapes larger than 384 x 384 are not sent (the limit of RDP's large pointer).
+- Pause: IronRDP's server drops the keyboard event's `EXTENDED1` flag, with which mstsc sends Pause, so Pause arrives as the Ctrl key (from the code; not tried by hand). Our client does not send Pause at all.
+- Gradual intra refresh is not used: all three encoders report it, but on Qualcomm every frame grew to key-frame size and on Intel every frame carried an intra stripe. Key frames go only at the start and on request.
+- AVC444 is not implemented: thin coloured text loses its colour through AVC420 (measured), black text does not. Planned as a task of its own.
+- The GPU path's colour is about one level off in chroma (an RGB channel up to about 2), measured on both GPUs.
+- Rate control raises the motion quantiser on a full acknowledgement window, late acknowledgements, auto-detect's round trip over its lowest (probed every 250 ms during a session, on the TCP connection even while the graphics go over UDP) and the bytes sent against a bandwidth measured around one large write. Our client answers no bandwidth measurement on the UDP tunnel, so with the graphics on UDP rate control has no bandwidth. Not yet watched on a congested real link.
+- OpenH264 is built from source, so it carries no patent licence from Cisco (that covers only Cisco's own binaries). It is the last fallback and the `--no-gpu-encode` encoder.
+- A listening server is an attack surface the client never was; it has had no review of its own. Keep it on networks that are your own (the default address filter does).
+
+Running it on the test machine (`nuck10`, which has no keyboard): log on to it with a Remote Desktop client through Windows' own Remote Desktop service, then, from a prompt inside that session (the test machine used the Administrator account), move the session to the physical console with `tscon <session id> /dest:console` (`query session` shows the id). The Remote Desktop client disconnects, and the session keeps running on the machine's display, unlocked: anyone at that display can use it. Start the server inside that session with a scheduled task set to run only when the user is logged on, started over SSH with `schtasks /run /tn <task name>`; a program started from SSH directly runs in session 0 and cannot capture the screen.
 
 ## Manual check against a real Windows host
 

@@ -111,6 +111,8 @@ impl<E: Engine> Supervisor<E> {
 
     /// Takes the window's input. It is forwarded to the current connection only while one is up;
     /// input that arrives while connecting, backing off or answering a reconnect prompt is discarded.
+    /// Clipboard messages are the exception: they go to the current engine run, which passes on
+    /// only what its clipboard channel can take (see `ClipboardFactory`).
     #[must_use]
     pub fn with_input(mut self, input: InputSource) -> Self {
         self.input = input;
@@ -168,7 +170,10 @@ impl<E: Engine> Supervisor<E> {
                     }
                     ev = rx.recv() => ev,
                     Some(item) = input.recv() => {
-                        if connected {
+                        // Clipboard messages go to the run whatever we have heard: the answer to
+                        // the server's Monitor Ready can come before the engine's `Connected`
+                        // reaches us, and the run knows whether its channel can take them.
+                        if connected || matches!(item, SessionInput::Clipboard(_)) {
                             // Never wait: a full queue means the engine is stuck, and dropped
                             // input is harmless because the window keeps its own key state.
                             drop(run_input.try_send(item));
@@ -186,8 +191,13 @@ impl<E: Engine> Supervisor<E> {
                     None => break SessionEnd::TransportLost,
                     Some(EngineEvent::Ended(end)) => break end,
                     Some(EngineEvent::Connected | EngineEvent::Reconnected) => {
-                        // Drop whatever was queued while no connection was up.
-                        while input.try_recv().is_ok() {}
+                        // Drop whatever was queued while no connection was up, apart from clipboard
+                        // messages (see above).
+                        while let Ok(item) = input.try_recv() {
+                            if matches!(item, SessionInput::Clipboard(_)) {
+                                drop(run_input.try_send(item));
+                            }
+                        }
                         controller.on_connected(now());
                         attempt_baseline = None;
                         drop(out.send(SessionEvent::InputReset).await);

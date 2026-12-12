@@ -7,10 +7,12 @@ pub mod graphics;
 mod graphics_adapter;
 mod input;
 mod link;
+pub mod media;
 mod network;
 mod pointer;
 mod quant_stats;
 mod supervisor;
+pub mod udp;
 
 pub use certificate::{CertificateProblem, ServerCertificate, format_utc};
 pub use clipboard::ClipboardFactory;
@@ -18,16 +20,18 @@ pub use engine::{Engine, EngineEvent};
 pub use framebuffer::{FrameSnapshot, Rect, SharedFramebuffer};
 pub use graphics::{GraphicsSink, GraphicsSinkFactory};
 pub use link::SharedLink;
+pub use media::SharedMedia;
 pub use network::{NetworkChanges, watch_route};
 pub use rmstsc_platform::LinkStats;
 pub use input::{InputHandle, InputSource, SessionInput, input_channel};
 pub use pointer::{PointerEvent, PointerShape};
 pub use supervisor::{DisplayReset, RetryNow, SessionEvent, Supervisor};
+pub use udp::{SharedUdp, UdpRoundTrip, UdpState};
 mod ironrdp_engine;
 mod pinning;
 
 pub use pinning::{format_sha256, parse_sha256_hex};
-pub use ironrdp_engine::{H264Decode, IronRdpEngine, Secret, Target, UdpOffer};
+pub use ironrdp_engine::{H264Decode, IronRdpEngine, Secret, SoundHandlerFactory, Target, UdpOffer};
 
 /// For tests in other crates (feature `test-support`): the adapter the session puts between
 /// IronRDP's graphics pipeline and a [`GraphicsSink`], as an IronRDP handler.

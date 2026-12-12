@@ -16,6 +16,7 @@ mod display;
 mod gpu;
 mod icon;
 mod icons;
+mod media_rows;
 mod path;
 mod remember;
 mod remote_keys;
@@ -148,6 +149,9 @@ pub struct Args {
     /// Diagnostic: destroy the GPU device at these times after connecting, to exercise recovery
     #[arg(long, value_name = "SECONDS,...", value_delimiter = ',', value_parser = dump::parse_seconds)]
     debug_lose_device_at: Vec<f64>,
+    /// Diagnostic: log the connection-info panel's rows every 5 seconds while connected
+    #[arg(long)]
+    log_info_panel: bool,
 }
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
@@ -241,6 +245,7 @@ fn main() -> ExitCode {
         dump: args.dump_frames.map(|dir| dump::DumpPlan::new(dir, &args.dump_at)),
         remote_keys: args.remote_keys.map(remote_keys::RemoteKeys::new),
         lose_device_at: (!args.debug_lose_device_at.is_empty()).then(|| dump::Schedule::new(&args.debug_lose_device_at)),
+        log_info_panel: args.log_info_panel,
     };
     let mut app = app::App::new(settings, event_loop.create_proxy());
     if let Err(e) = event_loop.run_app(&mut app) {
@@ -499,6 +504,12 @@ mod tests {
         ])
         .unwrap();
         assert_eq!((args.debug_lose_device_at.as_slice(), args.dump_at.as_slice()), ([5.0].as_slice(), [15.0].as_slice()));
+    }
+
+    #[test]
+    fn logging_the_info_panel_is_off_by_default() {
+        assert!(!Args::try_parse_from(["rmstsc-gui"]).unwrap().log_info_panel);
+        assert!(Args::try_parse_from(["rmstsc-gui", "host", "--log-info-panel"]).unwrap().log_info_panel);
     }
 
     #[test]

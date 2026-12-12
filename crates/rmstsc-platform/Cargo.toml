@@ -5,10 +5,17 @@ edition.workspace = true
 license.workspace = true
 description = "OS integration that needs unsafe code: the only crate in the workspace allowed to contain it."
 
+[features]
+# `logon::credssp_backend`, for `rmstsc-server`.
+credssp = ["dep:ironrdp-acceptor"]
+
 [dependencies]
 anyhow = "1"
 zeroize = "1"
 ironrdp-cliprdr.workspace = true
+# The standalone server's CredSSP provider choice (`logon`), with the `credssp` feature only: it
+# brings IronRDP's acceptor and its C dependencies, which the window and the CLI do not need.
+ironrdp-acceptor = { workspace = true, optional = true }
 # winit's key codes are the interface for captured system keys.
 winit.workspace = true
 # Shared GPU pictures are opened as wgpu textures (DirectX 12 on Windows).
@@ -23,6 +30,8 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 keyring.workspace = true
 ironrdp-cliprdr-native.workspace = true
+# The server's GPU H.264 encoder (`encode`): Media Foundation, in the fork's native crate.
+ironrdp-egfx-native.workspace = true
 # Only the Windows code logs (fonts not found, store errors).
 tracing.workspace = true
 windows = { workspace = true, features = [
@@ -41,6 +50,27 @@ windows = { workspace = true, features = [
     "Win32_System_Console",
     "Win32_Storage_FileSystem",
     "Win32_Security",
+    # Screen capture (`capture`): DXGI Desktop Duplication on a Direct3D 11 device, the session
+    # and window-station checks, and per-monitor DPI awareness.
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_HiDpi",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_StationsAndDesktops",
+    # The display's power (`power`): its state, a request to keep it on.
+    "Win32_System_Power",
+    "Win32_System_SystemServices",
+    # The server's clipboard thread (`clipboard`) and sound capture (`sound`): COM, WASAPI
+    # loopback of the default output device, its formats and capture times.
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_Multimedia",
+    "Win32_System_Performance",
 ] }
 
 [target.'cfg(windows)'.dev-dependencies]
@@ -56,6 +86,8 @@ windows = { workspace = true, features = [
     "Win32_Graphics_Dxgi",
 ] }
 pollster = "0.4"
+# The encoder's tests decode with the client's decoder (`H264Decoder` trait).
+ironrdp-egfx.workspace = true
 
 # This crate does not inherit the workspace lints, because a crate that inherits them cannot
 # override one of them, and the workspace forbids `unsafe`. It is the one exception (see CLAUDE.md):

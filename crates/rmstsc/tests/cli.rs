@@ -32,7 +32,7 @@ fn metrics_records_outage_duration() {
 }
 
 fn link(round_trip_ms: u64, bytes_in: u64, bytes_out: u64) -> LinkStats {
-    LinkStats { round_trip: ms(round_trip_ms), bytes_in, bytes_out }
+    LinkStats { round_trip: ms(round_trip_ms), min_round_trip: None, bytes_in, bytes_out }
 }
 
 #[test]

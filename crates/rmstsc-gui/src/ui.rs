@@ -463,11 +463,22 @@ fn toolbar(ctx: &Context, bar: &PinBar<'_>, actions: &mut Vec<UiAction>) {
     }
 }
 
-fn info_panel(ctx: &Context, info: &InfoPanel, icons: bool, top: f32, actions: &mut Vec<UiAction>) {
+/// Width of the connection-info panel's content, its label column and its value column (the
+/// grid's 12-point gap between them). Values longer than their column (an adapter's name, the
+/// reason for a fallback) wrap onto further lines, never widening the panel.
+const INFO_WIDTH: f32 = 340.0;
+const INFO_LABEL_WIDTH: f32 = 128.0;
+const INFO_VALUE_WIDTH: f32 = INFO_WIDTH - INFO_LABEL_WIDTH - 12.0;
+
+/// Draws the connection-info panel below `top`; returns its size. Taller than the room below the
+/// toolbar (a small window, large text), its rows scroll.
+fn info_panel(ctx: &Context, info: &InfoPanel, icons: bool, top: f32, actions: &mut Vec<UiAction>) -> Vec2 {
     let secondary = style::secondary(ctx);
-    egui::Area::new(Id::unique("connection-info")).anchor(Align2::CENTER_TOP, egui::vec2(0.0, top)).show(ctx, |ui| {
+    // The frame's top and bottom margins, the title row and some air below the panel.
+    let rows_height = (ctx.content_rect().bottom() - top - 72.0).max(120.0);
+    let shown = egui::Area::new(Id::unique("connection-info")).anchor(Align2::CENTER_TOP, egui::vec2(0.0, top)).show(ctx, |ui| {
         egui::Frame::window(ui.style()).inner_margin(egui::Margin { left: 16, right: 8, top: 8, bottom: 16 }).show(ui, |ui| {
-            ui.set_width(340.0);
+            ui.set_width(INFO_WIDTH);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Connection info").size(16.0).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -476,26 +487,25 @@ fn info_panel(ctx: &Context, info: &InfoPanel, icons: bool, top: f32, actions: &
                     }
                 });
             });
-            for (title, rows) in &info.sections {
-                ui.add_space(6.0);
-                ui.label(RichText::new(*title).size(12.0).color(secondary).strong());
-                egui::Grid::new(("info", *title)).num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
-                    for (label, value) in rows {
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(120.0, 18.0),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                ui.set_min_width(120.0);
-                                ui.label(RichText::new(*label).color(secondary));
-                            },
-                        );
-                        ui.label(value);
-                        ui.end_row();
-                    }
-                });
-            }
+            // Without a minimum height the area gives the rows only part of the room they have.
+            let rows_area = egui::ScrollArea::vertical().min_scrolled_height(rows_height).max_height(rows_height).auto_shrink([false, true]);
+            rows_area.show(ui, |ui| {
+                for (title, rows) in &info.sections {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(*title).size(12.0).color(secondary).strong());
+                    let grid = egui::Grid::new(("info", *title)).num_columns(2).spacing([12.0, 4.0]);
+                    grid.min_col_width(INFO_LABEL_WIDTH).max_col_width(INFO_VALUE_WIDTH).show(ui, |ui| {
+                        for (label, value) in rows {
+                            ui.label(RichText::new(*label).color(secondary));
+                            ui.add(egui::Label::new(value.as_str()).wrap());
+                            ui.end_row();
+                        }
+                    });
+                }
+            });
         });
     });
+    shown.response.rect.size()
 }
 
 #[cfg(test)]
@@ -506,10 +516,15 @@ mod tests {
 
     /// Draws `draw` twice in a tall window (egui sizes an area on its second pass) and returns the
     /// size it reports for the window.
-    fn drawn_size(mut draw: impl FnMut(&Context) -> Vec2) -> Vec2 {
+    fn drawn_size(draw: impl FnMut(&Context) -> Vec2) -> Vec2 {
+        drawn_size_in(egui::vec2(1280.0, 1000.0), draw)
+    }
+
+    /// Like `drawn_size`, in a window of `window` points.
+    fn drawn_size_in(window: Vec2, mut draw: impl FnMut(&Context) -> Vec2) -> Vec2 {
         let ctx = Context::default();
         let input = || egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 1000.0))),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, window)),
             ..Default::default()
         };
         let mut size = Vec2::ZERO;
@@ -528,5 +543,69 @@ mod tests {
         let mut prompt = CertificatePrompt::new("host.lan", 3389, certificate, crate::certificate::CertificateMode::System);
         let size = drawn_size(|ctx| certificate_prompt(ctx, &mut prompt, &mut Vec::new()));
         assert!(size.y > 150.0 && size.y < 520.0, "prompt height {}", size.y);
+    }
+
+    /// Every row the panel has, with the longest values it can show: a long adapter name and the
+    /// longest fallback reasons.
+    fn full_panel() -> InfoPanel {
+        let long_reason = "CPU (the GPU decoder's pictures failed during the session: the shared texture could not be opened on this device)";
+        InfoPanel {
+            sections: vec![
+                (
+                    "NETWORK",
+                    vec![
+                        ("State", "Reconnecting (attempt 12)".to_owned()),
+                        ("Transport", crate::media_rows::transport_row(rmstsc_session::UdpState::Failed("unsupported-protocol"))),
+                        ("Round trip, UDP", "1250 ms (lowest 1250 ms, 18446744073709551615 samples)".to_owned()),
+                        ("Round trip, TCP", "1250 ms lowest (smoothed 1250 ms)".to_owned()),
+                        ("Receiving", "1000.0 Mbit/s (34.5 GB in total)".to_owned()),
+                        ("Sending", "850 kbit/s (34.5 MB in total)".to_owned()),
+                    ],
+                ),
+                (
+                    "DISPLAY",
+                    vec![
+                        ("Frame rate", "60 /s".to_owned()),
+                        ("Regions updated", "240 /s".to_owned()),
+                        ("Resolution", "7680 × 4320 (the server's size)".to_owned()),
+                        ("Scaling", "Native, 1:1 with scrollbars".to_owned()),
+                        ("Codec", "H.264 (AVC420, AVC444v2) + RemoteFX Progressive + ClearCodec + Alpha".to_owned()),
+                        ("Decode", long_reason.to_owned()),
+                        ("Composition", "CPU (the GPU compositor cannot be created: Validation Error: shader module failed to compile)".to_owned()),
+                        ("Graphics adapter", "NVIDIA GeForce RTX 4090 Laptop GPU with an unusually long vendor-supplied name (driver 566.36), DirectX 12".to_owned()),
+                        ("Decode time", "12 ms per picture".to_owned()),
+                        ("Frame size", "1.2 MB per picture".to_owned()),
+                    ],
+                ),
+                (
+                    "SESSION",
+                    vec![
+                        ("Connected for", "2 h 03 min".to_owned()),
+                        ("Reconnects", "2 (last outage 5.8 s)".to_owned()),
+                        ("Clipboard", "Shared".to_owned()),
+                        ("Audio", "Played here".to_owned()),
+                        ("Certificate", "Trusted by the system".to_owned()),
+                    ],
+                ),
+            ],
+        }
+    }
+
+    #[test]
+    fn long_values_wrap_inside_the_info_panel_instead_of_widening_it() {
+        let panel = full_panel();
+        let size = drawn_size(|ctx| info_panel(ctx, &panel, false, 40.0, &mut Vec::new()));
+        // The content width plus the frame's margins (16 + 8) and its stroke.
+        assert!(size.x >= INFO_WIDTH && size.x <= INFO_WIDTH + 30.0, "panel width {}", size.x);
+        // Many rows take two or three lines; the panel still ends above the window's bottom.
+        assert!(size.y > 400.0 && size.y <= 1000.0 - 40.0, "panel height {}", size.y);
+    }
+
+    #[test]
+    fn in_a_short_window_the_info_panel_scrolls_instead_of_running_off_the_screen() {
+        let panel = full_panel();
+        let size = drawn_size_in(egui::vec2(1280.0, 480.0), |ctx| info_panel(ctx, &panel, false, 40.0, &mut Vec::new()));
+        assert!(size.y <= 480.0 - 40.0, "panel height {}", size.y);
+        assert!(size.x <= INFO_WIDTH + 30.0, "panel width {}", size.x);
     }
 }

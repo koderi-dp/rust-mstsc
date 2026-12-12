@@ -31,6 +31,8 @@ use crate::graphics::GraphicsSinkFactory;
 use crate::graphics_adapter::{GraphicsFrame, SinkAdapter};
 use crate::input::SessionInput;
 use crate::link::SharedLink;
+use crate::media::SharedMedia;
+use crate::udp::{SharedUdp, UdpState};
 use crate::pointer::{PointerEvent, PointerShape};
 
 /// IronRDP's own cookie-reconnect budget; our supervisor applies the real policy
@@ -174,8 +176,8 @@ pub struct Target {
     /// the setup succeeds, the dynamic channels the server moves (graphics) go over UDP from then on.
     pub udp: Option<UdpOffer>,
     /// Ask the server for H.264 by advertising the graphics capability sets mstsc advertises.
-    /// Off: IronRDP's default sets, to which a Windows host answers with ClearCodec and RemoteFX
-    /// Progressive.
+    /// Off: IronRDP's default sets with AVC disabled in each, to which a Windows host answers with
+    /// ClearCodec and RemoteFX Progressive and no server sends H.264.
     pub h264: bool,
     /// Where H.264 pictures are decoded; the CPU by default (at 2880 x 1800 GPU decode with
     /// read-back took 12.0 ms per frame, CPU decode 6.3 ms; measured 2026-12-10). Has an effect on
@@ -264,6 +266,44 @@ fn mstsc_graphics_capabilities() -> Vec<CapabilitySet> {
     ]
 }
 
+/// The graphics capability sets advertised with H.264 off: IronRDP's default sets with AVC turned
+/// off in each (`AVC_DISABLED` in 10.x, no `AVC420_ENABLED` in 8.1), and without 10.1, which has
+/// no flags to turn it off.
+///
+/// IronRDP's defaults alone are not enough: it keeps their AVC sets whenever an H.264 decoder is
+/// configured, which it always is on Windows, and MS-RDPEGFX lets a server send AVC420 for any
+/// 10.x set that does not say `AVC_DISABLED`. A Windows host sends H.264 only to a set with
+/// `AVC_THIN_CLIENT`, so it never did; `rmstsc-server` follows the specification and did.
+fn graphics_capabilities_without_avc() -> Vec<CapabilitySet> {
+    use ironrdp_client::config::CapabilitiesV107Flags;
+    ironrdp_client::config::default_capabilities()
+        .into_iter()
+        .filter_map(|set| {
+            Some(match set {
+                CapabilitySet::V8 { flags } => CapabilitySet::V8 { flags },
+                CapabilitySet::V8_1 { flags } => CapabilitySet::V8_1 { flags: flags - CapabilitiesV81Flags::AVC420_ENABLED },
+                CapabilitySet::V10 { flags } => CapabilitySet::V10 { flags: flags | CapabilitiesV10Flags::AVC_DISABLED },
+                CapabilitySet::V10_1 => return None,
+                CapabilitySet::V10_2 { flags } => CapabilitySet::V10_2 { flags: flags | CapabilitiesV10Flags::AVC_DISABLED },
+                CapabilitySet::V10_3 { flags } => CapabilitySet::V10_3 {
+                    flags: (flags - CapabilitiesV103Flags::AVC_THIN_CLIENT) | CapabilitiesV103Flags::AVC_DISABLED,
+                },
+                CapabilitySet::V10_4 { flags } => CapabilitySet::V10_4 { flags: no_avc_104(flags) },
+                CapabilitySet::V10_5 { flags } => CapabilitySet::V10_5 { flags: no_avc_104(flags) },
+                CapabilitySet::V10_6 { flags } => CapabilitySet::V10_6 { flags: no_avc_104(flags) },
+                CapabilitySet::V10_6Err { flags } => CapabilitySet::V10_6Err { flags: no_avc_104(flags) },
+                CapabilitySet::V10_7 { flags } => CapabilitySet::V10_7 {
+                    flags: (flags - CapabilitiesV107Flags::AVC_THIN_CLIENT) | CapabilitiesV107Flags::AVC_DISABLED,
+                },
+            })
+        })
+        .collect()
+}
+
+fn no_avc_104(flags: CapabilitiesV104Flags) -> CapabilitiesV104Flags {
+    (flags - CapabilitiesV104Flags::AVC_THIN_CLIENT) | CapabilitiesV104Flags::AVC_DISABLED
+}
+
 pub struct IronRdpEngine {
     config: Config,
     clipboard: Option<ClipboardFactory>,
@@ -272,6 +312,10 @@ pub struct IronRdpEngine {
     framebuffer: SharedFramebuffer,
     /// The current connection's socket, for its statistics.
     link: SharedLink,
+    /// The recent graphics frames and H.264 pictures, kept across reconnects.
+    media: SharedMedia,
+    /// The UDP side channel of the current connection.
+    udp: SharedUdp,
     /// With a graphics sink: where the current run hears of the sink's completed frames.
     graphics_frames: Option<GraphicsFrameSlot>,
     /// With `Target::ask_about_certificate`: where the validation callback leaves a certificate it
@@ -301,8 +345,23 @@ impl GraphicsFrameSlot {
     }
 }
 
+/// Makes a handler for the audio of each connection (see [`IronRdpEngine::new_with_sound_handler`]).
+pub type SoundHandlerFactory = std::sync::Arc<dyn Fn() -> Box<dyn ironrdp_rdpsnd::client::RdpsndClientHandler> + Send + Sync>;
+
 impl IronRdpEngine {
     pub fn new(target: &Target) -> anyhow::Result<Self> {
+        Self::build(target, None)
+    }
+
+    /// Asks for the session's audio whatever `target.sound` says, and hands it to handlers made by
+    /// `handler` (one per connection) instead of this computer's speakers: for tests, and for an
+    /// embedder that plays it itself. The audio comes on the `RDPSND` static channel; a server that
+    /// offers the dynamic audio channel instead still reaches this computer's speakers.
+    pub fn new_with_sound_handler(target: &Target, handler: SoundHandlerFactory) -> anyhow::Result<Self> {
+        Self::build(target, Some(handler))
+    }
+
+    fn build(target: &Target, sound_handler: Option<SoundHandlerFactory>) -> anyhow::Result<Self> {
         if target.accept_invalid_certificate {
             tracing::warn!("server certificate validation is DISABLED; the connection is open to man-in-the-middle attacks");
         }
@@ -355,6 +414,10 @@ impl IronRdpEngine {
             // The connection does not wait for the UDP setup; see `Target::udp`.
             .with_concurrent_udp_bootstrap(true)
             .with_clipboard(if target.clipboard.is_some() { ClipboardType::Enable } else { ClipboardType::Disable });
+        if let Some(make) = sound_handler {
+            // Attached after IronRDP's own `RDPSND` channel, which it replaces (same type).
+            builder = builder.with_sound(true).with_static_channel(move |_| Some(ironrdp_rdpsnd::client::Rdpsnd::new(make())));
+        }
         let udp_version = match target.udp {
             None => None,
             Some(UdpOffer::V1) => Some(UdpVersion::V1),
@@ -364,16 +427,18 @@ impl IronRdpEngine {
         if let Some(version) = udp_version {
             builder = builder.with_udp_offer_version(version);
         }
-        if target.h264 {
-            builder = builder.with_graphics_capabilities(Some(mstsc_graphics_capabilities()));
-        }
+        builder = builder.with_graphics_capabilities(Some(if target.h264 {
+            mstsc_graphics_capabilities()
+        } else {
+            graphics_capabilities_without_avc()
+        }));
         // On the GPU, Media Foundation falls back to the CPU by itself when the GPU cannot decode.
         // A decoder is made for each connection; with a sink factory that follows the window's
         // display, its settings are those of the display when the connection starts.
         #[cfg(windows)]
-        {
+        let decoder = {
             use ironrdp_client::h264::H264DecoderFactory;
-            let decoder = match target.graphics.clone().filter(GraphicsSinkFactory::follows_display) {
+            Some(match target.graphics.clone().filter(GraphicsSinkFactory::follows_display) {
                 None => H264DecoderFactory::media_foundation_with(media_foundation_options(target)),
                 Some(graphics) => {
                     let decode = target.decode;
@@ -381,9 +446,14 @@ impl IronRdpEngine {
                         H264DecoderFactory::media_foundation_with(decoder_options(decode, Some(&graphics))).create()
                     })
                 }
-            };
-            builder = builder.with_h264_decoder(Some(decoder));
-        }
+            })
+        };
+        // Elsewhere IronRDP's default decoder, as the builder has it.
+        #[cfg(not(windows))]
+        let decoder = ironrdp_client::h264::H264DecoderFactory::platform_default();
+        // Every decoder is timed for the connection-info panel; it decodes as it would unwrapped.
+        let media = SharedMedia::default();
+        builder = builder.with_h264_decoder(decoder.map(|d| crate::media::timed_factory(d, media.clone())));
         if let Some(domain) = &target.domain {
             builder = builder.with_domain(domain.clone());
         }
@@ -391,8 +461,9 @@ impl IronRdpEngine {
         if let Some(sinks) = target.graphics.clone() {
             let slot = GraphicsFrameSlot::default();
             let frames = slot.clone();
+            let media = media.clone();
             let handlers = ironrdp_client::config::GraphicsHandlerFactory::new(move || {
-                Box::new(SinkAdapter::new(sinks.create(), frames.sender()))
+                Box::new(SinkAdapter::new(sinks.create(), frames.sender()).with_media(media.clone()))
             });
             builder = builder.with_graphics_handler(Some(handlers));
             graphics_frames = Some(slot);
@@ -418,6 +489,8 @@ impl IronRdpEngine {
             silence_timeout: target.silence_timeout,
             framebuffer: SharedFramebuffer::new(),
             link,
+            media,
+            udp: SharedUdp::default(),
             graphics_frames,
             rejected,
         })
@@ -433,6 +506,18 @@ impl IronRdpEngine {
     /// handing the engine to the supervisor.
     pub fn link(&self) -> SharedLink {
         self.link.clone()
+    }
+
+    /// The recent graphics frames and H.264 pictures of every engine run, for the window's
+    /// connection-info panel.
+    pub fn media(&self) -> SharedMedia {
+        self.media.clone()
+    }
+
+    /// The UDP side channel of the current connection, for the window's connection-info panel.
+    /// [`UdpState::Unknown`] between runs.
+    pub fn udp(&self) -> SharedUdp {
+        self.udp.clone()
     }
 }
 
@@ -579,6 +664,7 @@ impl Engine for IronRdpEngine {
         let framebuffer = self.framebuffer.clone();
         let clipboard = self.clipboard.clone();
         let link = self.link.clone();
+        let udp = self.udp.clone();
         let graphics_frames = self.graphics_frames.clone();
         let rejected = self.rejected.clone();
         let (done_tx, done_rx) = oneshot::channel::<()>();
@@ -590,11 +676,12 @@ impl Engine for IronRdpEngine {
                 Ok(rt) => {
                     let local = tokio::task::LocalSet::new();
                     let picture = Picture { framebuffer, graphics_frames };
-                    let run = drive(config, clipboard, silence_timeout, picture, rejected, thread_events.clone(), input, close);
+                    let run = drive(config, clipboard, silence_timeout, picture, rejected, udp.clone(), thread_events.clone(), input, close);
                     let end = local.block_on(&rt, run);
                     // However the run ended, the duplicate must not keep its connection open. Before
                     // `Ended`: the supervisor may then start the next run, which attaches its own socket.
                     link.detach();
+                    udp.set(UdpState::Unknown);
                     if let Some(end) = end {
                         drop(thread_events.blocking_send(EngineEvent::Ended(end)));
                     }
@@ -627,6 +714,10 @@ pub(crate) enum Action {
     /// A changed part of the remote desktop, to apply to the framebuffer.
     Update(DesktopUpdate),
     Pointer(PointerEvent),
+    /// The UDP side channel's state changed.
+    Udp(UdpState),
+    /// A UDP tunnel came up: its statistics, for the window.
+    UdpStats(ironrdp_client::rdp::UdpTransportStats),
     /// IronRDP asks whether to resume with the reconnect cookie; `response` carries our answer back.
     Prompt { attempt: u32, response: oneshot::Sender<AutoReconnectDecision> },
     /// The engine run is over.
@@ -659,6 +750,11 @@ pub(crate) fn map_output_event(event: RdpOutputEvent) -> Action {
             rgba: pointer.bitmap_data.as_slice().into(),
         })),
         RdpOutputEvent::AutoReconnecting { response, attempt, .. } => Action::Prompt { attempt, response },
+        RdpOutputEvent::UdpTransport(state) => {
+            tracing::info!(?state, "UDP side channel");
+            Action::Udp(state.into())
+        }
+        RdpOutputEvent::UdpTransportStats(stats) => Action::UdpStats(stats),
         RdpOutputEvent::LogonError(info) => {
             // Only the type is logged; the notification data can contain user details.
             tracing::warn!(error_type = ?info.error_type, "server reported a logon error");
@@ -759,6 +855,7 @@ async fn drive(
     silence_timeout: Option<Duration>,
     Picture { framebuffer, graphics_frames }: Picture,
     rejected: Option<RejectedSlot>,
+    udp: SharedUdp,
     events: mpsc::Sender<EngineEvent>,
     mut input_rx: mpsc::Receiver<SessionInput>,
     close: CancellationToken,
@@ -777,6 +874,11 @@ async fn drive(
     let mut client = RdpClient::new(config, out_tx)
         .with_auto_reconnect(IRONRDP_RECONNECT_ATTEMPTS)
         .with_desktop_updates();
+    // Whether the current clipboard channel takes the local clipboard's messages (see `clipboard`).
+    let clipboard_gate = clipboard.clone();
+    if let Some(gate) = &clipboard_gate {
+        gate.run_started();
+    }
     if let Some(clipboard) = clipboard {
         client = client.with_cliprdr_backend_factory(Box::new(clipboard));
     }
@@ -803,6 +905,12 @@ async fn drive(
             }
             Some(item) = input_rx.recv(), if !close_sent => {
                 // Input is not a sign of life from the server, so the deadline is left alone.
+                // The supervisor passes clipboard messages on whatever it knows of the connection;
+                // the channel's own state decides here.
+                if matches!(item, SessionInput::Clipboard(_)) && !clipboard_gate.as_ref().is_some_and(ClipboardFactory::accepts_messages) {
+                    tracing::debug!("clipboard message dropped: the clipboard channel has not asked for one yet");
+                    continue;
+                }
                 if input.try_send(map_input(item)).is_err() {
                     tracing::debug!("IronRDP input queue full or closed; input dropped");
                 }
@@ -919,6 +1027,14 @@ async fn drive(
                     return None;
                 }
                 break SessionEnd::ConnectFailed(ConnectFailure::Certificate);
+            }
+            Action::Udp(state) => {
+                udp.set(state);
+                None
+            }
+            Action::UdpStats(stats) => {
+                udp.set_stats(stats);
+                None
             }
             Action::End(end) => break end,
             Action::Ignore => None,
@@ -1089,6 +1205,12 @@ mod tests {
         assert!(on.config.channels().sound);
         assert_eq!(on.config.connector().audio_playback_mode, Some(ironrdp_connector::AudioPlaybackMode::Client));
     }
+    #[test] fn engine_with_a_sound_handler_asks_for_audio() {
+        let handler: SoundHandlerFactory = std::sync::Arc::new(|| Box::new(ironrdp_rdpsnd::client::NoopRdpsndBackend));
+        let on = IronRdpEngine::new_with_sound_handler(&secure_target(), handler).unwrap();
+        assert!(on.config.channels().sound);
+        assert_eq!(on.config.connector().audio_playback_mode, Some(ironrdp_connector::AudioPlaybackMode::Client));
+    }
     #[test] fn engine_uses_udp_only_when_asked() {
         let mut t = secure_target();
         t.udp = None;
@@ -1109,7 +1231,21 @@ mod tests {
             CapabilitiesV103Flags as V103, CapabilitiesV104Flags as V104, CapabilitySet as Set,
         };
         let off = IronRdpEngine::new(&secure_target()).unwrap();
-        assert_eq!(off.config.channels().egfx_capabilities, None, "off: IronRDP's default sets");
+        // Off: IronRDP's default sets with AVC turned off in each, so that no server sends H.264
+        // (a server may send AVC420 for any 10.x set without AVC_DISABLED, whatever else it says).
+        // 10.1 has no flags to turn it off and is left out. Raw bits: 0x02 small cache, 0x20 AVC
+        // disabled (0x10 in 8.1 is AVC420 enabled, so it is not set).
+        assert_eq!(off.config.channels().egfx_capabilities, Some(vec![
+            Set::V10_7 { flags: ironrdp_client::config::CapabilitiesV107Flags::from_bits_retain(0x22) },
+            Set::V10_6 { flags: V104::from_bits_retain(0x22) },
+            Set::V10_5 { flags: V104::from_bits_retain(0x22) },
+            Set::V10_4 { flags: V104::from_bits_retain(0x22) },
+            Set::V10_3 { flags: V103::from_bits_retain(0x20) },
+            Set::V10_2 { flags: V10::from_bits_retain(0x22) },
+            Set::V10 { flags: V10::from_bits_retain(0x22) },
+            Set::V8_1 { flags: V81::from_bits_retain(0x02) },
+            Set::V8 { flags: V8::from_bits_retain(0x02) },
+        ]));
         let mut t = secure_target();
         t.h264 = true;
         let on = IronRdpEngine::new(&t).unwrap();
@@ -1386,6 +1522,8 @@ mod tests {
         assert!(matches!(map_output_event(RdpOutputEvent::AutoReconnected), Action::Reconnected));
         // Pointer events reach the window (pointer_events_are_mapped); other unhandled events are ignored.
         assert!(matches!(map_output_event(RdpOutputEvent::LoginComplete), Action::Ignore));
+        let udp = RdpOutputEvent::UdpTransport(ironrdp_client::rdp::UdpTransportState::InUse);
+        assert!(matches!(map_output_event(udp), Action::Udp(UdpState::InUse)));
         let user = RdpOutputEvent::Terminated(Ok(R::UserInitiated));
         assert!(matches!(map_output_event(user), Action::End(SessionEnd::UserClosed)));
         let server = RdpOutputEvent::Terminated(Ok(R::ServerInitiated));
