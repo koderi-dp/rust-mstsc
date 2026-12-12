@@ -16,7 +16,8 @@ pub enum SessionInput {
 
 /// The window's end of the input path. Cloneable and never blocks. It outlives engine runs: the
 /// supervisor forwards input to whichever connection is current, and discards input that arrives
-/// while no connection is up, so stale keystrokes are never replayed into a new session.
+/// while no connection is up, so stale keystrokes are never replayed into a new session (clipboard
+/// messages are judged by the clipboard channel instead; see `Supervisor::with_input`).
 #[derive(Clone, Debug)]
 pub struct InputHandle(mpsc::Sender<SessionInput>);
 

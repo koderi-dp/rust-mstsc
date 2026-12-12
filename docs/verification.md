@@ -258,8 +258,8 @@ Still to check by hand (all against `nuck10`, server in its desktop session):
   text sharp after motion, coloured text, the round trip; `--no-gpu-encode` and `--no-h264` for
   comparison. mstsc with H.264. The test `the_captured_screen_is_encoded_from_the_gpu` in a
   desktop session (skipped on 2026-12-12: the laptop's lock screen was in front).
-- The real clipboard: text and images both ways, a file from the laptop into Explorer and back;
-  `--no-clipboard`.
+- The real clipboard: a copy on the laptop while the session window is inactive (see the
+  clipboard section below), a file from the laptop into Explorer and back; `--no-clipboard`.
 - Sound: delay against a video's picture by ear, switching or unplugging the output device while
   it plays; `--no-sound`; the start-up lines.
 - Transport: UDP in use (the info panel's Transport row reads `TCP + UDP`, no "continuing
@@ -281,6 +281,29 @@ built against the local fork clone at `a1deb0e1` through a temporary `[patch]` s
 | `just e2e` | pass: 1 input and 27 reconnect tests of the client, 38 server tests (about 225 s) |
 | Rate control's round trip, loopback, debug build | 0 to 2 ms (one 7 ms) at every frame after the first answer, over TCP and with the graphics on UDP; 13 probes in about 3.5 s; none before a client or after it left |
 | Transport row states, end to end | `TCP + UDP` (graphics over UDP), `TCP (UDP being set up)` then `TCP (UDP failed: handshake-timeout)` with UDP dropped, `TCP` against a server without UDP |
+
+The clipboard against `nuck10` (2026-12-12, after `bc903b7`, IronRDP unchanged at `a1deb0e1`, no
+`[patch]` section). Server started by the task `rmstsc-server-test` in the `test` console session;
+client `rmstsc-gui` (release, ARM64) on the laptop, graphics H.264 over UDP, sound on; texts set
+and read by scripts (in the `test` session through one-off scheduled tasks), no keys or clicks.
+
+| Check | Result |
+|---|---|
+| The fault as found | Text copied on `nuck10` did not arrive; the laptop's clipboard then stayed blocked about 10 s. Client log: `Dropping a clipboard message sent before the channel is ready` 3.5 min into the session, then `No answer from the remote clipboard`. The client's clipboard channel never became ready: its answer to the server's Monitor Ready was thrown away (cause below). The server saw nothing wrong |
+| Cause | Our server sends Monitor Ready as soon as the session starts, Windows' host only seconds later. The client's clipboard answers it at once; that answer reached the supervisor before the engine's `Connected` did, and the supervisor discards input while it thinks no connection is up (or drops it when `Connected` arrives). Reproduced in `the_clipboard_channel_comes_up_when_the_clients_answer_beats_connected` (fails every time without the fix) |
+| Text, laptop to `nuck10`, copied before connecting | Pass (fixed client, old and new server): `from-laptop-163131` and others read back on `nuck10` |
+| Text, `nuck10` to laptop | Pass: `from-nuck10-165018` and others; on the laptop by the time the script saw the setting task finish (polled every 0.5 s) |
+| Image, `nuck10` to laptop | Pass: a 37 x 23 bitmap of ARGB(255, 200, 40, 90) read back on the laptop with the same size and colour |
+| Text and image, laptop to `nuck10`, copied during the session | With the shipped client: not announced, because the session window stayed active (a test shell cannot move the activation; as in mstsc, local copies made while the window is active are not sent). With a diagnostic build that announces anyway (`WinClipboard::set_announce_while_active`, not kept): pass, text (`c-164120`, `d-164120`, `again-from-laptop-164208`) and a 41 x 19 bitmap of ARGB(255, 10, 180, 70) |
+| File, laptop to `nuck10` | Not verified. The client offered the file (`InitiateFileCopy`), the server's paste asked for the file list and got it, but no file contents were asked for and nothing was pasted. The paste was scripted (`Shell.Application`, `InvokeVerb('Paste')` on a folder), which may be the cause; not looked into further |
+| File, `nuck10` to laptop | Fails: the client's clipboard is created on the window's thread before that thread has COM (`Clipboard thread is not a single-threaded apartment; remote files can't be pasted`, a debug line), so the client cannot put remote files on the laptop's clipboard. Applies against Windows' host too. Not fixed here |
+| Server log | Now says `sharing the clipboard with the session` and `stopped sharing the clipboard` per session (info); a clipboard thread without COM would be a warning |
+
+Automated: `this_machines_clipboard_is_shared_both_ways` (ignored: it uses the machine's
+clipboard, puts its text back at the end) runs the real server-side clipboard against our client's
+channel: text and an image each way, about 5 s, passed 3 times on the laptop, and fails without the
+fix. A window station of its own (its own clipboard) would avoid touching the user's clipboard;
+creating one was refused ("Access is denied") in the agent's shell, so it was not used.
 
 ## Hardware inventory
 

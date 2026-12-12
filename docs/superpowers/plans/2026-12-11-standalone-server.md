@@ -310,6 +310,25 @@ conversion.
   routes the file stream messages and drives the lock timeouts. Tested only that the thread starts
   and stops without touching the laptop's clipboard; the server role of `WinClipboard` and files
   are for the hand check.)
+  2026-12-12, on `nuck10`: nothing was shared, and the laptop's clipboard blocked for 10 s after a
+  copy on `nuck10`. The cause was in our client, and only our fast server showed it: the server
+  sends Monitor Ready as the session starts, the client's clipboard answers at once, and that
+  answer reached the supervisor before the engine's `Connected`, so it was discarded as input
+  without a connection; the client's channel never became ready. Fixed in `rmstsc-session`:
+  clipboard messages always go to the engine run, which passes them on only once its channel has
+  asked (Monitor Ready; `ClipboardFactory::accepts_messages`), so a copy made while connecting or
+  for the previous channel is still dropped. Tests:
+  `the_clipboard_channel_comes_up_when_the_clients_answer_beats_connected` (e2e, fake server
+  clipboard, fails every time without the fix), the supervisor's
+  `clipboard_messages_reach_the_engine_run_before_it_reports_connected`, and the ignored
+  `this_machines_clipboard_is_shared_both_ways`: the real `MachineClipboard` (now public, for it)
+  against our client's channel, text and an image each way, on the machine's clipboard (its text
+  is put back). The server now logs each share's start and end (info) and warns when the
+  clipboard's thread gets no COM apartment. Verified on `nuck10`: text both ways, an image both
+  ways (laptop to `nuck10` only with a diagnostic client that announces while its window is active,
+  since a script cannot deactivate it); files not (see `docs/verification.md`: the client cannot
+  receive files because its clipboard thread has no COM; the scripted paste on `nuck10` never asked
+  for the contents).
 - [x] Sound: WASAPI loopback capture of the default output device in `rmstsc-platform`, sent over
   the sound channel as 16-bit PCM (offered: 48 kHz stereo first, then 44.1 and 22.05 kHz stereo,
   44.1 and 22.05 kHz mono), on the `RDPSND` static channel. ADPCM, G.711 and GSM exist in IronRDP

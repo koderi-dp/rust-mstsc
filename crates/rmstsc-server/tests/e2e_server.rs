@@ -1311,6 +1311,339 @@ async fn text_and_images_are_copied_both_ways_while_a_client_is_connected() {
     .await;
 }
 
+/// Our client's clipboard as the real one behaves: asked for its format list (Monitor Ready), it
+/// answers on its own, at once, through the session's input, as the Windows backend does through
+/// the window's `ClipboardToSession`; the test does not wait for `Connected` first.
+struct AnsweringClientClipboard {
+    events: mpsc::UnboundedSender<(usize, Clip)>,
+    input: Arc<std::sync::Mutex<Option<InputHandle>>>,
+}
+
+impl CliprdrBackendFactory for AnsweringClientClipboard {
+    fn build_cliprdr_backend(&self) -> Box<dyn CliprdrBackend> {
+        Box::new(AnsweringBackend { inner: RecordingClipboard { end: CLIENT, events: self.events.clone() }, input: self.input.clone() })
+    }
+}
+
+#[derive(Debug)]
+struct AnsweringBackend {
+    inner: RecordingClipboard,
+    input: Arc<std::sync::Mutex<Option<InputHandle>>>,
+}
+
+ironrdp_svc::impl_as_any!(AnsweringBackend);
+
+impl CliprdrBackend for AnsweringBackend {
+    fn temporary_directory(&self) -> &str {
+        self.inner.temporary_directory()
+    }
+    fn client_capabilities(&self) -> ClipboardGeneralCapabilityFlags {
+        self.inner.client_capabilities()
+    }
+    fn on_ready(&mut self) {
+        self.inner.on_ready();
+    }
+    fn on_request_format_list(&mut self) {
+        self.inner.on_request_format_list();
+        if let Some(input) = self.input.lock().unwrap().as_ref() {
+            input.send(SessionInput::Clipboard(ClipboardMessage::SendInitiateCopy(Vec::new())));
+        }
+    }
+    fn on_process_negotiated_capabilities(&mut self, capabilities: ClipboardGeneralCapabilityFlags) {
+        self.inner.on_process_negotiated_capabilities(capabilities);
+    }
+    fn on_remote_copy(&mut self, available_formats: &[ClipboardFormat]) {
+        self.inner.on_remote_copy(available_formats);
+    }
+    fn on_format_data_request(&mut self, request: FormatDataRequest) {
+        self.inner.on_format_data_request(request);
+    }
+    fn on_format_data_response(&mut self, response: FormatDataResponse<'_>) {
+        self.inner.on_format_data_response(response);
+    }
+    fn on_file_contents_request(&mut self, _request: FileContentsRequest) {}
+    fn on_file_contents_response(&mut self, _response: FileContentsResponse<'_>) {}
+    fn on_lock(&mut self, _data_id: LockDataId) {}
+    fn on_unlock(&mut self, _data_id: LockDataId) {}
+}
+
+/// The server's clipboard channel answers Monitor Ready's format list straight away, faster than
+/// Windows' own host (whose clipboard process starts after the logon). The client's answer, sent
+/// by its clipboard the moment it is asked, must reach the server, or the client's channel never
+/// becomes ready and every paste on either side waits for nothing (seen on `nuck10`, 2026-12-12).
+#[tokio::test]
+async fn the_clipboard_channel_comes_up_when_the_clients_answer_beats_connected() {
+    limit(async {
+        for round in 0..3 {
+            let (events, mut rx) = mpsc::unbounded_channel();
+            let state = Arc::new(std::sync::Mutex::new(FakeClipboardState::default()));
+            let access = FakeClipboard { state: state.clone(), events: events.clone() };
+            let server = spawn_server(move |c| c.injected_clipboard = Some(InjectedClipboard(Arc::new(access)))).await;
+
+            let slot = Arc::new(std::sync::Mutex::new(None));
+            let mut t = target(server.addr, "user", "pass", server.sha256);
+            t.clipboard = Some(ClipboardFactory::new(Box::new(AnsweringClientClipboard { events: events.clone(), input: slot.clone() })));
+            let engine = IronRdpEngine::new(&t).unwrap();
+            let (input, source) = input_channel(64);
+            // As the window does: the clipboard's way into the session is set when it starts.
+            *slot.lock().unwrap() = Some(input.clone());
+            let supervisor = Supervisor::new(engine, ReconnectController::new(Backoff::default(), Limits::default())).with_input(source);
+            let (tx, mut session) = mpsc::channel(256);
+            let close = CancellationToken::new();
+            let task = tokio::spawn(supervisor.run(tx, close.clone()));
+            // The supervisor starts the engine run, then its thread is busy (this test's runtime
+            // is the supervisor's) while the connection comes up on the engine's own thread: the
+            // engine's `Connected` and the clipboard's answer to Monitor Ready both wait for it.
+            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_secs(3));
+            wait_for(&mut session, |e| matches!(e, SessionEvent::Connected)).await;
+            tokio::spawn(async move { while session.recv().await.is_some() {} });
+
+            let up = timeout(Duration::from_secs(5), async {
+                clip(&mut rx, 0, Clip::Ready).await;
+                clip(&mut rx, CLIENT, Clip::Ready).await;
+            })
+            .await;
+            assert!(up.is_ok(), "round {round}: the server never got the client's format list, so neither side is ready");
+            // The client's side is ready too: a paste reaches the server.
+            assert!(input.send(SessionInput::Clipboard(ClipboardMessage::SendInitiatePaste(TEXT))));
+            let pasted = timeout(Duration::from_secs(5), clip(&mut rx, 0, Clip::DataRequest(TEXT.0))).await;
+            assert!(pasted.is_ok(), "round {round}: the client's channel is not ready, so its paste never left");
+
+            close.cancel();
+            assert_eq!(task.await.unwrap(), StopReason::UserClosed);
+        }
+    })
+    .await;
+}
+
+/// This machine's clipboard as text, through PowerShell (UTF-8 both ways); `None` if it holds none.
+fn machine_clipboard_text() -> Option<String> {
+    let out = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", "[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-Clipboard -Raw"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "Get-Clipboard failed: {}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8(out.stdout).unwrap();
+    // PowerShell ends its output with a line break of its own.
+    let text = text.strip_suffix("\r\n").unwrap_or(&text);
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+/// Puts `text` on this machine's clipboard, through PowerShell.
+fn set_machine_clipboard_text(text: &str) {
+    use std::io::Write as _;
+    let mut child = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Console]::InputEncoding = [Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd())",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+    assert!(child.wait().unwrap().success(), "Set-Clipboard failed");
+}
+
+/// Runs a PowerShell command in a single-threaded apartment (as `System.Windows.Forms` needs) and
+/// returns what it printed.
+fn powershell_sta(command: &str) -> String {
+    let out = std::process::Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-STA", "-Command", command]).output().unwrap();
+    assert!(out.status.success(), "PowerShell failed: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// Waits for `blocking` (which reads this machine's clipboard, so the server's clipboard asks the
+/// client for the data) while answering every data request the client gets with `answer`.
+async fn answering_until<T: Send + 'static>(
+    rx: &mut mpsc::UnboundedReceiver<(usize, Clip)>,
+    input: &InputHandle,
+    blocking: impl FnOnce() -> T + Send + 'static,
+    answer: impl Fn(u32) -> Option<Vec<u8>>,
+) -> (T, Vec<u32>) {
+    let mut task = tokio::task::spawn_blocking(blocking);
+    let mut asked = Vec::new();
+    loop {
+        tokio::select! {
+            done = &mut task => return (done.unwrap(), asked),
+            Some((from, got)) = rx.recv() => {
+                if let (CLIENT, Clip::DataRequest(format)) = (from, got) {
+                    asked.push(format);
+                    let response = match answer(format) {
+                        Some(data) => FormatDataResponse::new_data(data),
+                        None => FormatDataResponse::new_error(),
+                    };
+                    assert!(input.send(SessionInput::Clipboard(ClipboardMessage::SendFormatData(response))));
+                }
+            }
+        }
+    }
+}
+
+/// UTF-16LE bytes as text, up to the first NUL.
+fn from_utf16z(data: &[u8]) -> String {
+    let units: Vec<u16> = data.as_chunks::<2>().0.iter().map(|&pair| u16::from_le_bytes(pair)).take_while(|&u| u != 0).collect();
+    String::from_utf16_lossy(&units)
+}
+
+/// The real server-side clipboard end to end: this machine's clipboard (`MachineClipboard`:
+/// IronRDP's `WinClipboard` in the server role, on its own thread) shared with our client's
+/// clipboard channel, whose local end is the recording backend that answers Monitor Ready by
+/// itself, as the Windows one does. Text both ways, an image both ways.
+///
+/// Ignored: there is only one clipboard per Windows session (a window station of its own would
+/// give one, but creating one is refused in some environments), so it uses the user's. The text
+/// found there is put back at the end; anything else on it (an image, files) is lost.
+/// `cargo test -p rmstsc-server --test e2e_server -- --ignored this_machines_clipboard`
+#[tokio::test]
+#[ignore = "uses this machine's clipboard (its text is restored, other content is not)"]
+async fn this_machines_clipboard_is_shared_both_ways() {
+    if !rmstsc_platform::server_clipboard_supported() {
+        return;
+    }
+    let saved = machine_clipboard_text();
+    let outcome = tokio::spawn(limit(machine_clipboard_both_ways())).await;
+    match &saved {
+        Some(text) => set_machine_clipboard_text(text),
+        None => drop(powershell_sta("Add-Type -AssemblyName System.Windows.Forms; [Windows.Forms.Clipboard]::Clear()")),
+    }
+    if let Err(error) = outcome {
+        std::panic::resume_unwind(error.into_panic());
+    }
+}
+
+async fn machine_clipboard_both_ways() {
+    let (events, mut rx) = mpsc::unbounded_channel();
+    let server = spawn_server(|c| c.injected_clipboard = Some(InjectedClipboard(Arc::new(rmstsc_server::MachineClipboard)))).await;
+    let slot = Arc::new(std::sync::Mutex::new(None));
+    let mut t = target(server.addr, "user", "pass", server.sha256);
+    t.clipboard = Some(ClipboardFactory::new(Box::new(AnsweringClientClipboard { events: events.clone(), input: slot.clone() })));
+    let engine = IronRdpEngine::new(&t).unwrap();
+    let (input, source) = input_channel(64);
+    *slot.lock().unwrap() = Some(input.clone());
+    let supervisor = Supervisor::new(engine, ReconnectController::new(Backoff::default(), Limits::default())).with_input(source);
+    let (tx, mut session) = mpsc::channel(256);
+    let close = CancellationToken::new();
+    let task = tokio::spawn(supervisor.run(tx, close.clone()));
+    // As on `nuck10`: the client's answer to Monitor Ready is ready before the supervisor hears
+    // `Connected` (see `the_clipboard_channel_comes_up_when_the_clients_answer_beats_connected`).
+    tokio::task::yield_now().await;
+    std::thread::sleep(Duration::from_secs(3));
+    wait_for(&mut session, |e| matches!(e, SessionEvent::Connected)).await;
+    tokio::spawn(async move { while session.recv().await.is_some() {} });
+    let wait = Duration::from_secs(15);
+    timeout(wait, clip(&mut rx, CLIENT, Clip::Ready)).await.expect("the clipboard channel came up");
+    assert_eq!(ServerStats::get(&server.stats.clipboard_shares_started), 1);
+
+    // This machine to the client: text.
+    let text = format!("from this machine {} Grüße", std::process::id());
+    let copied = text.clone();
+    tokio::task::spawn_blocking(move || set_machine_clipboard_text(&copied)).await.unwrap();
+    let formats = timeout(wait, async {
+        loop {
+            match rx.recv().await {
+                Some((CLIENT, Clip::RemoteCopy(formats))) if formats.contains(&TEXT.0) => break formats,
+                Some(_) => {}
+                None => panic!("the clipboard events ended"),
+            }
+        }
+    })
+    .await
+    .expect("the server announced this machine's text");
+    assert!(formats.contains(&TEXT.0), "{formats:?}");
+    assert!(input.send(SessionInput::Clipboard(ClipboardMessage::SendInitiatePaste(TEXT))));
+    let pasted = timeout(wait, async {
+        loop {
+            match rx.recv().await {
+                Some((CLIENT, Clip::DataResponse(data))) => break data,
+                Some(_) => {}
+                None => panic!("the clipboard events ended"),
+            }
+        }
+    })
+    .await
+    .expect("the client got the text");
+    assert_eq!(from_utf16z(&pasted.expect("data, not an error")), text);
+
+    // This machine to the client: an image.
+    tokio::task::spawn_blocking(|| {
+        powershell_sta(
+            "Add-Type -AssemblyName System.Windows.Forms, System.Drawing; $b = New-Object System.Drawing.Bitmap 7, 5; \
+             $g = [System.Drawing.Graphics]::FromImage($b); $g.Clear([System.Drawing.Color]::FromArgb(255, 200, 40, 90)); $g.Dispose(); \
+             [Windows.Forms.Clipboard]::SetImage($b)",
+        )
+    })
+    .await
+    .unwrap();
+    timeout(wait, async {
+        loop {
+            match rx.recv().await {
+                Some((CLIENT, Clip::RemoteCopy(formats))) if formats.contains(&IMAGE.0) => break,
+                Some(_) => {}
+                None => panic!("the clipboard events ended"),
+            }
+        }
+    })
+    .await
+    .expect("the server announced this machine's image");
+    assert!(input.send(SessionInput::Clipboard(ClipboardMessage::SendInitiatePaste(IMAGE))));
+    let pasted = timeout(wait, async {
+        loop {
+            match rx.recv().await {
+                Some((CLIENT, Clip::DataResponse(data))) => break data,
+                Some(_) => {}
+                None => panic!("the clipboard events ended"),
+            }
+        }
+    })
+    .await
+    .expect("the client got the image")
+    .expect("data, not an error");
+    // A DIB: its header's size, then the width and height.
+    let header = |i: usize| i32::from_le_bytes(pasted[i..i + 4].try_into().unwrap());
+    assert!(header(0) >= 40, "a BITMAPINFOHEADER or larger: {}", header(0));
+    assert_eq!((header(4), header(8).abs()), (7, 5));
+
+    // The client to this machine: text, read back by a program here.
+    let text = format!("from the client {} Grüße", std::process::id());
+    assert!(input.send(SessionInput::Clipboard(ClipboardMessage::SendInitiateCopy(vec![ClipboardFormat::new(TEXT)]))));
+    // The server takes the clipboard (its data is fetched when a program asks).
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let data = utf16z(&text);
+    let (read, asked) = timeout(wait, answering_until(&mut rx, &input, machine_clipboard_text, |format| (format == TEXT.0).then(|| data.clone())))
+        .await
+        .expect("a program here read the client's text");
+    assert_eq!(read.as_deref(), Some(text.as_str()), "asked for {asked:?}");
+
+    // The client to this machine: an image.
+    let image = dib(7);
+    assert!(input.send(SessionInput::Clipboard(ClipboardMessage::SendInitiateCopy(vec![ClipboardFormat::new(IMAGE)]))));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (read, asked) = timeout(
+        wait,
+        answering_until(
+            &mut rx,
+            &input,
+            || {
+                powershell_sta(
+                    "Add-Type -AssemblyName System.Windows.Forms; $i = [Windows.Forms.Clipboard]::GetImage(); \
+                     if ($i) { '{0}x{1}' -f $i.Width, $i.Height } else { 'no image' }",
+                )
+            },
+            |format| (format == IMAGE.0).then(|| image.clone()),
+        ),
+    )
+    .await
+    .expect("a program here read the client's image");
+    assert_eq!(read, "2x2", "asked for {asked:?}");
+
+    close.cancel();
+    assert_eq!(task.await.unwrap(), StopReason::UserClosed);
+    eventually("the share stops when the session ends", || ServerStats::get(&server.stats.clipboard_shares_stopped) == 1).await;
+}
+
 #[tokio::test]
 async fn with_the_clipboard_off_nothing_is_shared() {
     limit(async {

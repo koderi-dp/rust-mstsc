@@ -45,7 +45,7 @@ use tracing::{info, warn};
 
 pub use address::AddressPolicy;
 pub use auth::Authentication;
-pub use clipboard::{ClipboardAccess, ClipboardShare};
+pub use clipboard::{ClipboardAccess, ClipboardShare, MachineClipboard};
 pub use certificate::{default_data_dir, format_sha256};
 pub use ironrdp_server::Credentials;
 pub use input::InputSink;
@@ -368,7 +368,7 @@ impl Server {
         let clipboard_access: Option<Arc<dyn ClipboardAccess>> = match (&config.injected_clipboard, config.clipboard) {
             (_, false) => None,
             (Some(injected), true) => Some(injected.0.clone()),
-            (None, true) if own_machine && rmstsc_platform::server_clipboard_supported() => Some(Arc::new(clipboard::RealClipboard)),
+            (None, true) if own_machine && rmstsc_platform::server_clipboard_supported() => Some(Arc::new(clipboard::MachineClipboard)),
             (None, true) => None,
         };
         let sound_access: Option<Arc<dyn SoundAccess>> = match (&config.injected_sound, config.sound) {

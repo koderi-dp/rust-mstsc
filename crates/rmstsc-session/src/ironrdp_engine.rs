@@ -871,6 +871,11 @@ async fn drive(
     let mut client = RdpClient::new(config, out_tx)
         .with_auto_reconnect(IRONRDP_RECONNECT_ATTEMPTS)
         .with_desktop_updates();
+    // Whether the current clipboard channel takes the local clipboard's messages (see `clipboard`).
+    let clipboard_gate = clipboard.clone();
+    if let Some(gate) = &clipboard_gate {
+        gate.run_started();
+    }
     if let Some(clipboard) = clipboard {
         client = client.with_cliprdr_backend_factory(Box::new(clipboard));
     }
@@ -897,6 +902,12 @@ async fn drive(
             }
             Some(item) = input_rx.recv(), if !close_sent => {
                 // Input is not a sign of life from the server, so the deadline is left alone.
+                // The supervisor passes clipboard messages on whatever it knows of the connection;
+                // the channel's own state decides here.
+                if matches!(item, SessionInput::Clipboard(_)) && !clipboard_gate.as_ref().is_some_and(ClipboardFactory::accepts_messages) {
+                    tracing::debug!("clipboard message dropped: the clipboard channel has not asked for one yet");
+                    continue;
+                }
                 if input.try_send(map_input(item)).is_err() {
                     tracing::debug!("IronRDP input queue full or closed; input dropped");
                 }

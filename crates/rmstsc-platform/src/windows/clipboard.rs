@@ -54,7 +54,12 @@ impl ServerThread {
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         std::thread::Builder::new().name("rmstsc-clipboard".into()).spawn(move || {
             // SAFETY: No reserved pointer; balanced below on this thread when it succeeded.
-            let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+            let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+            if let Err(error) = com.ok() {
+                // Text and images still work; OLE, which pasting the client's files needs, does not.
+                tracing::warn!(%error, "the clipboard's thread has no single-threaded apartment: the client's files cannot be pasted here");
+            }
+            let com = com.is_ok();
             match WinClipboard::with_file_transfer(BoxedProxy(to_client), FILE_TRANSFER) {
                 Ok(clipboard) => {
                     // SAFETY: Always safe to call.

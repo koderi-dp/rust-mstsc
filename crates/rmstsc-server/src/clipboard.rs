@@ -24,7 +24,7 @@ use ironrdp_cliprdr::pdu::{
 use ironrdp_server::{CliprdrServerFactory, ServerEvent, ServerEventSender};
 use rmstsc_platform::ServerClipboard;
 use tokio::sync::mpsc::UnboundedSender;
-use tracing::{debug, warn};
+use tracing::{info, warn};
 
 use crate::gfx::EventSlot;
 use crate::stats::ServerStats;
@@ -48,10 +48,11 @@ pub trait ClipboardAccess: Send + Sync + 'static {
     fn share(&self, to_client: Box<dyn ClipboardMessageProxy>) -> anyhow::Result<Box<dyn ClipboardShare>>;
 }
 
-/// The real clipboard, through the platform.
-pub(crate) struct RealClipboard;
+/// This machine's clipboard, through the platform. The server uses it where it acts on the machine
+/// (the real screen and input); tests that need the real clipboard inject it.
+pub struct MachineClipboard;
 
-impl ClipboardAccess for RealClipboard {
+impl ClipboardAccess for MachineClipboard {
     fn share(&self, to_client: Box<dyn ClipboardMessageProxy>) -> anyhow::Result<Box<dyn ClipboardShare>> {
         Ok(Box::new(ServerClipboard::start(to_client)?))
     }
@@ -81,7 +82,7 @@ impl CliprdrBackendFactory for ClipboardFactory {
         match self.access.share(Box::new(to_client)) {
             Ok(share) => {
                 ServerStats::bump(&self.stats.clipboard_shares_started);
-                debug!("sharing the clipboard with the session");
+                info!("sharing the clipboard with the session");
                 Box::new(SessionClipboard { inner: Some(share.backend()), share: Some(share), live, stats: self.stats.clone() })
             }
             Err(error) => {
@@ -150,7 +151,7 @@ impl Drop for SessionClipboard {
         drop(self.inner.take());
         if self.share.take().is_some() {
             ServerStats::bump(&self.stats.clipboard_shares_stopped);
-            debug!("stopped sharing the clipboard");
+            info!("stopped sharing the clipboard");
         }
     }
 }
