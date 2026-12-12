@@ -145,9 +145,11 @@ pub enum CaptureError {
     /// The session is disconnected (someone else's Remote Desktop client took it over, or it was
     /// left without one); there is nothing to capture until it is connected again.
     SessionDisconnected,
-    /// Windows refused to duplicate the desktop: a secure desktop (the lock screen, a UAC prompt,
-    /// Ctrl+Alt+Del) is showing, which only a SYSTEM process may capture.
-    AccessDenied,
+    /// Windows refused to duplicate the desktop (`E_ACCESSDENIED`). The error code is the same
+    /// whether the display is asleep or a secure desktop (the lock screen, a UAC prompt,
+    /// Ctrl+Alt+Del, which only a SYSTEM process may capture) is showing; [`Refusal`] says what
+    /// could be found out besides.
+    AccessDenied(Refusal),
     /// The current display mode cannot be duplicated (for example 8 bits per pixel, or no DWM).
     Unsupported,
     /// Other programs already use all duplications Windows allows (four per session).
@@ -161,7 +163,52 @@ pub enum CaptureError {
     Os { what: &'static str, code: i32, message: String },
 }
 
+/// What was found out when Windows refused to duplicate the screen; `None` where it could not be
+/// told.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Refusal {
+    /// The console display is off (asleep). Unknown outside the console session.
+    pub display_off: Option<bool>,
+    /// A desktop other than this process's is taking the input: the lock screen, a UAC prompt or
+    /// Ctrl+Alt+Del (the secure desktop), or a screen saver's.
+    pub secure_desktop: Option<bool>,
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const SECURE: &str = "a secure desktop (the lock screen, a UAC prompt or Ctrl+Alt+Del) is in front";
+        match (self.display_off, self.secure_desktop) {
+            (Some(true), Some(true)) => write!(f, "the display is off (asleep), and {SECURE}"),
+            (Some(true), Some(false)) => write!(f, "the display is off (asleep)"),
+            (Some(true), None) => write!(f, "the display is off (asleep); whether the lock screen shows as well is unknown"),
+            (Some(false) | None, Some(true)) => write!(f, "{SECURE}, which only a SYSTEM process may capture"),
+            (Some(false), Some(false)) => {
+                write!(f, "the reason is unknown: the display is on and the normal desktop is in front")
+            }
+            (Some(false), None) => write!(f, "the display is on; the lock screen or a UAC prompt may be showing"),
+            (None, Some(false)) => write!(f, "the normal desktop is in front; the display may be off (asleep)"),
+            (None, None) => write!(f, "the display may be off (asleep), or the lock screen or a UAC prompt may be showing"),
+        }
+    }
+}
+
 impl CaptureError {
+    /// Whether the error can pass by itself, so that trying again later may succeed: the display
+    /// asleep, the lock screen or a UAC prompt, a mode change or desktop switch in progress, other
+    /// programs' captures, a disconnected session. Not transient: another OS, no display at all,
+    /// not an interactive session (session 0, SSH, a service), a rotated display (a setting), and
+    /// unexplained OS errors.
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Self::AccessDenied(_)
+            | Self::AccessLost
+            | Self::Unsupported
+            | Self::TooManyCaptures
+            | Self::SessionDisconnected => true,
+            Self::NotSupported | Self::NoDisplay | Self::NotInteractive | Self::Rotated | Self::Os { .. } => false,
+        }
+    }
+
     /// Whether the error means that this machine or process cannot capture at all here (no
     /// display, not an interactive session, another OS), as opposed to a fault.
     pub fn is_unavailable_here(&self) -> bool {
@@ -183,9 +230,7 @@ impl fmt::Display for CaptureError {
                  start it in the logged-on user's desktop session"
             ),
             Self::SessionDisconnected => write!(f, "the session is disconnected, so it has no screen to capture"),
-            Self::AccessDenied => {
-                write!(f, "Windows refused to duplicate the screen (the lock screen or a UAC prompt is showing)")
-            }
+            Self::AccessDenied(refusal) => write!(f, "Windows refused to duplicate the screen: {refusal}"),
             Self::Unsupported => write!(f, "the current display mode cannot be duplicated"),
             Self::TooManyCaptures => write!(f, "too many programs are capturing the screen already"),
             Self::Rotated => write!(f, "the display is rotated, which screen capture does not support yet"),
@@ -372,8 +417,63 @@ mod tests {
     fn only_missing_capability_counts_as_unavailable_here() {
         assert!(CaptureError::NotInteractive.is_unavailable_here());
         assert!(CaptureError::NoDisplay.is_unavailable_here());
-        assert!(!CaptureError::AccessDenied.is_unavailable_here());
+        assert!(!CaptureError::AccessDenied(Refusal::default()).is_unavailable_here());
         assert!(!CaptureError::Os { what: "x", code: 1, message: String::new() }.is_unavailable_here());
+    }
+
+    #[test]
+    fn only_conditions_that_can_pass_are_transient() {
+        let transient = [
+            CaptureError::AccessDenied(Refusal::default()),
+            CaptureError::AccessDenied(Refusal { display_off: Some(true), secure_desktop: Some(false) }),
+            CaptureError::AccessLost,
+            CaptureError::Unsupported,
+            CaptureError::TooManyCaptures,
+            CaptureError::SessionDisconnected,
+        ];
+        for error in transient {
+            assert!(error.is_transient(), "{error:?} can pass");
+        }
+        let lasting = [
+            CaptureError::NotSupported,
+            CaptureError::NoDisplay,
+            CaptureError::NotInteractive,
+            CaptureError::Rotated,
+            CaptureError::Os { what: "x", code: 1, message: String::new() },
+        ];
+        for error in lasting {
+            assert!(!error.is_transient(), "{error:?} does not pass by itself");
+        }
+    }
+
+    #[test]
+    fn a_refusal_claims_only_what_was_found_out() {
+        let text = |display_off, secure_desktop| CaptureError::AccessDenied(Refusal { display_off, secure_desktop }).to_string();
+        // Nothing known: both causes are named as possible, neither is claimed.
+        let unknown = text(None, None);
+        assert!(unknown.contains("may be off") && unknown.contains("may be showing"), "{unknown}");
+        // The display known off and the normal desktop in front: the display is asleep.
+        let asleep = text(Some(true), Some(false));
+        assert!(asleep.contains("display is off") && !asleep.contains("lock screen"), "{asleep}");
+        // Off, desktop unknown: off is claimed, the lock screen is not.
+        let off_only = text(Some(true), None);
+        assert!(off_only.contains("display is off") && off_only.contains("unknown"), "{off_only}");
+        // Both known.
+        let both = text(Some(true), Some(true));
+        assert!(both.contains("display is off") && both.contains("secure desktop"), "{both}");
+        // A secure desktop with the display on or unknown: no claim about sleep.
+        for display_off in [Some(false), None] {
+            let secure = text(display_off, Some(true));
+            assert!(secure.contains("secure desktop") && !secure.contains("asleep"), "{secure}");
+        }
+        // The display on: sleep is not offered as a reason.
+        let on = text(Some(false), None);
+        assert!(!on.contains("asleep") && on.contains("may be showing"), "{on}");
+        let neither = text(Some(false), Some(false));
+        assert!(neither.contains("unknown") && !neither.contains("asleep"), "{neither}");
+        // The normal desktop in front, display unknown: sleep is possible, not claimed.
+        let normal = text(None, Some(false));
+        assert!(normal.contains("may be off") && !normal.contains("lock screen"), "{normal}");
     }
 
     #[cfg(not(windows))]

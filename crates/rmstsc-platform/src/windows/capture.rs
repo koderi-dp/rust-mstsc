@@ -25,14 +25,18 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
 };
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
-use windows::Win32::System::StationsAndDesktops::{GetProcessWindowStation, GetUserObjectInformationW, UOI_FLAGS, USEROBJECTFLAGS};
-use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::System::StationsAndDesktops::{
+    CloseDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS, GetProcessWindowStation, GetThreadDesktop, GetUserObjectInformationW,
+    OpenInputDesktop, UOI_FLAGS, UOI_NAME, USEROBJECTFLAGS,
+};
+use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::core::Interface as _;
 
 use crate::capture::{
-    CaptureError, CaptureEvent, Frame, FrameInfo, MoveRect, OutputInfo, PointerPosition, PointerShape, PointerShapeKind, Rect,
+    CaptureError, CaptureEvent, Frame, FrameInfo, MoveRect, OutputInfo, PointerPosition, PointerShape, PointerShapeKind, Rect, Refusal,
 };
+use crate::power::DisplayState;
 
 /// How long to wait between attempts while the duplication cannot be made.
 const RETRY_INTERVAL: Duration = Duration::from_secs(1);
@@ -43,11 +47,16 @@ fn os(what: &'static str, error: &windows::core::Error) -> CaptureError {
     CaptureError::Os { what, code: error.code().0, message: error.message() }
 }
 
-/// The errors the documentation names for duplication, as `CaptureError`s.
+/// The errors the documentation names for duplication, as `CaptureError`s. `E_ACCESSDENIED` is
+/// the same code for a display that is asleep and for a secure desktop in front, so both are
+/// looked at separately.
 fn classify(what: &'static str, error: &windows::core::Error) -> CaptureError {
     let code = error.code();
     if code == E_ACCESSDENIED {
-        CaptureError::AccessDenied
+        CaptureError::AccessDenied(Refusal {
+            display_off: crate::windows::power::display_state().map(|s| s == DisplayState::Off),
+            secure_desktop: secure_desktop_in_front(),
+        })
     } else if code == DXGI_ERROR_ACCESS_LOST {
         CaptureError::AccessLost
     } else if code == DXGI_ERROR_UNSUPPORTED {
@@ -90,6 +99,35 @@ pub(crate) fn check_interactive() -> Result<(), CaptureError> {
         return Err(CaptureError::NotInteractive);
     }
     Ok(())
+}
+
+/// The name of a desktop (`Default`, `Winlogon`, `Screen-saver`).
+fn desktop_name(desktop: HANDLE) -> Option<String> {
+    let mut name = [0u16; 128];
+    let size = u32::try_from(size_of_val(&name)).unwrap_or(0);
+    // SAFETY: `name` is writable for `size` bytes and outlives the call; the handle is valid.
+    unsafe { GetUserObjectInformationW(desktop, UOI_NAME, Some(name.as_mut_ptr().cast()), size, None) }.ok()?;
+    let len = name.iter().position(|c| *c == 0).unwrap_or(name.len());
+    Some(String::from_utf16_lossy(&name[..len]))
+}
+
+/// Whether a desktop other than this thread's takes the input: the secure desktop (`Winlogon`:
+/// the lock screen, a UAC prompt, Ctrl+Alt+Del) or a screen saver's. A process of the user may not
+/// open the secure desktop at all, so a refusal counts as yes. `None` when it cannot be told.
+pub(crate) fn secure_desktop_in_front() -> Option<bool> {
+    // SAFETY: no pointers; the handle returned is closed below.
+    let input = match unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) } {
+        Ok(input) => input,
+        Err(error) if error.code() == E_ACCESSDENIED => return Some(true),
+        Err(_) => return None,
+    };
+    let input_name = desktop_name(HANDLE(input.0));
+    // SAFETY: opened above and closed once, here.
+    let _ = unsafe { CloseDesktop(input) };
+    // SAFETY: no pointers; the thread's desktop handle is not owned by the caller and must not be
+    // closed.
+    let ours = unsafe { GetThreadDesktop(GetCurrentThreadId()) }.ok().and_then(|d| desktop_name(HANDLE(d.0)));
+    Some(!input_name?.eq_ignore_ascii_case(&ours?))
 }
 
 /// The primary display and the adapter it is connected to.
@@ -545,7 +583,7 @@ mod tests {
             Ok(duplication) => Some(duplication),
             // No display, session 0 (SSH, a service), a disconnected session or a mode that cannot
             // be duplicated; or the lock screen showing while the tests run.
-            Err(error) if error.is_unavailable_here() || error == CaptureError::AccessDenied => {
+            Err(error) if error.is_unavailable_here() || matches!(error, CaptureError::AccessDenied(_)) => {
                 eprintln!("SKIPPED: screen capture is not available here: {error}");
                 None
             }
@@ -558,6 +596,15 @@ mod tests {
         match check_interactive() {
             Ok(()) | Err(CaptureError::NotInteractive) => {}
             Err(other) => panic!("the check itself failed: {other}"),
+        }
+    }
+
+    #[test]
+    fn whether_a_secure_desktop_is_in_front_can_be_told_in_an_interactive_session() {
+        let secure = secure_desktop_in_front();
+        println!("a secure desktop in front: {secure:?}");
+        if check_interactive().is_ok() {
+            assert!(secure.is_some(), "the input desktop could not be looked at");
         }
     }
 

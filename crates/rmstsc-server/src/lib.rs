@@ -30,7 +30,9 @@ pub use address::AddressPolicy;
 pub use auth::Authentication;
 pub use certificate::{default_data_dir, format_sha256};
 pub use ironrdp_server::Credentials;
-pub use rmstsc_platform::capture::{CaptureError, OutputInfo, primary_output as primary_display};
+pub use rmstsc_platform::capture::{CaptureError, FrameInfo, OutputInfo, Rect, Refusal, primary_output as primary_display};
+pub use rmstsc_platform::power::DisplayState;
+pub use screen::{ScreenAccess, ScreenSource, SourceEvent};
 pub use stats::ServerStats;
 pub use throttle::ThrottlePolicy;
 
@@ -38,13 +40,34 @@ pub use throttle::ThrottlePolicy;
 pub const DEFAULT_PORT: u16 = 3390;
 
 /// What the server shows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DisplaySource {
     /// The primary display of the session the server runs in.
     Screen,
     /// A moving test pattern of this size; input is counted, never injected.
     TestPattern { width: u16, height: u16 },
+    /// A screen given by the caller (tests: a fake that is unavailable for a while); input is
+    /// counted, never injected.
+    Injected(InjectedScreen),
 }
+
+/// A caller's [`ScreenAccess`] for [`DisplaySource::Injected`].
+#[derive(Clone)]
+pub struct InjectedScreen(pub Arc<dyn ScreenAccess>);
+
+impl std::fmt::Debug for InjectedScreen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("InjectedScreen(..)")
+    }
+}
+
+impl PartialEq for InjectedScreen {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::addr_eq(Arc::as_ptr(&self.0), Arc::as_ptr(&other.0))
+    }
+}
+
+impl Eq for InjectedScreen {}
 
 /// Everything the server is started with.
 #[derive(Clone, Debug)]
@@ -133,6 +156,7 @@ pub struct Server {
     certificate_created: bool,
     certificate_path: PathBuf,
     stats: Arc<ServerStats>,
+    screen_unavailable: Option<CaptureError>,
 }
 
 impl Server {
@@ -145,13 +169,19 @@ impl Server {
         }
         anyhow::ensure!(!config.listen.is_empty(), "no address to listen on");
 
-        // Fail at once, with the reason, if the screen cannot be captured here; this capture is
-        // dropped at once (each session starts its own).
-        if config.display == DisplaySource::Screen {
-            let probe = rmstsc_platform::capture::Duplication::open()
-                .map_err(|e| anyhow::Error::new(e).context("cannot capture the screen"))?;
-            drop(probe);
-        }
+        // Fail at once, with the reason, if the screen cannot be captured here and that cannot
+        // pass by itself. A reason that can pass (the display asleep, the lock screen) does not
+        // stop the start: each session tries again. The probe's capture is dropped at once.
+        let screen: Option<Arc<dyn ScreenAccess>> = match &config.display {
+            DisplaySource::Screen => Some(Arc::new(screen::RealScreen { nudge: config.inject_input })),
+            DisplaySource::Injected(injected) => Some(injected.0.clone()),
+            DisplaySource::TestPattern { .. } => None,
+        };
+        let screen_unavailable = match &screen {
+            Some(access) => screen::startup_decision(access.open().map(drop))
+                .map_err(|e| anyhow::Error::new(e).context("cannot capture the screen"))?,
+            None => None,
+        };
 
         let identity = certificate::load_or_create(&config.data_dir)?;
 
@@ -187,23 +217,25 @@ impl Server {
         };
 
         let echo = Arc::new(Mutex::new(input::PointerEcho::default()));
-        let injector = match config.display {
+        let injector = match &config.display {
             DisplaySource::Screen if config.inject_input => {
                 let output = rmstsc_platform::capture::primary_output().context("cannot find the display")?;
                 let injector = rmstsc_platform::inject::Injector::new(rmstsc_platform::inject::ScreenMap::from_output(&output))
                     .context("cannot inject input")?;
                 Some(Arc::new(Mutex::new(injector)))
             }
-            DisplaySource::Screen | DisplaySource::TestPattern { .. } => None,
+            DisplaySource::Screen | DisplaySource::TestPattern { .. } | DisplaySource::Injected(_) => None,
         };
-        let display = match config.display {
-            DisplaySource::Screen => AnyDisplay::Screen(screen::ScreenDisplay::new(Arc::new(screen::ScreenShared {
+        let display = match (screen, &config.display) {
+            (Some(access), _) => AnyDisplay::Screen(screen::ScreenDisplay::new(Arc::new(screen::ScreenShared {
+                access,
                 redraw: std::sync::atomic::AtomicBool::new(false),
                 echo: echo.clone(),
                 injector: injector.clone(),
                 last_size: Mutex::new(ironrdp_server::DesktopSize { width: 1024, height: 768 }),
             }))),
-            DisplaySource::TestPattern { width, height } => AnyDisplay::Pattern(pattern::PatternDisplay::new(width, height)),
+            (None, DisplaySource::TestPattern { width, height }) => AnyDisplay::Pattern(pattern::PatternDisplay::new(*width, *height)),
+            (None, DisplaySource::Screen | DisplaySource::Injected(_)) => anyhow::bail!("no screen for the display"),
         };
 
         let mut rdp = RdpServer::builder()
@@ -246,6 +278,7 @@ impl Server {
             certificate_created: identity.created,
             certificate_path: identity.cert_path,
             stats,
+            screen_unavailable,
         })
     }
 
@@ -270,6 +303,13 @@ impl Server {
 
     pub fn stats(&self) -> Arc<ServerStats> {
         self.stats.clone()
+    }
+
+    /// Why the screen could not be captured when the server started, if it could not for a
+    /// reason that can pass (the display asleep, the lock screen). The server runs anyway; each
+    /// client's session tries again until the screen can be captured.
+    pub fn screen_unavailable(&self) -> Option<&CaptureError> {
+        self.screen_unavailable.as_ref()
     }
 
     /// Serves clients until the future is dropped or a fatal error occurs.

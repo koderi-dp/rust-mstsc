@@ -95,6 +95,9 @@ fn main() -> anyhow::Result<()> {
         } else {
             println!("Sharing the primary screen; the client's keys and mouse act on this machine.");
         }
+        if let Some(reason) = server.screen_unavailable() {
+            println!("The screen cannot be captured at the moment ({reason}); a client that connects wakes the display and gets the picture once it can be captured.");
+        }
         tokio::select! {
             result = server.run() => result,
             result = tokio::signal::ctrl_c() => {

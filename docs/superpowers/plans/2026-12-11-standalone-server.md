@@ -79,9 +79,10 @@ Other facts that shape the plan:
   cookie after the test proxy (`rmstsc-chaos`) cuts the link. A wrong password is refused and not
   retried.
 - [x] Failed logons are rate-limited (a growing delay per source address); test.
-- [ ] Hand check: `rmstsc-gui` connects and shows the pattern (done 2026-12-11, with the first
-  logon by a real Windows account). mstsc logs on and then ends with protocol error 0xd06 right
-  after the first picture: open.
+- [x] Hand check: `rmstsc-gui` connects and shows the pattern (done 2026-12-11, with the first
+  logon by a real Windows account). mstsc ended with protocol error 0xd06 right after the first
+  picture: the server's bitmap header gave the scan width in pixels, mstsc requires bytes (fixed
+  in the fork, 2026-12-12). mstsc now connects to `nuck10` and shows the real screen.
 
 ## Task 2: Screen capture and input
 
@@ -103,6 +104,14 @@ Other facts that shape the plan:
   session moved to the console with `tscon` (the machine has no keyboard); started inside an RDP
   session it exited with code 1, cause not looked at. Not checked: lock screen, UAC prompt, mode
   change, more than one monitor.
+- [x] Fix (2026-12-12): started while `nuck10`'s display was asleep, the server exited
+  (`E_ACCESSDENIED` from `DuplicateOutput`). A reason that can pass (refused, lost, mode not
+  duplicable now, too many captures, session disconnected) no longer stops the start: the server
+  says why in one line and each session tries again every second. The refusal names what could
+  be found out (console display state, input desktop) and claims nothing else. While a client is
+  connected a power request keeps the display and system on; the session's start wakes a display
+  that is not on with a one-pixel move and back (again every 10 s while capture fails). Still
+  fatal: no display, not interactive, rotated, unexplained OS errors. Not yet checked on `nuck10`.
 
 ## Task 3: H.264 over the graphics pipeline, encoded on the CPU first
 

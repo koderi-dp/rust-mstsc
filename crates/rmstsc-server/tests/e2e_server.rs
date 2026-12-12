@@ -6,13 +6,14 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use rmstsc_chaos::ChaosProxy;
 use rmstsc_resilience::{Backoff, Limits, ReconnectController, StopReason};
 use rmstsc_server::{
-    AddressPolicy, Authentication, CaptureError, Credentials, DisplaySource, Server, ServerConfig, ServerStats, ThrottlePolicy, pattern,
+    AddressPolicy, Authentication, CaptureError, Credentials, DisplaySource, DisplayState, FrameInfo, InjectedScreen, OutputInfo,
+    Rect, Refusal, ScreenAccess, ScreenSource, Server, ServerConfig, ServerStats, SourceEvent, ThrottlePolicy, pattern,
 };
 use rmstsc_session::{IronRdpEngine, Secret, SessionEvent, SharedFramebuffer, Supervisor, Target};
 use tokio::sync::mpsc;
@@ -28,6 +29,8 @@ struct TestServer {
     addr: SocketAddr,
     sha256: [u8; 32],
     stats: Arc<ServerStats>,
+    /// Why the screen could not be captured when the server started, if so.
+    screen_unavailable: Option<CaptureError>,
     dir: std::path::PathBuf,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
 }
@@ -80,7 +83,12 @@ async fn try_spawn_server(tweak: impl FnOnce(&mut ServerConfig) + Send + 'static
                         return;
                     }
                 };
-                let _ = ready_tx.send(Ok((server.local_addrs()[0], server.certificate_sha256(), server.stats())));
+                let _ = ready_tx.send(Ok((
+                    server.local_addrs()[0],
+                    server.certificate_sha256(),
+                    server.stats(),
+                    server.screen_unavailable().cloned(),
+                )));
                 tokio::select! {
                     r = server.run() => r.unwrap(),
                     _ = shutdown_rx => {}
@@ -89,7 +97,9 @@ async fn try_spawn_server(tweak: impl FnOnce(&mut ServerConfig) + Send + 'static
         })
         .unwrap();
     match ready_rx.await.unwrap() {
-        Ok((addr, sha256, stats)) => Ok(TestServer { addr, sha256, stats, dir, shutdown: Some(shutdown) }),
+        Ok((addr, sha256, stats, screen_unavailable)) => {
+            Ok(TestServer { addr, sha256, stats, screen_unavailable, dir, shutdown: Some(shutdown) })
+        }
         Err(error) => {
             drop(std::fs::remove_dir_all(&dir));
             Err(error)
@@ -354,13 +364,19 @@ async fn our_client_sees_the_real_screen_at_the_displays_size() {
         {
             Ok(server) => server,
             Err(error) => match error.downcast_ref::<CaptureError>() {
-                Some(capture) if capture.is_unavailable_here() || *capture == CaptureError::AccessDenied => {
+                Some(capture) if capture.is_unavailable_here() => {
                     eprintln!("SKIPPED: the screen cannot be captured here: {capture}");
                     return;
                 }
                 _ => panic!("the server did not start: {error:#}"),
             },
         };
+        // The lock screen showing (or the display asleep) while the tests run: the server starts,
+        // but there is no picture to check.
+        if let Some(capture) = &server.screen_unavailable {
+            eprintln!("SKIPPED: the screen cannot be captured at the moment: {capture}");
+            return;
+        }
         let display = rmstsc_server::primary_display().expect("the display the server captures");
         // The client asks for 800x600; the server keeps the display's resolution (decision 5).
         let mut c = start_client(&target(server.addr, "user", "pass", server.sha256), Limits::default());
@@ -393,6 +409,171 @@ async fn our_client_sees_the_real_screen_at_the_displays_size() {
         assert_eq!(ServerStats::get(&server.stats.sessions_started), 1);
         c.close.cancel();
         assert_eq!(c.task.await.unwrap(), StopReason::UserClosed);
+    })
+    .await;
+}
+
+/// The colour the fake screen shows, as BGRX bytes and as the client's `0x00RRGGBB` pixel.
+const FAKE_BGRX: [u8; 4] = [0x30, 0x60, 0x90, 0xFF];
+const FAKE_PIXEL: u32 = 0x0090_6030;
+
+/// A screen that cannot be captured (its display asleep) until the test says otherwise, and that
+/// records what the server does to its display.
+#[derive(Default)]
+struct FakeScreen {
+    available: AtomicBool,
+    refused_opens: AtomicU64,
+    wakes: AtomicU64,
+    /// Requests to keep the display on that are alive.
+    held: Arc<AtomicI64>,
+}
+
+fn fake_output() -> OutputInfo {
+    OutputInfo {
+        name: "FAKE".to_owned(),
+        width: u32::from(WIDTH),
+        height: u32::from(HEIGHT),
+        left: 0,
+        top: 0,
+        desktop: (0, 0, u32::from(WIDTH), u32::from(HEIGHT)),
+    }
+}
+
+/// Alive while the server keeps the fake display on.
+struct Held(Arc<AtomicI64>);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl ScreenAccess for FakeScreen {
+    fn primary_output(&self) -> Result<OutputInfo, CaptureError> {
+        Ok(fake_output())
+    }
+
+    fn open(&self) -> Result<Box<dyn ScreenSource>, CaptureError> {
+        if self.available.load(Ordering::SeqCst) {
+            Ok(Box::new(FakeSource { delivered: false }))
+        } else {
+            self.refused_opens.fetch_add(1, Ordering::SeqCst);
+            Err(CaptureError::AccessDenied(Refusal { display_off: Some(true), secure_desktop: Some(false) }))
+        }
+    }
+
+    fn display_state(&self) -> Option<DisplayState> {
+        Some(if self.available.load(Ordering::SeqCst) { DisplayState::On } else { DisplayState::Off })
+    }
+
+    fn wake_display(&self) -> std::io::Result<()> {
+        self.wakes.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn keep_display_on(&self) -> std::io::Result<Box<dyn std::any::Any>> {
+        self.held.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(Held(self.held.clone())))
+    }
+}
+
+/// One picture of a single colour, then nothing changes.
+struct FakeSource {
+    delivered: bool,
+}
+
+impl ScreenSource for FakeSource {
+    fn output(&self) -> OutputInfo {
+        fake_output()
+    }
+
+    fn next_event(&mut self, timeout: Duration) -> Result<SourceEvent, CaptureError> {
+        if self.delivered {
+            std::thread::sleep(timeout);
+            return Ok(SourceEvent::NoChange);
+        }
+        self.delivered = true;
+        let whole = Rect::new(0, 0, u32::from(WIDTH), u32::from(HEIGHT));
+        Ok(SourceEvent::Frame(FrameInfo { desktop_updated: true, dirty: vec![whole], ..FrameInfo::default() }))
+    }
+
+    fn has_image(&self) -> bool {
+        self.delivered
+    }
+
+    fn copy_to_memory(&mut self, rects: &[Rect]) -> Result<Vec<Vec<u8>>, CaptureError> {
+        Ok(rects
+            .iter()
+            .map(|r| {
+                let r = r.clip(u32::from(WIDTH), u32::from(HEIGHT));
+                FAKE_BGRX.repeat(usize::try_from(r.width * r.height).unwrap())
+            })
+            .collect())
+    }
+}
+
+/// Polls `condition` every 50 ms until it holds, for up to 20 s.
+async fn eventually(what: &str, condition: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !condition() {
+        assert!(Instant::now() < deadline, "not within 20 s: {what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_screen_that_is_unavailable_at_start_is_shared_once_it_comes_back() {
+    limit(async {
+        let fake = Arc::new(FakeScreen::default());
+        let injected = InjectedScreen(fake.clone());
+        // The server starts although its screen cannot be captured, and says why.
+        let server = spawn_server(move |c| {
+            c.display = DisplaySource::Injected(injected);
+            c.inject_input = false;
+        })
+        .await;
+        assert!(
+            matches!(server.screen_unavailable, Some(CaptureError::AccessDenied(_))),
+            "the server reports the screen as unavailable: {:?}",
+            server.screen_unavailable
+        );
+        let refused_at_start = fake.refused_opens.load(Ordering::SeqCst);
+        assert_eq!(fake.held.load(Ordering::SeqCst), 0, "nothing keeps the display on without a client");
+        assert_eq!(fake.wakes.load(Ordering::SeqCst), 0, "the display is not woken without a client");
+
+        // A client connects, and its session stays up while capture keeps being tried.
+        let mut c = start_client(&target(server.addr, "user", "pass", server.sha256), Limits::default());
+        wait_for(&mut c.rx, |e| matches!(e, SessionEvent::Connected)).await;
+        eventually("the session wakes the display", || fake.wakes.load(Ordering::SeqCst) >= 1).await;
+        eventually("capture is tried again during the session", || {
+            fake.refused_opens.load(Ordering::SeqCst) >= refused_at_start + 2
+        })
+        .await;
+        assert_eq!(fake.held.load(Ordering::SeqCst), 1, "the display is kept on while the client is connected");
+        assert_eq!(ServerStats::get(&server.stats.sessions_started), 1);
+
+        // The display comes on: the picture arrives without the client doing anything.
+        fake.available.store(true, Ordering::SeqCst);
+        let started = Instant::now();
+        loop {
+            wait_for(&mut c.rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+            let whole = c.framebuffer.take_dirty(|s| {
+                assert_eq!((s.width, s.height), (WIDTH, HEIGHT));
+                // Lossy coding may change a few pixels.
+                let matching = s.pixels.iter().filter(|p| distance(**p, FAKE_PIXEL) <= 8).count();
+                matching * 100 >= s.pixels.len() * 99
+            });
+            if whole == Some(true) {
+                println!("the picture arrived {:?} after the screen came back", started.elapsed());
+                break;
+            }
+        }
+        assert_eq!(ServerStats::get(&server.stats.sessions_started), 1, "the same session, not a new one");
+
+        // The client leaves: the display may sleep again.
+        c.close.cancel();
+        assert_eq!(c.task.await.unwrap(), StopReason::UserClosed);
+        eventually("the display is let go after the client left", || fake.held.load(Ordering::SeqCst) == 0).await;
     })
     .await;
 }

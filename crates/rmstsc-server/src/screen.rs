@@ -5,8 +5,18 @@
 //! it ends, so nothing is captured while no client is connected. The thread takes a frame only
 //! when the server has room for the next updates: the OS keeps adding up what changed meanwhile,
 //! so the newest picture always wins and no stale frame waits in a queue.
+//!
+//! The same thread holds a request that keeps the display on for as long as the session lasts,
+//! and wakes the display when the session starts (and again while the screen stays unavailable).
+//! When the screen cannot be captured (the display asleep, the lock screen, a UAC prompt), the
+//! session stays up and capture is tried again every second; the client keeps what it last got
+//! (black before the first picture) until the screen comes back.
+//!
+//! The machine's screen is reached through [`ScreenAccess`], so tests can put a fake in its place.
 
 use core::num::{NonZeroU16, NonZeroUsize};
+use std::any::Any;
+use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -16,8 +26,9 @@ use ironrdp_server::{
     BitmapUpdate, DesktopSize, DisplayContext, DisplayUpdate, PixelFormat, RdpServerDisplay, RdpServerDisplayUpdates,
     ServerResult,
 };
-use rmstsc_platform::capture::{CaptureEvent, Duplication, OutputInfo, Rect};
+use rmstsc_platform::capture::{CaptureError, CaptureEvent, Duplication, FrameInfo, OutputInfo, Rect};
 use rmstsc_platform::inject::{Injector, ScreenMap};
+use rmstsc_platform::power::DisplayState;
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
@@ -33,6 +44,141 @@ const RETRY_INTERVAL: Duration = Duration::from_secs(1);
 const SUPPRESS_AFTER: Duration = Duration::from_secs(1);
 /// More rectangles than this in one frame are sent as their bounding box.
 const MAX_RECTS: usize = 16;
+/// How often to wake the display again while it is not on and the screen cannot be captured.
+pub const WAKE_REPEAT: Duration = Duration::from_secs(10);
+
+/// What waiting for the next frame gave (the OS frame itself already given back).
+#[derive(Debug)]
+pub enum SourceEvent {
+    NoChange,
+    Frame(FrameInfo),
+    /// Capture is unavailable for now; it is retried by the source.
+    Unavailable(CaptureError),
+    /// Capture works again; send the whole picture.
+    Restarted { output: OutputInfo, size_changed: bool },
+}
+
+/// An open capture of the display. Used on the thread that opened it only.
+pub trait ScreenSource {
+    fn output(&self) -> OutputInfo;
+    /// Waits up to `timeout` for the next frame; an error ends the capture.
+    fn next_event(&mut self, timeout: Duration) -> Result<SourceEvent, CaptureError>;
+    /// Whether a picture has been captured since the capture (re)started.
+    fn has_image(&self) -> bool;
+    /// `rects` of the latest picture, one tight BGRA buffer each.
+    fn copy_to_memory(&mut self, rects: &[Rect]) -> Result<Vec<Vec<u8>>, CaptureError>;
+}
+
+impl ScreenSource for Duplication {
+    fn output(&self) -> OutputInfo {
+        Duplication::output(self).clone()
+    }
+
+    fn next_event(&mut self, timeout: Duration) -> Result<SourceEvent, CaptureError> {
+        Ok(match self.next_frame(timeout)? {
+            CaptureEvent::NoChange => SourceEvent::NoChange,
+            CaptureEvent::Frame(frame) => SourceEvent::Frame(frame.into_info()),
+            CaptureEvent::Unavailable(error) => SourceEvent::Unavailable(error),
+            CaptureEvent::Restarted { output, size_changed } => SourceEvent::Restarted { output, size_changed },
+        })
+    }
+
+    fn has_image(&self) -> bool {
+        Duplication::has_image(self)
+    }
+
+    fn copy_to_memory(&mut self, rects: &[Rect]) -> Result<Vec<Vec<u8>>, CaptureError> {
+        Duplication::copy_to_memory(self, rects)
+    }
+}
+
+/// The machine's screen and its display's power, as the server uses them.
+pub trait ScreenAccess: Send + Sync + 'static {
+    /// The display, without capturing it.
+    fn primary_output(&self) -> Result<OutputInfo, CaptureError>;
+    /// Starts capturing the display.
+    fn open(&self) -> Result<Box<dyn ScreenSource>, CaptureError>;
+    /// Whether the display is on, if that can be told.
+    fn display_state(&self) -> Option<DisplayState>;
+    /// Wakes a display that is off.
+    fn wake_display(&self) -> io::Result<()>;
+    /// Keeps the display on until the returned value is dropped.
+    fn keep_display_on(&self) -> io::Result<Box<dyn Any>>;
+}
+
+/// The real screen: DXGI Desktop Duplication and the OS's display power.
+pub(crate) struct RealScreen {
+    /// Whether the display may be woken by a mouse nudge: only when the server puts input into
+    /// this machine at all (a server that only counts input, as in tests, sends none).
+    pub nudge: bool,
+}
+
+impl ScreenAccess for RealScreen {
+    fn primary_output(&self) -> Result<OutputInfo, CaptureError> {
+        rmstsc_platform::capture::primary_output()
+    }
+
+    fn open(&self) -> Result<Box<dyn ScreenSource>, CaptureError> {
+        Ok(Box::new(Duplication::open()?))
+    }
+
+    fn display_state(&self) -> Option<DisplayState> {
+        rmstsc_platform::power::display_state()
+    }
+
+    fn wake_display(&self) -> io::Result<()> {
+        if self.nudge { rmstsc_platform::power::wake_display() } else { Ok(()) }
+    }
+
+    fn keep_display_on(&self) -> io::Result<Box<dyn Any>> {
+        Ok(Box::new(rmstsc_platform::power::keep_display_on("A Remote Desktop client is connected to rmstsc-server")?))
+    }
+}
+
+/// What the server does at start with the outcome of trying to capture the screen: go ahead
+/// (`Ok(None)`), go ahead although the screen is unavailable for now (`Ok(Some(why))`), or stop
+/// (`Err`) because it cannot pass by itself.
+pub fn startup_decision(probe: Result<(), CaptureError>) -> Result<Option<CaptureError>, CaptureError> {
+    match probe {
+        Ok(()) => Ok(None),
+        Err(error) if error.is_transient() => Ok(Some(error)),
+        Err(error) => Err(error),
+    }
+}
+
+/// When to wake the display during a session: at its start unless the display is known to be on,
+/// then every [`WAKE_REPEAT`] while the screen cannot be captured and the display is not known to
+/// be on (the first nudge may have been refused, or come before the display could react).
+#[derive(Debug, Default)]
+pub struct WakePlan {
+    last: Option<Instant>,
+}
+
+impl WakePlan {
+    /// Whether to wake the display now; counts as done if so.
+    pub fn due(&mut self, now: Instant, display: Option<DisplayState>, capturing: bool) -> bool {
+        if display == Some(DisplayState::On) {
+            return false;
+        }
+        let due = match self.last {
+            None => true,
+            Some(last) => !capturing && now.saturating_duration_since(last) >= WAKE_REPEAT,
+        };
+        if due {
+            self.last = Some(now);
+        }
+        due
+    }
+}
+
+fn wake_if_due(access: &dyn ScreenAccess, plan: &mut WakePlan, capturing: bool) {
+    if plan.due(Instant::now(), access.display_state(), capturing) {
+        match access.wake_display() {
+            Ok(()) => debug!("woke the display"),
+            Err(error) => debug!(%error, "waking the display was refused"),
+        }
+    }
+}
 
 /// Clips `rects` to the desktop, widens them to whole groups of 4 pixels (the bitmap codec's
 /// grid), and merges the ones that overlap or touch. With more than `max` left, the result is
@@ -106,6 +252,7 @@ fn desktop_size(output: &OutputInfo) -> DesktopSize {
 
 /// What the display, its capture thread and the input handler share.
 pub(crate) struct ScreenShared {
+    pub access: Arc<dyn ScreenAccess>,
     pub redraw: AtomicBool,
     pub echo: Arc<Mutex<PointerEcho>>,
     pub injector: Option<Arc<Mutex<Injector>>>,
@@ -158,7 +305,7 @@ impl ScreenDisplay {
 #[async_trait::async_trait]
 impl RdpServerDisplay for ScreenDisplay {
     async fn size(&mut self) -> DesktopSize {
-        match rmstsc_platform::capture::primary_output() {
+        match self.shared.access.primary_output() {
             Ok(output) => {
                 self.shared.display_found(&output);
                 desktop_size(&output)
@@ -242,25 +389,40 @@ fn capture_loop(
     session_size: DesktopSize,
     suppressed: &AtomicBool,
 ) {
+    let access = &*shared.access;
+    // Held while this thread runs, which is as long as the session (the request is not tied to
+    // a thread, but this is where the session's lifetime is).
+    let _awake = match access.keep_display_on() {
+        Ok(request) => Some(request),
+        Err(error) => {
+            warn!(%error, "cannot keep the display on during the session");
+            None
+        }
+    };
+    let mut wake = WakePlan::default();
+    wake_if_due(access, &mut wake, false);
     let mut last_error = None;
+    // The screen may be unavailable when the session starts (the display asleep until the wake
+    // takes effect, the lock screen): the session stays up and this keeps trying.
     let mut duplication = loop {
         if tx.is_closed() {
             return;
         }
-        match Duplication::open() {
+        match access.open() {
             Ok(duplication) => break duplication,
             Err(error) => {
                 if last_error.as_ref() != Some(&error) {
                     warn!(%error, "cannot capture the screen yet; trying again every second");
                     last_error = Some(error);
                 }
+                wake_if_due(access, &mut wake, false);
                 if !sleep_unless_stopped(stop, RETRY_INTERVAL) {
                     return;
                 }
             }
         }
     };
-    let mut output = duplication.output().clone();
+    let mut output = duplication.output();
     shared.display_found(&output);
     info!(display = %output.name, width = output.width, height = output.height, "capturing the screen");
     if desktop_size(&output) != session_size {
@@ -299,21 +461,21 @@ fn capture_loop(
         };
         let mut batch = Vec::new();
         let mut changed = Vec::new();
-        match duplication.next_frame(FRAME_WAIT) {
-            Ok(CaptureEvent::NoChange) => {}
-            Ok(CaptureEvent::Frame(frame)) => {
-                let info = frame.into_info();
+        match duplication.next_event(FRAME_WAIT) {
+            Ok(SourceEvent::NoChange) => {}
+            Ok(SourceEvent::Frame(info)) => {
                 changed.extend(info.moves.iter().map(|m| m.destination));
                 changed.extend(info.dirty.iter().copied());
                 batch.extend(pointer.frame(&info, &shared.echo, (output.width, output.height), Instant::now()));
             }
-            Ok(CaptureEvent::Unavailable(error)) => {
+            Ok(SourceEvent::Unavailable(error)) => {
                 if !unavailable {
                     warn!(%error, "the screen cannot be captured for now; the client keeps the last picture");
                     unavailable = true;
                 }
+                wake_if_due(access, &mut wake, false);
             }
-            Ok(CaptureEvent::Restarted { output: new, size_changed }) => {
+            Ok(SourceEvent::Restarted { output: new, size_changed }) => {
                 info!(width = new.width, height = new.height, size_changed, "capturing the screen again");
                 unavailable = false;
                 output = new;
@@ -360,6 +522,45 @@ fn capture_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_server_starts_unless_the_screen_cannot_come_back_by_itself() {
+        assert_eq!(startup_decision(Ok(())), Ok(None));
+        let asleep = CaptureError::AccessDenied(rmstsc_platform::capture::Refusal::default());
+        assert_eq!(startup_decision(Err(asleep.clone())), Ok(Some(asleep)));
+        assert_eq!(startup_decision(Err(CaptureError::AccessLost)), Ok(Some(CaptureError::AccessLost)));
+        assert_eq!(startup_decision(Err(CaptureError::Unsupported)), Ok(Some(CaptureError::Unsupported)));
+        assert_eq!(startup_decision(Err(CaptureError::NotInteractive)), Err(CaptureError::NotInteractive));
+        assert_eq!(startup_decision(Err(CaptureError::NoDisplay)), Err(CaptureError::NoDisplay));
+    }
+
+    #[test]
+    fn the_display_is_woken_when_the_session_starts_unless_it_is_on() {
+        let now = Instant::now();
+        assert!(!WakePlan::default().due(now, Some(DisplayState::On), false), "on: nothing to do");
+        for state in [None, Some(DisplayState::Off), Some(DisplayState::Dimmed)] {
+            assert!(WakePlan::default().due(now, state, false), "{state:?}: woken at the start");
+        }
+    }
+
+    #[test]
+    fn the_display_is_woken_again_only_while_the_screen_stays_unavailable() {
+        let start = Instant::now();
+        let mut plan = WakePlan::default();
+        assert!(plan.due(start, Some(DisplayState::Off), false));
+        // Not again at once, nor just before the repeat interval.
+        assert!(!plan.due(start + Duration::from_secs(1), Some(DisplayState::Off), false));
+        assert!(!plan.due(start + WAKE_REPEAT - Duration::from_millis(1), Some(DisplayState::Off), false));
+        // Capturing: no repeat even when the display reads off.
+        assert!(!plan.due(start + WAKE_REPEAT, Some(DisplayState::Off), true));
+        // Unavailable and still off after the interval: again.
+        assert!(plan.due(start + WAKE_REPEAT, Some(DisplayState::Off), false));
+        // Counted from the last nudge.
+        assert!(!plan.due(start + WAKE_REPEAT + Duration::from_secs(5), None, false));
+        assert!(plan.due(start + WAKE_REPEAT * 2, None, false));
+        // Once the display is on, never.
+        assert!(!plan.due(start + WAKE_REPEAT * 5, Some(DisplayState::On), false));
+    }
 
     #[test]
     fn rectangles_are_clipped_and_widened_to_groups_of_four() {
