@@ -21,6 +21,18 @@ pub struct ServerStats {
     pub keyboard_events: AtomicU64,
     /// Mouse events received (any kind).
     pub mouse_events: AtomicU64,
+    /// H.264 frames handed to a client's graphics pipeline (both quality steps).
+    pub h264_frames: AtomicU64,
+    /// Of those, frames of the sharp pass.
+    pub h264_sharp_frames: AtomicU64,
+    /// Of those, key frames.
+    pub h264_key_frames: AtomicU64,
+    /// Bytes of H.264 handed over.
+    pub h264_bytes: AtomicU64,
+    /// Frame acknowledgements received from clients.
+    pub h264_frames_acknowledged: AtomicU64,
+    /// Times the capture waited because the client's acknowledgement window was full.
+    pub h264_window_full: AtomicU64,
 }
 
 impl ServerStats {

@@ -1,0 +1,412 @@
+//! The graphics pipeline (MS-RDPEGFX) on the server side (plan 5 task 3): the screen as H.264
+//! (AVC420) frames on a surface, instead of bitmap updates.
+//!
+//! IronRDP's `GraphicsPipelineServer` negotiates with the client, keeps the surfaces and counts the
+//! frames the client has not acknowledged yet. This module adds what the embedder owns:
+//!
+//! - [`GfxFactory`]: one pipeline per connection, with a handler that accepts the pipeline only
+//!   when the client decodes AVC420 and the desktop is small enough for the encoder. A client that
+//!   declines, or never opens the pipeline, gets bitmap updates as before (task 2).
+//! - [`H264Stream`], driven by the capture thread: the surface (made when the client is ready,
+//!   made again after a resize or when the client resets its pipeline), the picture, the encoder
+//!   and the sharp pass, and the frames handed to the connection.
+//!
+//! Pacing lives in the capture thread: it takes no new frame while the client's acknowledgement
+//! window is full ([`H264Stream::window_full`]), so the operating system keeps adding up what
+//! changed and the next frame is the newest picture; nothing stale waits in a queue.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use ironrdp_egfx::pdu::{
+    Avc420Region, CapabilitiesAdvertisePdu, CapabilitiesV10Flags, CapabilitiesV103Flags, CapabilitiesV104Flags,
+    CapabilitiesV107Flags, CapabilitiesV81Flags, CapabilitySet,
+};
+use ironrdp_egfx::server::GraphicsPipelineHandler;
+use ironrdp_server::{EgfxServerMessage, GfxContext, GfxServerFactory, GfxServerHandle, ServerEvent, ServerEventSender};
+use rmstsc_platform::capture::Rect;
+use tokio::sync::mpsc::UnboundedSender;
+use tracing::{debug, info};
+
+use crate::h264::{self, EncodeError, MOTION_QP, SHARP_QP, ScreenEncoder};
+use crate::refine::{Quality, Refiner};
+use crate::stats::ServerStats;
+
+/// Where the connection's event sender is kept for the capture thread. The server hands it to the
+/// factory once, when it is built.
+pub(crate) type EventSlot = Arc<Mutex<Option<UnboundedSender<ServerEvent>>>>;
+
+/// Whether the capability set the server is about to confirm lets it send AVC420.
+pub fn offers_avc420(caps: &CapabilitySet) -> bool {
+    match caps {
+        CapabilitySet::V8 { .. } => false,
+        CapabilitySet::V8_1 { flags } => flags.contains(CapabilitiesV81Flags::AVC420_ENABLED),
+        CapabilitySet::V10 { flags } | CapabilitySet::V10_2 { flags } => !flags.contains(CapabilitiesV10Flags::AVC_DISABLED),
+        CapabilitySet::V10_1 => true,
+        CapabilitySet::V10_3 { flags } => !flags.contains(CapabilitiesV103Flags::AVC_DISABLED),
+        CapabilitySet::V10_4 { flags }
+        | CapabilitySet::V10_5 { flags }
+        | CapabilitySet::V10_6 { flags }
+        | CapabilitySet::V10_6Err { flags } => !flags.contains(CapabilitiesV104Flags::AVC_DISABLED),
+        CapabilitySet::V10_7 { flags } => !flags.contains(CapabilitiesV107Flags::AVC_DISABLED),
+    }
+}
+
+/// Whether to confirm the pipeline: only when everything on it can be H.264. Confirming it and
+/// then sending bitmaps is a protocol error for some clients, while a client whose pipeline is
+/// never confirmed draws bitmap updates (see `GraphicsPipelineHandler::accept_capabilities`).
+pub fn accept_pipeline(caps: &CapabilitySet, desktop_width: u32, desktop_height: u32) -> bool {
+    offers_avc420(caps) && h264::encodable(desktop_width, desktop_height)
+}
+
+/// Builds each connection's graphics pipeline.
+pub(crate) struct GfxFactory {
+    pub events: EventSlot,
+    pub stats: Arc<ServerStats>,
+    /// The desktop's size as last seen (the display is asked for it before the pipeline opens).
+    pub desktop: Arc<dyn Fn() -> (u32, u32) + Send + Sync>,
+}
+
+impl ServerEventSender for GfxFactory {
+    fn set_sender(&mut self, sender: UnboundedSender<ServerEvent>) {
+        if let Ok(mut slot) = self.events.lock() {
+            *slot = Some(sender);
+        }
+    }
+}
+
+impl GfxServerFactory for GfxFactory {
+    fn build_gfx_handler(&self, _ctx: GfxContext) -> Box<dyn GraphicsPipelineHandler> {
+        Box::new(Handler { stats: self.stats.clone(), desktop: self.desktop.clone() })
+    }
+}
+
+struct Handler {
+    stats: Arc<ServerStats>,
+    desktop: Arc<dyn Fn() -> (u32, u32) + Send + Sync>,
+}
+
+impl GraphicsPipelineHandler for Handler {
+    fn capabilities_advertise(&mut self, pdu: &CapabilitiesAdvertisePdu) {
+        debug!(sets = pdu.0.len(), "the client advertised its graphics capabilities");
+    }
+
+    fn accept_capabilities(&mut self, negotiated: &CapabilitySet) -> bool {
+        let (width, height) = (self.desktop)();
+        let accept = accept_pipeline(negotiated, width, height);
+        if accept {
+            info!(?negotiated, "the client's graphics pipeline takes H.264; the screen goes as AVC420");
+        } else if !offers_avc420(negotiated) {
+            info!(?negotiated, "the client's graphics pipeline does not take AVC420; the screen goes as bitmaps");
+        } else {
+            info!(width, height, "the desktop is too large for the H.264 encoder; the screen goes as bitmaps");
+        }
+        accept
+    }
+
+    fn on_ready(&mut self, _negotiated: &CapabilitySet) {
+        // The capture thread sees the pipeline ready and makes the surface.
+    }
+
+    fn on_frame_ack(&mut self, _frame_id: u32, _queue_depth: u32, _total_frames_decoded: u32) {
+        ServerStats::bump(&self.stats.h264_frames_acknowledged);
+    }
+}
+
+/// Why a frame could not be handed to the connection.
+#[derive(Debug)]
+pub(crate) enum SendError {
+    Encode(EncodeError),
+    /// The pipeline refused the frame (closed, surface gone) or the connection is gone.
+    Pipeline(String),
+}
+
+impl std::fmt::Display for SendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Encode(error) => error.fmt(f),
+            Self::Pipeline(why) => write!(f, "graphics pipeline: {why}"),
+        }
+    }
+}
+
+/// What a session sent over the pipeline, for the log line at its end.
+#[derive(Debug, Default)]
+struct Summary {
+    frames: u64,
+    sharp: u64,
+    keys: u64,
+    bytes: u64,
+    encoding: Duration,
+}
+
+/// One session's H.264 output: the connection's pipeline, its surface, the encoder (which keeps
+/// the picture) and the sharp pass. Lives on the capture thread.
+pub(crate) struct H264Stream {
+    pipeline: GfxServerHandle,
+    events: EventSlot,
+    surface: Option<u16>,
+    encoder: Box<dyn ScreenEncoder>,
+    refiner: Refiner,
+    started: Instant,
+    stats: Arc<ServerStats>,
+    /// Waiting for the acknowledgement window since the last frame (counted once per wait).
+    waiting: bool,
+    summary: Summary,
+}
+
+impl H264Stream {
+    pub fn new(
+        pipeline: GfxServerHandle,
+        events: EventSlot,
+        encoder: Box<dyn ScreenEncoder>,
+        stats: Arc<ServerStats>,
+    ) -> Result<Self, EncodeError> {
+        let (width, height) = encoder.size();
+        Ok(Self {
+            pipeline,
+            events,
+            surface: None,
+            encoder,
+            refiner: Refiner::new(width, height),
+            started: Instant::now(),
+            stats,
+            waiting: false,
+            summary: Summary::default(),
+        })
+    }
+
+    /// Whether the client's pipeline is confirmed and takes AVC420.
+    pub fn pipeline_ready(pipeline: &GfxServerHandle) -> bool {
+        pipeline.lock().is_ok_and(|p| p.is_ready() && p.supports_avc420())
+    }
+
+    /// Makes sure the surface exists at the desktop's size and is shown. `true` when it was made
+    /// now: the client has nothing on it yet, so the whole picture must follow as a key frame.
+    pub fn prepare(&mut self) -> Result<bool, SendError> {
+        let (width, height) = self.encoder.size();
+        let (width, height) = (to_u16(width)?, to_u16(height)?);
+        let mut pipeline = self.pipeline.lock().map_err(|_| SendError::Pipeline("lock poisoned".into()))?;
+        if let Some(id) = self.surface
+            && pipeline.get_surface(id).is_some_and(|s| (s.width, s.height) == (width, height))
+        {
+            return Ok(false);
+        }
+        // A surface from an earlier session, or one of another size, goes with a reset of the
+        // output. After the client reset its pipeline (it advertises its capabilities again), the
+        // pipeline has already forgotten its surfaces and announces the output with the new one.
+        let earlier = pipeline.surface_ids().next().is_some();
+        let output = pipeline.output_dimensions();
+        if earlier || (output != (0, 0) && output != (width, height)) {
+            pipeline.resize(width, height);
+        } else {
+            pipeline.set_output_dimensions(width, height);
+        }
+        let id = pipeline.create_surface(width, height).ok_or_else(|| SendError::Pipeline("no surface".into()))?;
+        pipeline.map_surface_to_output(id, 0, 0);
+        self.surface = Some(id);
+        self.encoder.request_key_frame();
+        self.refiner = Refiner::new(u32::from(width), u32::from(height));
+        flush(&mut pipeline, &self.events)?;
+        debug!(surface = id, width, height, "made the graphics surface");
+        Ok(true)
+    }
+
+    /// Whether the client's acknowledgement window is full: no frame may be encoded now.
+    pub fn window_full(&mut self) -> bool {
+        let full = self.pipeline.lock().is_ok_and(|p| p.should_backpressure());
+        if full && !self.waiting {
+            self.waiting = true;
+            ServerStats::bump(&self.stats.h264_window_full);
+        }
+        full
+    }
+
+    /// When the next sharp pass is due, if anything was sent coarse.
+    pub fn next_sharp(&self) -> Option<Instant> {
+        self.refiner.next_due()
+    }
+
+    /// Puts changed areas into the picture: `rects` from [`h264::even`], `data` one tight BGRA
+    /// buffer per rectangle. Areas whose data does not fit are skipped (with a log line).
+    pub fn write(&mut self, rects: &[Rect], data: Vec<Vec<u8>>) {
+        for (rect, data) in rects.iter().zip(data) {
+            if !self.encoder.update(*rect, &data) {
+                debug!(?rect, len = data.len(), "a changed area did not fit the picture");
+            }
+        }
+    }
+
+    /// Encodes the picture at motion quality and sends it with `rects` as its regions; a key frame
+    /// when `key` or when the encoder needs one.
+    pub fn send_motion(&mut self, rects: &[Rect], key: bool) -> Result<(), SendError> {
+        if key {
+            self.encoder.request_key_frame();
+        }
+        self.send(rects, Quality::Motion)?;
+        self.refiner.sent_coarse(rects, Instant::now());
+        Ok(())
+    }
+
+    /// Sends the areas that have stayed still since they went coarse again at high quality.
+    pub fn send_sharp(&mut self, now: Instant) -> Result<(), SendError> {
+        let rects = self.refiner.take_still(now);
+        if rects.is_empty() {
+            return Ok(());
+        }
+        let sent = self.send(&rects, Quality::Sharp);
+        if sent.is_err() {
+            // Still coarse: due again after the next wait.
+            self.refiner.sent_coarse(&rects, now);
+        }
+        sent
+    }
+
+    fn send(&mut self, rects: &[Rect], quality: Quality) -> Result<(), SendError> {
+        let surface = self.surface.ok_or_else(|| SendError::Pipeline("no surface yet".into()))?;
+        let timestamp = self.started.elapsed();
+        let frame = self.encoder.encode(quality, timestamp).map_err(SendError::Encode)?;
+        if frame.data.is_empty() {
+            return Err(SendError::Pipeline("the encoder gave no frame".into()));
+        }
+        let regions = regions(rects, quality, self.encoder.size());
+        let mut pipeline = self.pipeline.lock().map_err(|_| SendError::Pipeline("lock poisoned".into()))?;
+        let millis = u32::try_from(timestamp.as_millis() % u128::from(u32::MAX)).unwrap_or(0);
+        pipeline
+            .try_send_avc420_frame(surface, &frame.data, &regions, millis)
+            .map_err(|e| SendError::Pipeline(e.to_string()))?;
+        flush(&mut pipeline, &self.events)?;
+        drop(pipeline);
+
+        self.waiting = false;
+        let bytes = u64::try_from(frame.data.len()).unwrap_or(u64::MAX);
+        ServerStats::bump(&self.stats.h264_frames);
+        self.stats.h264_bytes.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        self.summary.frames += 1;
+        self.summary.bytes += bytes;
+        self.summary.encoding += frame.took;
+        if frame.key {
+            ServerStats::bump(&self.stats.h264_key_frames);
+            self.summary.keys += 1;
+        }
+        if quality == Quality::Sharp {
+            ServerStats::bump(&self.stats.h264_sharp_frames);
+            self.summary.sharp += 1;
+        }
+        debug!(
+            ?quality,
+            key = frame.key,
+            bytes,
+            regions = regions.len(),
+            encode_ms = frame.took.as_secs_f64() * 1000.0,
+            "sent an H.264 frame"
+        );
+        Ok(())
+    }
+}
+
+impl Drop for H264Stream {
+    fn drop(&mut self) {
+        let s = &self.summary;
+        if s.frames > 0 {
+            let frames = s.frames as f64;
+            info!(
+                frames = s.frames,
+                sharp = s.sharp,
+                key_frames = s.keys,
+                average_kib = s.bytes as f64 / frames / 1024.0,
+                average_encode_ms = s.encoding.as_secs_f64() * 1000.0 / frames,
+                "H.264 sent this session"
+            );
+        }
+    }
+}
+
+fn to_u16(value: u32) -> Result<u16, SendError> {
+    u16::try_from(value).map_err(|_| SendError::Pipeline("desktop too large".into()))
+}
+
+/// The frame's regions: where the client copies the decoded picture to the surface. The
+/// quantiser and quality values only describe the step (the encoder picks the real quantiser
+/// within the step's bounds).
+fn regions(rects: &[Rect], quality: Quality, (width, height): (u32, u32)) -> Vec<Avc420Region> {
+    let (quantization_parameter, level) = match quality {
+        Quality::Motion => (MOTION_QP.1, 60),
+        Quality::Sharp => (SHARP_QP.1, 100),
+    };
+    rects
+        .iter()
+        .map(|r| r.clip(width, height))
+        .filter(|r| !r.is_empty())
+        .filter_map(|r| {
+            Some(Avc420Region {
+                left: u16::try_from(r.x).ok()?,
+                top: u16::try_from(r.y).ok()?,
+                right: u16::try_from(r.right()).ok()?,
+                bottom: u16::try_from(r.bottom()).ok()?,
+                quantization_parameter,
+                quality: level,
+            })
+        })
+        .collect()
+}
+
+/// Hands what the pipeline queued to the connection.
+fn flush(pipeline: &mut ironrdp_egfx::server::GraphicsPipelineServer, events: &EventSlot) -> Result<(), SendError> {
+    let messages = pipeline.drain_output();
+    if messages.is_empty() {
+        return Ok(());
+    }
+    let channel = pipeline.channel_id().ok_or_else(|| SendError::Pipeline("channel not open".into()))?;
+    let messages = ironrdp_dvc::encode_dvc_messages(channel, messages, ironrdp_svc::ChannelFlags::empty())
+        .map_err(|e| SendError::Pipeline(format!("encode: {e}")))?;
+    let events = events.lock().map_err(|_| SendError::Pipeline("lock poisoned".into()))?;
+    let sender = events.as_ref().ok_or_else(|| SendError::Pipeline("no connection to send to".into()))?;
+    sender
+        .send(ServerEvent::Egfx(EgfxServerMessage::SendMessages { messages }))
+        .map_err(|_| SendError::Pipeline("the connection ended".into()))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn avc420_is_offered_by_every_set_that_does_not_disable_it() {
+        assert!(!offers_avc420(&CapabilitySet::V8 { flags: ironrdp_egfx::pdu::CapabilitiesV8Flags::SMALL_CACHE }));
+        assert!(offers_avc420(&CapabilitySet::V8_1 { flags: CapabilitiesV81Flags::AVC420_ENABLED }));
+        assert!(!offers_avc420(&CapabilitySet::V8_1 { flags: CapabilitiesV81Flags::SMALL_CACHE }), "mstsc's 8.1");
+        assert!(offers_avc420(&CapabilitySet::V10 { flags: CapabilitiesV10Flags::SMALL_CACHE }));
+        assert!(!offers_avc420(&CapabilitySet::V10_2 { flags: CapabilitiesV10Flags::AVC_DISABLED }));
+        assert!(offers_avc420(&CapabilitySet::V10_1));
+        assert!(offers_avc420(&CapabilitySet::V10_3 { flags: CapabilitiesV103Flags::AVC_THIN_CLIENT }));
+        assert!(!offers_avc420(&CapabilitySet::V10_3 { flags: CapabilitiesV103Flags::AVC_DISABLED }));
+        let thin = CapabilitiesV104Flags::SMALL_CACHE | CapabilitiesV104Flags::AVC_THIN_CLIENT;
+        assert!(offers_avc420(&CapabilitySet::V10_6 { flags: thin }), "what our client and mstsc advertise");
+        assert!(!offers_avc420(&CapabilitySet::V10_6Err { flags: CapabilitiesV104Flags::AVC_DISABLED }));
+        assert!(offers_avc420(&CapabilitySet::V10_7 { flags: CapabilitiesV107Flags::SMALL_CACHE }));
+        assert!(!offers_avc420(&CapabilitySet::V10_7 { flags: CapabilitiesV107Flags::AVC_DISABLED }));
+    }
+
+    #[test]
+    fn the_pipeline_is_declined_without_avc420_or_for_a_desktop_the_encoder_cannot_take() {
+        let avc = CapabilitySet::V10_7 { flags: CapabilitiesV107Flags::SMALL_CACHE };
+        assert!(accept_pipeline(&avc, 2560, 1600));
+        assert!(accept_pipeline(&avc, 2880, 1800));
+        assert!(!accept_pipeline(&avc, 5120, 1440), "wider than OpenH264 encodes");
+        let no_avc = CapabilitySet::V10_7 { flags: CapabilitiesV107Flags::AVC_DISABLED };
+        assert!(!accept_pipeline(&no_avc, 1920, 1080));
+    }
+
+    #[test]
+    fn regions_lie_inside_the_desktop_and_carry_the_steps_bounds() {
+        let rects = [Rect::new(0, 0, 64, 64), Rect::new(2860, 1790, 64, 64), Rect::new(4000, 0, 8, 8)];
+        let motion = regions(&rects, Quality::Motion, (2880, 1800));
+        assert_eq!(motion.len(), 2, "a rectangle outside the desktop is dropped");
+        assert_eq!((motion[1].left, motion[1].top, motion[1].right, motion[1].bottom), (2860, 1790, 2880, 1800));
+        assert_eq!(motion[0].quantization_parameter, MOTION_QP.1);
+        let sharp = regions(&rects[..1], Quality::Sharp, (2880, 1800));
+        assert_eq!((sharp[0].quantization_parameter, sharp[0].quality), (SHARP_QP.1, 100));
+    }
+}

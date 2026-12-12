@@ -1,19 +1,23 @@
 //! A standalone RDP server built on `ironrdp-server` (plan 5): TLS with CredSSP, a kept
 //! self-signed certificate, the logon rule, the address filter, slowed-down failed logons and the
 //! reconnect cookie (task 1); the primary screen sent as bitmap updates, the pointer as pointer
-//! updates, and the client's input injected (task 2). A moving test pattern can stand in for the
-//! screen.
+//! updates, and the client's input injected (task 2); H.264 over the client's graphics pipeline,
+//! encoded on the CPU, with a sharp pass once areas stop changing (task 3). A moving test pattern
+//! can stand in for the screen.
 //!
 //! [`Server`] is not `Send` (IronRDP's server is not): run it on a current-thread runtime.
 
 pub mod address;
 mod auth;
 mod certificate;
+pub mod gfx;
+pub mod h264;
 mod hooks;
 pub mod input;
 mod listen;
 pub mod pattern;
 pub mod pointer;
+pub mod refine;
 pub mod screen;
 mod stats;
 pub mod throttle;
@@ -86,6 +90,9 @@ pub struct ServerConfig {
     pub inject_input: bool,
     /// How repeated failed logons from one address are slowed down.
     pub throttle: ThrottlePolicy,
+    /// Offer the graphics pipeline and send the screen as H.264 to clients that take it. Off,
+    /// every client gets bitmap updates (and the test pattern sends them itself, as in task 1).
+    pub h264: bool,
 }
 
 impl ServerConfig {
@@ -103,6 +110,7 @@ impl ServerConfig {
             display: DisplaySource::Screen,
             inject_input: true,
             throttle: ThrottlePolicy::default(),
+            h264: true,
         }
     }
 }
@@ -175,6 +183,10 @@ impl Server {
         let screen: Option<Arc<dyn ScreenAccess>> = match &config.display {
             DisplaySource::Screen => Some(Arc::new(screen::RealScreen { nudge: config.inject_input })),
             DisplaySource::Injected(injected) => Some(injected.0.clone()),
+            // With H.264 the pattern goes the screen's way, through the capture thread.
+            DisplaySource::TestPattern { width, height } if config.h264 => {
+                Some(Arc::new(pattern::PatternScreen::new(*width, *height)))
+            }
             DisplaySource::TestPattern { .. } => None,
         };
         let screen_unavailable = match &screen {
@@ -226,14 +238,31 @@ impl Server {
             }
             DisplaySource::Screen | DisplaySource::TestPattern { .. } | DisplaySource::Injected(_) => None,
         };
+        let gfx_events: Option<gfx::EventSlot> = config.h264.then(Default::default);
+        let mut gfx_factory: Option<Box<dyn ironrdp_server::GfxServerFactory>> = None;
         let display = match (screen, &config.display) {
-            (Some(access), _) => AnyDisplay::Screen(screen::ScreenDisplay::new(Arc::new(screen::ScreenShared {
-                access,
-                redraw: std::sync::atomic::AtomicBool::new(false),
-                echo: echo.clone(),
-                injector: injector.clone(),
-                last_size: Mutex::new(ironrdp_server::DesktopSize { width: 1024, height: 768 }),
-            }))),
+            (Some(access), _) => {
+                let shared = Arc::new(screen::ScreenShared {
+                    access,
+                    redraw: std::sync::atomic::AtomicBool::new(false),
+                    echo: echo.clone(),
+                    injector: injector.clone(),
+                    last_size: Mutex::new(ironrdp_server::DesktopSize { width: 1024, height: 768 }),
+                    gfx_events: gfx_events.clone(),
+                    stats: stats.clone(),
+                });
+                if let Some(events) = gfx_events {
+                    let sizes = shared.clone();
+                    gfx_factory = Some(Box::new(gfx::GfxFactory {
+                        events,
+                        stats: stats.clone(),
+                        desktop: Arc::new(move || {
+                            sizes.last_size.lock().map(|s| (u32::from(s.width), u32::from(s.height))).unwrap_or((0, 0))
+                        }),
+                    }));
+                }
+                AnyDisplay::Screen(screen::ScreenDisplay::new(shared))
+            }
             (None, DisplaySource::TestPattern { width, height }) => AnyDisplay::Pattern(pattern::PatternDisplay::new(*width, *height)),
             (None, DisplaySource::Screen | DisplaySource::Injected(_)) => anyhow::bail!("no screen for the display"),
         };
@@ -245,6 +274,8 @@ impl Server {
             .with_display_handler(display)
             .with_cliprdr_factory(None)
             .with_sound_factory(None)
+            // The graphics pipeline, offered only with H.264 on; see `gfx`.
+            .with_gfx_factory(gfx_factory)
             .with_connection_handler(Some(Box::new(hooks::Hooks { throttle: throttle.clone(), stats: stats.clone(), injector })))
             // One session at a time. A client that authenticates while a session is live replaces
             // it: since only the allowed user can authenticate, that is the same user coming back

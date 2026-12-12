@@ -577,3 +577,145 @@ async fn a_screen_that_is_unavailable_at_start_is_shared_once_it_comes_back() {
     })
     .await;
 }
+
+/// How far the client's picture is from the pattern screen with its bar where the client shows
+/// it: the mean largest-channel difference over the whole picture and over the still block of
+/// stripes. `None` while the client's picture has no bar on its middle row.
+fn pattern_error(framebuffer: &SharedFramebuffer) -> Option<(u16, f64, f64)> {
+    framebuffer.take_dirty(|s| {
+        assert_eq!((s.width, s.height), (WIDTH, HEIGHT), "the client's desktop has the server's size");
+        let row = &s.pixels[usize::from(HEIGHT / 2) * usize::from(WIDTH)..][..usize::from(WIDTH)];
+        let bar = u16::try_from((0..row.len()).find(|x| distance(row[*x], pattern::BAR) <= 24)?).ok()?;
+        let (left, top, width, height) = pattern::DETAIL;
+        let (mut all, mut block, mut block_count) = (0u64, 0u64, 0u64);
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                let d = u64::from(distance(s.pixels[usize::from(y) * usize::from(WIDTH) + usize::from(x)], pattern::screen_pixel(bar, x, y)));
+                all += d;
+                if (left..left + width).contains(&x) && (top..top + height).contains(&y) {
+                    block += d;
+                    block_count += 1;
+                }
+            }
+        }
+        Some((bar, all as f64 / (f64::from(WIDTH) * f64::from(HEIGHT)), block as f64 / block_count as f64))
+    })?
+}
+
+/// The pattern in place of the screen, with its switch for the bar's motion.
+fn pattern_server_config(screen: &Arc<pattern::PatternScreen>) -> impl FnOnce(&mut ServerConfig) + Send + 'static {
+    let injected = InjectedScreen(screen.clone());
+    move |c: &mut ServerConfig| {
+        c.display = DisplaySource::Injected(injected);
+        c.inject_input = false;
+    }
+}
+
+fn h264_target(addr: SocketAddr, server: &TestServer) -> Target {
+    Target { h264: true, ..target(addr, "user", "pass", server.sha256) }
+}
+
+// Our client decodes H.264 with Windows' decoder (Media Foundation); elsewhere it has none, does not
+// offer AVC420, and gets bitmaps (see the test below).
+#[cfg(windows)]
+#[tokio::test]
+async fn our_client_decodes_the_h264_pattern_and_gets_it_sharp_once_it_stops_moving() {
+    limit(async {
+        let screen = Arc::new(pattern::PatternScreen::new(WIDTH, HEIGHT));
+        let server = spawn_server(pattern_server_config(&screen)).await;
+        let mut c = start_client(&h264_target(server.addr, &server), Limits::default());
+        wait_for(&mut c.rx, |e| matches!(e, SessionEvent::Connected)).await;
+
+        // While the bar moves: the picture is the pattern, within H.264's tolerance.
+        let mut moving = Vec::new();
+        while moving.len() < 5 {
+            wait_for(&mut c.rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+            if let Some(seen) = pattern_error(&c.framebuffer) {
+                moving.push(seen);
+            }
+        }
+        assert!(ServerStats::get(&server.stats.h264_frames) >= 5, "the pattern came as H.264");
+        let bars: Vec<u16> = moving.iter().map(|m| m.0).collect();
+        assert!(bars.iter().any(|b| *b != bars[0]), "the bar moved: {bars:?}");
+        for (bar, mean, block) in &moving {
+            println!("moving, bar at {bar}: mean error {mean:.2}, stripes {block:.2}");
+            assert!(*mean <= 3.0, "the decoded picture is the pattern: mean error {mean:.2}");
+        }
+
+        // The bar stops: a sharp pass follows, and the picture is closer still.
+        screen.motion().store(false, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let sharp_before = ServerStats::get(&server.stats.h264_sharp_frames);
+        eventually("a sharp pass after the motion stopped", || ServerStats::get(&server.stats.h264_sharp_frames) > sharp_before).await;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let (bar, mean, block) = loop {
+            assert!(Instant::now() < deadline, "no sharp picture arrived");
+            if timeout(Duration::from_millis(500), wait_for(&mut c.rx, |e| matches!(e, SessionEvent::FrameReady))).await.is_err() {
+                continue;
+            }
+            if let Some(seen) = pattern_error(&c.framebuffer)
+                && seen.1 <= 1.0
+            {
+                break seen;
+            }
+        };
+        println!("still, bar at {bar}: mean error {mean:.2}, stripes {block:.2}");
+        // At motion quality the stripes come out at a mean error of 2 to 3 (measured 2026-12-12).
+        assert!(block <= 1.5, "the 1-pixel stripes are sharp: mean error {block:.2}");
+        c.close.cancel();
+        assert_eq!(c.task.await.unwrap(), StopReason::UserClosed);
+    })
+    .await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn a_full_acknowledgement_window_stops_submissions_until_acknowledgements_come_back() {
+    limit(async {
+        let screen = Arc::new(pattern::PatternScreen::new(WIDTH, HEIGHT));
+        let server = spawn_server(pattern_server_config(&screen)).await;
+        let proxy = ChaosProxy::start(server.addr).await.unwrap();
+        let mut c = start_client(&h264_target(proxy.addr(), &server), Limits::default());
+        wait_for(&mut c.rx, |e| matches!(e, SessionEvent::Connected)).await;
+        let stats = server.stats.clone();
+        eventually("frames flow", || ServerStats::get(&stats.h264_frames) >= 5).await;
+
+        // The client's acknowledgements stop reaching the server; the bar keeps moving.
+        proxy.set_hold_upstream(true);
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let held = ServerStats::get(&stats.h264_frames);
+        let acknowledged = ServerStats::get(&stats.h264_frames_acknowledged);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(ServerStats::get(&stats.h264_frames), held, "nothing is encoded while the window is full");
+        assert!(held - acknowledged <= 3, "at most the window's 3 frames unacknowledged: {held} sent, {acknowledged} acknowledged");
+        assert!(ServerStats::get(&stats.h264_window_full) >= 1);
+
+        // The acknowledgements arrive: frames flow again.
+        proxy.set_hold_upstream(false);
+        eventually("frames flow again", || ServerStats::get(&stats.h264_frames) > held + 3).await;
+        c.close.cancel();
+        assert_eq!(c.task.await.unwrap(), StopReason::UserClosed);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn with_h264_off_the_server_sends_the_pattern_as_bitmaps() {
+    limit(async {
+        let server = spawn_server(|c| c.h264 = false).await;
+        let mut c = start_client(&h264_target(server.addr, &server), Limits::default());
+        wait_for(&mut c.rx, |e| matches!(e, SessionEvent::Connected)).await;
+        let mut positions = Vec::new();
+        while positions.len() < 2 || positions.iter().all(|p| *p == positions[0]) {
+            wait_for(&mut c.rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+            if let Some(x) = bar_position(&c.framebuffer) {
+                positions.push(x);
+            }
+            assert!(positions.len() < 200, "the bar never moved: {positions:?}");
+        }
+        assert_eq!(ServerStats::get(&server.stats.h264_frames), 0, "no H.264 without the pipeline");
+        c.close.cancel();
+        assert_eq!(c.task.await.unwrap(), StopReason::UserClosed);
+    })
+    .await;
+}

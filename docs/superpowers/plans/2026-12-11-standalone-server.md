@@ -65,6 +65,11 @@ Other facts that shape the plan:
 - No new CI jobs. Tests first; no test weakened.
 - A server listens for strangers. It must not be reachable without authentication and encryption,
   and repeated failed logons must be slowed down.
+- The server's core is OS-agnostic (decided 2026-12-12): `rmstsc-server` names no OS types.
+  Capture, input, account check, display power, clipboard, sound and the encoder are reached
+  through interfaces, implemented for Windows in `rmstsc-platform` (the encoder in the fork's
+  native crate), so that a Linux server (PipeWire and the portals, PAM, VA-API or Vulkan Video) is
+  a set of new implementations. Only Windows is implemented and tested in this plan.
 
 ## Task 1: A server our client can connect to (no capture yet)
 
@@ -111,22 +116,46 @@ Other facts that shape the plan:
   be found out (console display state, input desktop) and claims nothing else. While a client is
   connected a power request keeps the display and system on; the session's start wakes a display
   that is not on with a one-pixel move and back (again every 10 s while capture fails). Still
-  fatal: no display, not interactive, rotated, unexplained OS errors. Not yet checked on `nuck10`.
+  fatal: no display, not interactive, rotated, unexplained OS errors. Checked on `nuck10`
+  2026-12-12: started with the display off, the server said so; a client's session started
+  capture 0.8 s after it began.
 
 ## Task 3: H.264 over the graphics pipeline, encoded on the CPU first
 
 The purpose is to get the pipeline glue right with an encoder that already exists.
 
-- [ ] A graphics handler: surface created and mapped when the client is ready, recreated after a
-  resize, a full frame on a redraw request.
-- [ ] Frames encoded with OpenH264 from captured pixels, sent as AVC420 with the dirty rectangles
-  as regions. A client without the pipeline keeps the bitmap path of task 2.
-- [ ] Pacing: no frame is encoded while the acknowledgement window is full; the newest screen
-  content wins and stale frames are never queued.
-- [ ] Sharp text: after motion stops, the still areas are sent again at high quality (the Windows
-  host does the same in stages, plan 3 task 5).
-- [ ] End-to-end test with our client's decoder: the decoded picture matches the test pattern
-  within a tolerance, and a full acknowledgement window stops submissions.
+- [x] A graphics handler: surface created and mapped when the client is ready, recreated after a
+  resize, a full frame on a redraw request. (`crates/rmstsc-server/src/gfx.rs`: the pipeline is
+  confirmed only for a client that takes AVC420 and a desktop OpenH264 can encode, so every other
+  client stays on bitmaps; a client that resets its pipeline gets a new surface and a key frame.)
+- [x] Frames encoded with OpenH264 from captured pixels, sent as AVC420 with the dirty rectangles
+  as regions. A client without the pipeline keeps the bitmap path of task 2. (`h264.rs`: the
+  encoder behind an OS-neutral `ScreenEncoder` trait; BT.709 full range as MS-RDPEGFX 3.3.8.3.1
+  and our client use; surface at the desktop's size, picture coded at whole macroblocks with
+  repeated edges, e.g. 2880 x 1808 for 2880 x 1800. OpenH264 is built from its bundled sources
+  with MSVC's compiler, no assembly without NASM, and with no patent licence from Cisco.
+  `--no-h264` on the server turns the pipeline off.)
+- [x] Pacing: no frame is encoded while the acknowledgement window is full; the newest screen
+  content wins and stale frames are never queued. (The capture thread does not take a frame while
+  the window is full, so the OS adds up what changed; encoding runs on that thread.)
+- [x] Sharp text: after motion stops, the still areas are sent again at high quality (the Windows
+  host does the same in stages, plan 3 task 5). (`refine.rs`: 64-pixel tiles, still after 300 ms
+  each, so motion elsewhere does not hold them back; two steps, motion QP at most 34, sharp at most
+  18, each change of step a key frame, because OpenH264 fixes its QP bounds when it starts and
+  does not refine an unchanged picture by itself.)
+- [x] End-to-end test with our client's decoder: the decoded picture matches the test pattern
+  within a tolerance, and a full acknowledgement window stops submissions. (Windows only: our
+  client decodes H.264 with Media Foundation and has no decoder elsewhere. Mean error 0.2 while
+  the bar moves; the 1-pixel stripes go from 2 to 3 while moving to 0.6 after the sharp pass.
+  With the client's acknowledgements held back by `rmstsc-chaos`, submissions stop at 3
+  unacknowledged frames and resume after.)
+- Measured 2026-12-12 on the Snapdragon laptop, release build, its own screen as content, on
+  mains power (battery about 5% slower): OpenH264 per whole frame at 2560 x 1600 about 71 ms for a
+  key frame (250 KB at motion quality, 410 KB sharp) and 43 to 55 ms for a typed word or a scroll;
+  at 1920 x 1080 about 36 ms and 23 to 31 ms; conversion to I420 4 ms and 2 ms. So about 14 to 23
+  frames per second on the CPU without assembly, against the goal of 60: task 4.
+- [ ] Hand check with `rmstsc-gui` against `nuck10`: H.264 in the info panel, text sharp after
+  motion. Also mstsc, which now gets H.264 too (it takes AVC420), and the server's `--no-h264`.
 
 ## Task 4: Hardware encode without copying the frame
 
@@ -147,6 +176,10 @@ The purpose is to get the pipeline glue right with an encoder that already exist
   sent AVC444 to our client in every measurement of plan 3.
 - [ ] Measured with the server in the test VM: encode time per frame, frames per second end to end with
   `rmstsc-gui` as the client, compared with the Windows host's numbers in `verification.md`.
+- [ ] The GPU frame handle is an OS-specific type inside a neutral wrapper (a D3D11 texture on
+  Windows; a DMA-BUF would be the Linux one), so the pipeline code above capture and encode never
+  names Direct3D. The capture error type keeps OS-neutral cases; Windows-only causes are detail
+  inside them.
 
 ## Task 5: Clipboard and sound
 
@@ -155,6 +188,9 @@ The purpose is to get the pipeline glue right with an encoder that already exist
 - [ ] Sound: WASAPI loopback capture of the default output device in `rmstsc-platform`, sent over
   the sound channel. Codec decided from what our client and mstsc accept (PCM is the safe start).
 - [ ] No sound capture while no client is connected.
+
+Clipboard and sound capture go behind the same kind of interface as capture and the encoder (see
+"Global constraints"), implemented for Windows only in this plan.
 
 ## Task 6: Transport and resilience
 
@@ -186,6 +222,12 @@ The purpose is to get the pipeline glue right with an encoder that already exist
   the client's host only if it has a second display path; see decision 6.
 - **A listening server is an attack surface** the client never was. It needs its own review
   before anyone runs it on a network that is not their own.
+
+## Later
+
+- A Linux server needs a consent/session step before capture and input (the ScreenCast and
+  RemoteDesktop portals); `ScreenAccess::open()` assumes capture can simply start. Not designed
+  yet.
 
 ## Decisions (the user, 2026-12-11)
 

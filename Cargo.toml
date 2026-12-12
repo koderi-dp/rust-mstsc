@@ -25,6 +25,8 @@ ironrdp-egfx = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "c6ba4966b
 ironrdp-egfx-native = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "c6ba4966bd80a07681f43ff74a2433d359c671f0" }
 # Tests only: the dynamic channel trait that feeds the graphics pipeline.
 ironrdp-dvc = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "c6ba4966bd80a07681f43ff74a2433d359c671f0" }
+# The server's graphics pipeline messages are wrapped for their dynamic channel with its flags.
+ironrdp-svc = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "c6ba4966bd80a07681f43ff74a2433d359c671f0" }
 ironrdp-server = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "c6ba4966bd80a07681f43ff74a2433d359c671f0", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
 tokio-util = "0.7"
@@ -44,6 +46,11 @@ egui-winit = "=0.38.0"
 keyring = { version = "=4.2.0", default-features = false, features = ["v1"] }
 # Same major version as IronRDP uses, so only one copy is built. Used only by rmstsc-platform.
 windows = "0.62"
+
+# OpenH264 (the server's CPU encoder, plan 5 task 3) is C++ built by its crate; unoptimised it
+# encodes a desktop-sized frame many times slower, which the debug-built tests would feel.
+[profile.dev.package.openh264-sys2]
+opt-level = 3
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

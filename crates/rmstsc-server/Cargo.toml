@@ -13,7 +13,18 @@ ironrdp-pdu.workspace = true
 # Without its default `qoi`/`qoiz` features, like the session crate's test server: Cargo feature
 # unification would otherwise make our client advertise QOIZ in the workspace's tests. rustls with
 # aws-lc-rs only; enabling `ring` as well makes rustls panic on an ambiguous default provider.
-ironrdp-server = { workspace = true, default-features = false, features = ["helper", "rayon", "rustls-aws-lc-rs"] }
+# `egfx`: the graphics pipeline, over which the screen goes as H.264 (task 3).
+ironrdp-server = { workspace = true, default-features = false, features = ["helper", "rayon", "rustls-aws-lc-rs", "egfx"] }
+# The graphics pipeline's server side (surfaces, AVC420 frames, acknowledgements) and the dynamic
+# channel encoding its messages travel in.
+ironrdp-egfx.workspace = true
+ironrdp-dvc.workspace = true
+ironrdp-svc.workspace = true
+# H.264 encoded on the CPU (task 3), built from the bundled OpenH264 sources (BSD-2-Clause) with the
+# C++ compiler the MSVC toolchain already has; no assembly without NASM. A build from source carries
+# no patent licence from Cisco (that covers only Cisco's own binaries). Task 4 replaces it on Windows
+# with Media Foundation's encoder.
+openh264 = { version = "=0.9.10", default-features = false, features = ["source"] }
 # The TLS configuration is built here (aws-lc-rs named explicitly, no key log file).
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }

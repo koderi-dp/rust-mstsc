@@ -1,7 +1,7 @@
 //! TCP fault-injection proxy for tests.
 //!
 //! `ChaosProxy` listens on a loopback port and forwards every connection to an
-//! upstream address, with switches to kill, refuse or blackhole traffic. It can move to another
+//! upstream address, with switches to kill, refuse, blackhole or hold traffic. It can move to another
 //! upstream for new connections, and records what each client sent.
 
 use std::net::SocketAddr;
@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 struct Shared {
     refuse: AtomicBool,
     blackhole: AtomicBool,
+    hold_upstream: AtomicBool,
     accepted: AtomicU64,
     /// Parent of every connection token; cancelled when the proxy is dropped.
     shutdown: CancellationToken,
@@ -49,6 +50,7 @@ impl ChaosProxy {
         let shared = Arc::new(Shared {
             refuse: AtomicBool::new(false),
             blackhole: AtomicBool::new(false),
+            hold_upstream: AtomicBool::new(false),
             accepted: AtomicU64::new(0),
             generation: Mutex::new(shutdown.child_token()),
             shutdown,
@@ -79,6 +81,12 @@ impl ChaosProxy {
     /// While true, bytes are read but not forwarded in either direction.
     pub fn set_blackhole(&self, on: bool) {
         self.shared.blackhole.store(on, Ordering::SeqCst);
+    }
+
+    /// While true, what clients send waits in the proxy instead of going to the server (nothing is
+    /// lost: it goes on once the hold is lifted); what the server sends still reaches the client.
+    pub fn set_hold_upstream(&self, on: bool) {
+        self.shared.hold_upstream.store(on, Ordering::SeqCst);
     }
 
     /// Number of connections accepted by the listener (refused ones included).
@@ -153,8 +161,8 @@ async fn handle_connection(
         () = token.cancelled() => {}
         () = async {
             tokio::join!(
-                pump(&mut client_read, &mut server_write, &shared, &token, Some(&recording)),
-                pump(&mut server_read, &mut client_write, &shared, &token, None),
+                pump(&mut client_read, &mut server_write, &shared, &token, Some(&recording), true),
+                pump(&mut server_read, &mut client_write, &shared, &token, None, false),
             );
         } => {}
     }
@@ -169,9 +177,16 @@ async fn handle_connection(
 }
 
 /// Copies bytes from `reader` to `writer` until EOF, error or cancellation, adding what was read
-/// to `recording` if given. While the blackhole is on, bytes are read and discarded.
-async fn pump<R, W>(mut reader: R, mut writer: W, shared: &Shared, token: &CancellationToken, recording: Option<&Recording>)
-where
+/// to `recording` if given. While the blackhole is on, bytes are read and discarded. `upstream`
+/// (client to server) bytes wait while the hold is on.
+async fn pump<R, W>(
+    mut reader: R,
+    mut writer: W,
+    shared: &Shared,
+    token: &CancellationToken,
+    recording: Option<&Recording>,
+    upstream: bool,
+) where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
@@ -191,6 +206,12 @@ where
         }
         if shared.blackhole.load(Ordering::SeqCst) {
             continue;
+        }
+        while upstream && shared.hold_upstream.load(Ordering::SeqCst) {
+            tokio::select! {
+                () = token.cancelled() => return,
+                () = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
+            }
         }
         if writer.write_all(&buf[..n]).await.is_err() {
             break;

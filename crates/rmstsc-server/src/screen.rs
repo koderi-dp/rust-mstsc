@@ -1,10 +1,14 @@
 //! The real screen as the server's desktop: the primary display is captured (plan 5 task 2) and
-//! sent as bitmap updates of the areas that changed, with the pointer as pointer updates.
+//! sent as H.264 over the client's graphics pipeline (task 3, see `gfx`), or as bitmap updates of
+//! the areas that changed when the client has no pipeline for H.264, with the pointer as pointer
+//! updates either way.
 //!
 //! Capture runs on a thread of its own, started when a client's session starts and stopped when
 //! it ends, so nothing is captured while no client is connected. The thread takes a frame only
-//! when the server has room for the next updates: the OS keeps adding up what changed meanwhile,
-//! so the newest picture always wins and no stale frame waits in a queue.
+//! when the server has room for the next updates (and, with H.264, when the client's
+//! acknowledgement window has room): the OS keeps adding up what changed meanwhile, so the newest
+//! picture always wins and no stale frame waits in a queue. H.264 is encoded on this thread too,
+//! never on the server's async runtime.
 //!
 //! The same thread holds a request that keeps the display on for as long as the session lasts,
 //! and wakes the display when the session starts (and again while the screen stays unavailable).
@@ -32,8 +36,10 @@ use rmstsc_platform::power::DisplayState;
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
+use crate::gfx::{EventSlot, H264Stream};
 use crate::input::PointerEcho;
 use crate::pointer::PointerTracker;
+use crate::stats::ServerStats;
 
 /// How long to wait for a frame before looking at the stop flag and redraw requests again.
 const FRAME_WAIT: Duration = Duration::from_millis(100);
@@ -258,6 +264,9 @@ pub(crate) struct ScreenShared {
     pub injector: Option<Arc<Mutex<Injector>>>,
     /// The display's size when last seen, for when it cannot be asked.
     pub last_size: Mutex<DesktopSize>,
+    /// With H.264 on: where the server puts the event sender the frames go through.
+    pub gfx_events: Option<EventSlot>,
+    pub stats: Arc<ServerStats>,
 }
 
 impl ScreenShared {
@@ -325,9 +334,11 @@ impl RdpServerDisplay for ScreenDisplay {
         let shared = self.shared.clone();
         let thread_stop = stop.clone();
         let suppressed = ctx.display_suppressed.clone();
+        // The client's graphics pipeline, when H.264 is on and the client asked for the pipeline.
+        let pipeline = shared.gfx_events.clone().zip(ctx.gfx_handle.clone());
         let thread = std::thread::Builder::new()
             .name("rmstsc-screen-capture".into())
-            .spawn(move || capture_loop(&tx, &thread_stop, &shared, session_size, &suppressed))
+            .spawn(move || capture_loop(&tx, &thread_stop, &shared, session_size, &suppressed, pipeline))
             .map_err(|e| <ironrdp_server::ServerError as ironrdp_server::ServerErrorExt>::custom("start the screen capture thread", e))?;
         self.current = Some(CaptureThread { stop, thread });
         Ok(Box::new(ScreenUpdates { rx, pending: std::collections::VecDeque::new() }))
@@ -388,6 +399,7 @@ fn capture_loop(
     shared: &ScreenShared,
     session_size: DesktopSize,
     suppressed: &AtomicBool,
+    mut pipeline: Option<(EventSlot, ironrdp_server::GfxServerHandle)>,
 ) {
     let access = &*shared.access;
     // Held while this thread runs, which is as long as the session (the request is not tied to
@@ -436,6 +448,8 @@ fn capture_loop(
     let mut suppressed_since: Option<Instant> = None;
     let mut unavailable = false;
     let mut pointer = PointerTracker::default();
+    // While the client's pipeline takes H.264, the picture goes there instead of as bitmaps.
+    let mut h264: Option<H264Stream> = None;
     loop {
         if stop.load(Ordering::Relaxed) {
             return;
@@ -450,6 +464,59 @@ fn capture_loop(
         } else {
             suppressed_since = None;
         }
+        // H.264 once the client's pipeline is ready for it; bitmaps before, and again if it closes.
+        if let Some((events, handle)) = &pipeline {
+            let ready = H264Stream::pipeline_ready(handle);
+            if ready && h264.is_none() {
+                let stream = crate::h264::open_encoder(output.width, output.height)
+                    .and_then(|encoder| H264Stream::new(handle.clone(), events.clone(), encoder, shared.stats.clone()));
+                match stream {
+                    Ok(stream) => {
+                        info!("the screen goes as H.264 over the graphics pipeline");
+                        h264 = Some(stream);
+                    }
+                    Err(error) => {
+                        error!(%error, "no H.264 encoder; the screen goes as bitmaps");
+                        pipeline = None;
+                    }
+                }
+            } else if !ready && h264.is_some() {
+                info!("the graphics pipeline closed; the screen goes as bitmaps");
+                h264 = None;
+                full_frame = true;
+            }
+        }
+        let mut wait = FRAME_WAIT;
+        if let Some(stream) = h264.as_mut() {
+            match stream.prepare() {
+                Ok(true) => full_frame = true,
+                Ok(false) => {}
+                Err(error) => {
+                    error!(%error, "the graphics surface could not be made; the screen goes as bitmaps");
+                    h264 = None;
+                    pipeline = None;
+                    full_frame = true;
+                    continue;
+                }
+            }
+            // No frame is encoded while the client's acknowledgement window is full; what changes
+            // meanwhile adds up, and the next frame has the newest picture.
+            if stream.window_full() {
+                std::thread::sleep(Duration::from_millis(2));
+                continue;
+            }
+            let now = Instant::now();
+            if let Some(due) = stream.next_sharp() {
+                if due <= now && !full_frame {
+                    if let Err(error) = stream.send_sharp(now) {
+                        debug!(%error, "the sharp pass failed; the whole picture follows");
+                        full_frame = true;
+                    }
+                    continue;
+                }
+                wait = wait.min(due.saturating_duration_since(now));
+            }
+        }
         // Take a frame only when the server can take its updates.
         let permit = match tx.try_reserve() {
             Ok(permit) => permit,
@@ -461,7 +528,7 @@ fn capture_loop(
         };
         let mut batch = Vec::new();
         let mut changed = Vec::new();
-        match duplication.next_event(FRAME_WAIT) {
+        match duplication.next_event(wait) {
             Ok(SourceEvent::NoChange) => {}
             Ok(SourceEvent::Frame(info)) => {
                 changed.extend(info.moves.iter().map(|m| m.destination));
@@ -497,20 +564,48 @@ fn capture_loop(
         if shared.redraw.swap(false, Ordering::Relaxed) {
             full_frame = true;
         }
-        let rects = if full_frame && duplication.has_image() {
+        let whole = full_frame && duplication.has_image();
+        let rects = if whole {
             full_frame = false;
             vec![Rect::new(0, 0, output.width, output.height)]
         } else {
             merge_rects(changed, output.width, output.height, MAX_RECTS)
         };
-        if !rects.is_empty() {
-            match duplication.copy_to_memory(&rects) {
+        match h264.as_mut() {
+            Some(stream) => {
+                // Whole 2 x 2 colour blocks; a whole picture is a key frame.
+                let rects: Vec<Rect> = rects
+                    .into_iter()
+                    .map(|r| crate::h264::even(r, output.width, output.height))
+                    .filter(|r| !r.is_empty())
+                    .collect();
+                if !rects.is_empty() {
+                    match duplication.copy_to_memory(&rects) {
+                        Ok(data) => {
+                            stream.write(&rects, data);
+                            match stream.send_motion(&rects, whole) {
+                                Ok(()) => sent_any = true,
+                                Err(error) => {
+                                    debug!(%error, "an H.264 frame was not sent; the whole picture follows");
+                                    full_frame = true;
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            debug!(%error, "copying the picture failed; the whole picture follows");
+                            full_frame = true;
+                        }
+                    }
+                }
+            }
+            None if !rects.is_empty() => match duplication.copy_to_memory(&rects) {
                 Ok(data) => batch.extend(bitmaps(&rects, data)),
                 Err(error) => {
                     debug!(%error, "copying the picture failed; the whole picture follows");
                     full_frame = true;
                 }
-            }
+            },
+            None => {}
         }
         if !batch.is_empty() {
             sent_any = true;

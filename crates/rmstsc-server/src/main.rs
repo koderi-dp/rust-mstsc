@@ -40,6 +40,10 @@ struct Args {
     /// Height of the test pattern.
     #[arg(long, default_value_t = 720, requires = "test_pattern", value_parser = clap::value_parser!(u16).range(200..=8192))]
     height: u16,
+    /// Send every client bitmap updates instead of H.264 (for diagnosis): the graphics pipeline
+    /// is not offered.
+    #[arg(long)]
+    no_h264: bool,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -63,6 +67,7 @@ fn main() -> anyhow::Result<()> {
     if args.test_pattern {
         config.display = DisplaySource::TestPattern { width: args.width, height: args.height };
     }
+    config.h264 = !args.no_h264;
 
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     runtime.block_on(async move {
@@ -94,6 +99,9 @@ fn main() -> anyhow::Result<()> {
             println!("Showing a test pattern; input from the client is not used.");
         } else {
             println!("Sharing the primary screen; the client's keys and mouse act on this machine.");
+        }
+        if args.no_h264 {
+            println!("H.264 is off: clients get bitmap updates.");
         }
         if let Some(reason) = server.screen_unavailable() {
             println!("The screen cannot be captured at the moment ({reason}); a client that connects wakes the display and gets the picture once it can be captured.");

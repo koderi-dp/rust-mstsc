@@ -1,15 +1,23 @@
-//! The test pattern shown until screen capture exists: a solid background with a bar that moves
-//! across it, sent as bitmap updates about 30 times a second.
+//! The test pattern: a solid background with a bar that moves across it about 30 times a second.
+//!
+//! [`PatternDisplay`] sends it as bitmap updates itself (task 1; used when H.264 is off).
+//! [`PatternScreen`] stands in for the screen instead, so the pattern goes the screen's way: through
+//! the capture thread, as bitmaps or as H.264 over the graphics pipeline. It also has a still block
+//! of 1-pixel stripes, the finest detail text has, to see whether H.264 keeps it sharp.
 
 use core::num::{NonZeroU16, NonZeroUsize};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ironrdp_server::{
     BitmapUpdate, DesktopSize, DisplayContext, DisplayUpdate, PixelFormat, RdpServerDisplay, RdpServerDisplayUpdates,
     ServerResult,
 };
+use rmstsc_platform::capture::{CaptureError, FrameInfo, OutputInfo, Rect};
+use rmstsc_platform::power::DisplayState;
+
+use crate::screen::{ScreenAccess, ScreenSource, SourceEvent};
 
 /// The background, as `0x00RRGGBB`.
 pub const BACKGROUND: u32 = 0x0020_4080;
@@ -21,6 +29,24 @@ pub const BAR_WIDTH: u16 = 32;
 pub const STEP: u16 = 8;
 /// Time between frames.
 pub const FRAME_INTERVAL: Duration = Duration::from_millis(33);
+/// The still block of [`PatternScreen`]: left, top, width, height. Its columns alternate between
+/// [`DETAIL_DARK`] and [`DETAIL_LIGHT`], one pixel each.
+pub const DETAIL: (u16, u16, u16, u16) = (16, 16, 96, 48);
+pub const DETAIL_DARK: u32 = 0x0000_0000;
+pub const DETAIL_LIGHT: u32 = 0x00FF_FFFF;
+
+/// The colour of [`PatternScreen`]'s pixel `(x, y)` when the bar's left edge is at `bar`, as
+/// `0x00RRGGBB`. The bar is drawn over the still block.
+pub fn screen_pixel(bar: u16, x: u16, y: u16) -> u32 {
+    let (left, top, width, height) = DETAIL;
+    if (bar..bar.saturating_add(BAR_WIDTH)).contains(&x) {
+        BAR
+    } else if (left..left + width).contains(&x) && (top..top + height).contains(&y) {
+        if x.is_multiple_of(2) { DETAIL_DARK } else { DETAIL_LIGHT }
+    } else {
+        BACKGROUND
+    }
+}
 
 /// The desktop the server shows: the test pattern at a fixed size.
 pub struct PatternDisplay {
@@ -121,7 +147,139 @@ impl RdpServerDisplayUpdates for PatternUpdates {
     }
 }
 
+/// The pattern in place of the screen: what the capture thread gets from it is what it would get
+/// from the display. Frames follow the clock, so a frame taken late is the newest picture and its
+/// changed areas add up everything since the last one, as with Desktop Duplication.
+pub struct PatternScreen {
+    width: u16,
+    height: u16,
+    moving: Arc<AtomicBool>,
+}
+
+impl PatternScreen {
+    pub fn new(width: u16, height: u16) -> Self {
+        Self { width, height, moving: Arc::new(AtomicBool::new(true)) }
+    }
+
+    /// The switch that moves the bar (on at first); off, the picture stays as it is.
+    pub fn motion(&self) -> Arc<AtomicBool> {
+        self.moving.clone()
+    }
+
+    fn output(&self) -> OutputInfo {
+        let (width, height) = (u32::from(self.width), u32::from(self.height));
+        OutputInfo { name: "PATTERN".to_owned(), width, height, left: 0, top: 0, desktop: (0, 0, width, height) }
+    }
+}
+
+impl ScreenAccess for PatternScreen {
+    fn primary_output(&self) -> Result<OutputInfo, CaptureError> {
+        Ok(self.output())
+    }
+
+    fn open(&self) -> Result<Box<dyn ScreenSource>, CaptureError> {
+        Ok(Box::new(PatternSource {
+            output: self.output(),
+            moving: self.moving.clone(),
+            frame: 0,
+            next_at: Instant::now(),
+            has_image: false,
+        }))
+    }
+
+    fn display_state(&self) -> Option<DisplayState> {
+        Some(DisplayState::On)
+    }
+
+    fn wake_display(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn keep_display_on(&self) -> std::io::Result<Box<dyn std::any::Any>> {
+        Ok(Box::new(()))
+    }
+}
+
+struct PatternSource {
+    output: OutputInfo,
+    moving: Arc<AtomicBool>,
+    /// The frame whose picture the capture has.
+    frame: u64,
+    /// When the next frame is due.
+    next_at: Instant,
+    has_image: bool,
+}
+
+impl PatternSource {
+    fn width(&self) -> u16 {
+        u16::try_from(self.output.width).unwrap_or(u16::MAX)
+    }
+
+    fn bar_rect(&self, frame: u64) -> Rect {
+        let x = u32::from(bar_x(frame, self.width()));
+        Rect::new(x, 0, u32::from(BAR_WIDTH), self.output.height).clip(self.output.width, self.output.height)
+    }
+}
+
+impl ScreenSource for PatternSource {
+    fn output(&self) -> OutputInfo {
+        self.output.clone()
+    }
+
+    fn next_event(&mut self, timeout: Duration) -> Result<SourceEvent, CaptureError> {
+        if !self.has_image {
+            self.has_image = true;
+            self.next_at = Instant::now() + FRAME_INTERVAL;
+            let whole = Rect::new(0, 0, self.output.width, self.output.height);
+            return Ok(SourceEvent::Frame(FrameInfo { desktop_updated: true, dirty: vec![whole], ..FrameInfo::default() }));
+        }
+        let now = Instant::now();
+        if !self.moving.load(Ordering::Relaxed) {
+            std::thread::sleep(timeout.min(FRAME_INTERVAL));
+            self.next_at = Instant::now() + FRAME_INTERVAL;
+            return Ok(SourceEvent::NoChange);
+        }
+        if now < self.next_at {
+            std::thread::sleep((self.next_at - now).min(timeout));
+            if Instant::now() < self.next_at {
+                return Ok(SourceEvent::NoChange);
+            }
+        }
+        // Every frame due since the last one taken: the newest picture wins.
+        let late = Instant::now().saturating_duration_since(self.next_at);
+        let frames = 1 + u64::try_from(late.as_millis() / FRAME_INTERVAL.as_millis()).unwrap_or(0);
+        let before = self.bar_rect(self.frame);
+        self.frame += frames;
+        self.next_at += FRAME_INTERVAL * u32::try_from(frames).unwrap_or(1);
+        let dirty = vec![before, self.bar_rect(self.frame)];
+        Ok(SourceEvent::Frame(FrameInfo { desktop_updated: true, dirty, ..FrameInfo::default() }))
+    }
+
+    fn has_image(&self) -> bool {
+        self.has_image
+    }
+
+    fn copy_to_memory(&mut self, rects: &[Rect]) -> Result<Vec<Vec<u8>>, CaptureError> {
+        let bar = bar_x(self.frame, self.width());
+        Ok(rects
+            .iter()
+            .map(|r| r.clip(self.output.width, self.output.height))
+            .map(|r| {
+                (r.y..r.bottom())
+                    .flat_map(|y| (r.x..r.right()).map(move |x| (x, y)))
+                    .flat_map(|(x, y)| {
+                        let pixel = screen_pixel(bar, u16::try_from(x).unwrap_or(u16::MAX), u16::try_from(y).unwrap_or(u16::MAX));
+                        let [_, r, g, b] = pixel.to_be_bytes();
+                        [b, g, r, 0xFF]
+                    })
+                    .collect()
+            })
+            .collect())
+    }
+}
+
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -178,5 +336,44 @@ mod tests {
             panic!("a bitmap");
         };
         assert_eq!((again.x, again.width.get()), (0, 320));
+    }
+
+    #[test]
+    fn the_screen_pattern_has_the_bar_over_the_still_block_of_stripes() {
+        let (left, top, width, height) = DETAIL;
+        assert_eq!(screen_pixel(400, left, top), DETAIL_DARK);
+        assert_eq!(screen_pixel(400, left + 1, top + height - 1), DETAIL_LIGHT);
+        assert_eq!(screen_pixel(400, left + width, top), BACKGROUND);
+        assert_eq!(screen_pixel(left, left + 1, top), BAR, "the bar is drawn over the block");
+        assert_eq!(screen_pixel(400, 300, 300), BACKGROUND);
+        assert_eq!(screen_pixel(400, 400 + BAR_WIDTH - 1, 599), BAR);
+    }
+
+    #[test]
+    fn the_screen_source_starts_whole_then_reports_the_bars_old_and_new_place() {
+        let screen = PatternScreen::new(320, 20);
+        let mut source = screen.open().unwrap();
+        assert!(!source.has_image());
+        let SourceEvent::Frame(first) = source.next_event(Duration::from_secs(1)).unwrap() else { panic!("a frame") };
+        assert_eq!(first.dirty, vec![Rect::new(0, 0, 320, 20)]);
+        assert!(source.has_image());
+        let SourceEvent::Frame(second) = source.next_event(Duration::from_secs(1)).unwrap() else { panic!("a frame") };
+        assert_eq!(second.dirty[0], Rect::new(0, 0, u32::from(BAR_WIDTH), 20), "where the bar was");
+        assert!(second.dirty[1].x >= u32::from(STEP), "where it is now: {:?}", second.dirty[1]);
+        let [pixels] = &source.copy_to_memory(&[Rect::new(0, 0, 320, 1)]).unwrap()[..] else { panic!("one buffer") };
+        let bar = second.dirty[1].x as usize;
+        assert_eq!(&pixels[bar * 4..bar * 4 + 4], &[0x30, 0xD0, 0xF0, 0xFF], "the bar's colour as BGRA");
+    }
+
+    #[test]
+    fn a_late_frame_is_the_newest_picture_and_a_stopped_pattern_reports_no_change() {
+        let screen = PatternScreen::new(800, 10);
+        let mut source = screen.open().unwrap();
+        let _ = source.next_event(Duration::ZERO);
+        std::thread::sleep(FRAME_INTERVAL * 4);
+        let SourceEvent::Frame(late) = source.next_event(Duration::ZERO).unwrap() else { panic!("a frame") };
+        assert!(late.dirty[1].x >= u32::from(STEP) * 3, "skipped to the newest frame: bar at {}", late.dirty[1].x);
+        screen.motion().store(false, Ordering::Relaxed);
+        assert!(matches!(source.next_event(Duration::from_millis(50)).unwrap(), SourceEvent::NoChange));
     }
 }
