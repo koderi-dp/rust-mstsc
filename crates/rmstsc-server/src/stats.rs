@@ -42,6 +42,24 @@ pub struct ServerStats {
     pub h264_encode_micros: AtomicU64,
     /// How much rate control raised the motion quantiser, at the last frame.
     pub h264_motion_qp_offset: AtomicU64,
+    /// Sessions whose clipboard channel started sharing this machine's clipboard.
+    pub clipboard_shares_started: AtomicU64,
+    /// Of those, shares stopped (their session ended or was taken over).
+    pub clipboard_shares_stopped: AtomicU64,
+    /// Clipboard messages handed to a session (format lists, data, file streams; never logged).
+    pub clipboard_messages_to_client: AtomicU64,
+    /// Sound streams started (a client agreed on a format).
+    pub sound_streams_started: AtomicU64,
+    /// Waves handed to a session.
+    pub sound_waves: AtomicU64,
+    /// Bytes of PCM in those waves.
+    pub sound_bytes: AtomicU64,
+    /// Waves dropped because the connection had not written the earlier ones yet.
+    pub sound_waves_dropped: AtomicU64,
+    /// Microseconds from the capture of each wave's first frame to its handing over, in all.
+    pub sound_delay_micros: AtomicU64,
+    /// The longest of those.
+    pub sound_longest_delay_micros: AtomicU64,
 }
 
 impl ServerStats {

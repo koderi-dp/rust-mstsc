@@ -2,18 +2,22 @@
 //! self-signed certificate, the logon rule, the address filter, slowed-down failed logons and the
 //! reconnect cookie (task 1); the primary screen sent as bitmap updates, the pointer as pointer
 //! updates, and the client's input injected (task 2); H.264 over the client's graphics pipeline,
-//! encoded on the CPU, with a sharp pass once areas stop changing (task 3). A moving test pattern
-//! can stand in for the screen.
+//! encoded on the CPU, with a sharp pass once areas stop changing (task 3); the clipboard both ways
+//! and what the machine plays, while a client is connected (task 5). A moving test pattern can
+//! stand in for the screen.
 //!
 //! [`Server`] is not `Send` (IronRDP's server is not): run it on a current-thread runtime.
 //!
-//! The core names no OS: the screen ([`ScreenAccess`]), the input ([`InputSink`]) and the account
-//! check (`auth::SessionLogon`) are interfaces, implemented through `rmstsc-platform`, which holds
+//! The core names no OS: the screen ([`ScreenAccess`]), the input ([`InputSink`]), the clipboard
+//! ([`ClipboardAccess`]), the sound ([`SoundAccess`]) and the account check (`auth::SessionLogon`)
+//! are interfaces, implemented through `rmstsc-platform`, which holds
 //! every OS-specific part (Windows only so far).
 
 pub mod address;
+pub mod audio;
 mod auth;
 mod certificate;
+pub mod clipboard;
 pub mod gfx;
 pub mod h264;
 mod hooks;
@@ -24,6 +28,7 @@ pub mod pointer;
 pub mod rate;
 pub mod refine;
 pub mod screen;
+pub mod sound;
 mod stats;
 pub mod throttle;
 
@@ -37,13 +42,16 @@ use tracing::{info, warn};
 
 pub use address::AddressPolicy;
 pub use auth::Authentication;
+pub use clipboard::{ClipboardAccess, ClipboardShare};
 pub use certificate::{default_data_dir, format_sha256};
 pub use ironrdp_server::Credentials;
 pub use input::InputSink;
 pub use rmstsc_platform::capture::{CaptureError, FrameInfo, OutputInfo, Rect, Refusal, primary_output as primary_display};
 pub use rmstsc_platform::inject::{Button, Held, Input, ScreenMap};
 pub use rmstsc_platform::power::DisplayState;
+pub use rmstsc_platform::sound::{LoopbackEvent, LoopbackFormat, Packet as SoundPacket, SampleType, SoundError};
 pub use screen::{ScreenAccess, ScreenSource, SourceEvent};
+pub use sound::{SoundAccess, SoundSource};
 pub use stats::ServerStats;
 pub use throttle::ThrottlePolicy;
 
@@ -91,6 +99,28 @@ impl std::fmt::Debug for InjectedInput {
     }
 }
 
+/// A caller's [`ClipboardAccess`] used in place of this machine's clipboard (tests: a fake),
+/// whatever the display.
+#[derive(Clone)]
+pub struct InjectedClipboard(pub Arc<dyn ClipboardAccess>);
+
+impl std::fmt::Debug for InjectedClipboard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("InjectedClipboard(..)")
+    }
+}
+
+/// A caller's [`SoundAccess`] used in place of this machine's sound (tests: a fake), whatever the
+/// display.
+#[derive(Clone)]
+pub struct InjectedSound(pub Arc<dyn SoundAccess>);
+
+impl std::fmt::Debug for InjectedSound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("InjectedSound(..)")
+    }
+}
+
 /// Everything the server is started with.
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
@@ -115,6 +145,17 @@ pub struct ServerConfig {
     pub h264: bool,
     /// Which H.264 encoder: the GPU's where there is one (the default), or OpenH264 on the CPU.
     pub encoder: h264::EncoderPreference,
+    /// Share the clipboard with the client, both ways. Like input, this machine's clipboard is
+    /// shared only with [`DisplaySource::Screen`] and `inject_input` on (a server that only counts
+    /// input, as in tests, does not touch it); `injected_clipboard` is used whatever the display.
+    pub clipboard: bool,
+    /// Use this clipboard instead (tests).
+    pub injected_clipboard: Option<InjectedClipboard>,
+    /// Send what this machine plays to a client that asks for audio. This machine's sound is
+    /// captured under the same rule as the clipboard; `injected_sound` whatever the display.
+    pub sound: bool,
+    /// Use this sound instead (tests).
+    pub injected_sound: Option<InjectedSound>,
 }
 
 impl ServerConfig {
@@ -135,6 +176,10 @@ impl ServerConfig {
             throttle: ThrottlePolicy::default(),
             h264: true,
             encoder: h264::EncoderPreference::Auto,
+            clipboard: true,
+            injected_clipboard: None,
+            sound: true,
+            injected_sound: None,
         }
     }
 }
@@ -189,6 +234,8 @@ pub struct Server {
     certificate_path: PathBuf,
     stats: Arc<ServerStats>,
     screen_unavailable: Option<CaptureError>,
+    shares_clipboard: bool,
+    shares_sound: bool,
 }
 
 impl Server {
@@ -291,13 +338,37 @@ impl Server {
             (None, DisplaySource::Screen | DisplaySource::Injected(_)) => anyhow::bail!("no screen for the display"),
         };
 
+        // The clipboard and the sound: the caller's, or this machine's where the server acts on it
+        // and the platform supports them.
+        let own_machine = matches!(config.display, DisplaySource::Screen) && config.inject_input;
+        let clipboard_access: Option<Arc<dyn ClipboardAccess>> = match (&config.injected_clipboard, config.clipboard) {
+            (_, false) => None,
+            (Some(injected), true) => Some(injected.0.clone()),
+            (None, true) if own_machine && rmstsc_platform::server_clipboard_supported() => Some(Arc::new(clipboard::RealClipboard)),
+            (None, true) => None,
+        };
+        let sound_access: Option<Arc<dyn SoundAccess>> = match (&config.injected_sound, config.sound) {
+            (_, false) => None,
+            (Some(injected), true) => Some(injected.0.clone()),
+            (None, true) if own_machine && rmstsc_platform::sound::is_supported() => Some(Arc::new(sound::RealSound)),
+            (None, true) => None,
+        };
+        let shares_clipboard = clipboard_access.is_some();
+        let shares_sound = sound_access.is_some();
+        let cliprdr_factory: Option<Box<dyn ironrdp_server::CliprdrServerFactory>> = clipboard_access.map(|access| {
+            Box::new(clipboard::ClipboardFactory { access, events: Arc::default(), stats: stats.clone() }) as Box<dyn ironrdp_server::CliprdrServerFactory>
+        });
+        let sound_factory: Option<Box<dyn ironrdp_server::SoundServerFactory>> = sound_access
+            .map(|access| Box::new(sound::factory(access, stats.clone())) as Box<dyn ironrdp_server::SoundServerFactory>);
+
         let mut rdp = RdpServer::builder()
             .with_addr(local_addrs[0])
             .with_hybrid(identity.acceptor, identity.public_key)
             .with_input_handler(input::InputHandler { stats: stats.clone(), injector: injector.clone(), echo, failing: false })
             .with_display_handler(display)
-            .with_cliprdr_factory(None)
-            .with_sound_factory(None)
+            // Built for each authenticated connection; see `clipboard` and `sound`.
+            .with_cliprdr_factory(cliprdr_factory)
+            .with_sound_factory(sound_factory)
             // The graphics pipeline, offered only with H.264 on; see `gfx`.
             .with_gfx_factory(gfx_factory)
             .with_connection_handler(Some(Box::new(hooks::Hooks { throttle: throttle.clone(), stats: stats.clone(), injector })))
@@ -337,6 +408,8 @@ impl Server {
             certificate_path: identity.cert_path,
             stats,
             screen_unavailable,
+            shares_clipboard,
+            shares_sound,
         })
     }
 
@@ -368,6 +441,16 @@ impl Server {
     /// client's session tries again until the screen can be captured.
     pub fn screen_unavailable(&self) -> Option<&CaptureError> {
         self.screen_unavailable.as_ref()
+    }
+
+    /// Whether the clipboard is shared with clients.
+    pub fn shares_clipboard(&self) -> bool {
+        self.shares_clipboard
+    }
+
+    /// Whether what this machine plays (or the injected sound) goes to clients that ask for audio.
+    pub fn shares_sound(&self) -> bool {
+        self.shares_sound
     }
 
     /// Serves clients until the future is dropped or a fatal error occurs.

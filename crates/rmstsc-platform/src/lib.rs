@@ -17,6 +17,7 @@ pub mod inject;
 mod link;
 pub mod logon;
 pub mod power;
+pub mod sound;
 mod ui_font;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -26,7 +27,7 @@ mod windows;
 pub use certificates::{CertificateKey, CertificateStore, MemoryCertificateStore};
 pub use credentials::{CredentialKey, CredentialStore};
 pub use accent::AccentColours;
-pub use clipboard::ClipboardAdapter;
+pub use clipboard::{ClipboardAdapter, ServerClipboard, server_clipboard_supported};
 pub use gpu_share::{AdapterLuid, GpuShareError, ImportedNv12, Nv12Importer, SharedFenceValue, SharedNv12Texture, adapter_luid};
 pub use link::{LinkStats, Liveness, apply_liveness, keepalive_idle, link_stats, unacked_limit};
 pub use system_keys::{CaptureState, KeySink, SystemKeyCapture, is_system_combo, should_capture};

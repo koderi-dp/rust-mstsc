@@ -47,6 +47,14 @@ struct Args {
     /// Encode H.264 with OpenH264 on the CPU instead of the GPU's encoder (for diagnosis).
     #[arg(long)]
     no_gpu_encode: bool,
+    /// Do not share the clipboard with the client (by default text, images and files go both ways
+    /// while a client is connected).
+    #[arg(long)]
+    no_clipboard: bool,
+    /// Do not send what this machine plays to the client (by default it is captured while a
+    /// client that asked for audio is connected).
+    #[arg(long)]
+    no_sound: bool,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -74,6 +82,8 @@ fn main() -> anyhow::Result<()> {
     if args.no_gpu_encode {
         config.encoder = rmstsc_server::h264::EncoderPreference::Cpu;
     }
+    config.clipboard = !args.no_clipboard;
+    config.sound = !args.no_sound;
 
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     runtime.block_on(async move {
@@ -102,7 +112,7 @@ fn main() -> anyhow::Result<()> {
         }
         println!("Only this Windows account can log on: {}", current_account());
         if args.test_pattern {
-            println!("Showing a test pattern; input from the client is not used.");
+            println!("Showing a test pattern; input from the client is not used, and the clipboard and sound are not shared.");
         } else {
             println!("Sharing the primary screen; the client's keys and mouse act on this machine.");
         }
@@ -110,6 +120,20 @@ fn main() -> anyhow::Result<()> {
             println!("H.264 is off: clients get bitmap updates.");
         } else if args.no_gpu_encode {
             println!("H.264 is encoded on the CPU (OpenH264).");
+        }
+        if server.shares_clipboard() {
+            println!("The clipboard is shared with the client: text, images and files, both ways (--no-clipboard turns it off).");
+        } else if args.no_clipboard {
+            println!("The clipboard is not shared.");
+        } else if !args.test_pattern {
+            println!("The clipboard cannot be shared on this operating system.");
+        }
+        if server.shares_sound() {
+            println!("What this machine plays goes to a client that asks for audio (--no-sound turns it off).");
+        } else if args.no_sound {
+            println!("Sound is not sent.");
+        } else if !args.test_pattern {
+            println!("Sound cannot be captured on this operating system.");
         }
         if let Some(reason) = server.screen_unavailable() {
             println!("The screen cannot be captured at the moment ({reason}); a client that connects wakes the display and gets the picture once it can be captured.");

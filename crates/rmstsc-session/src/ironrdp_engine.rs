@@ -342,8 +342,23 @@ impl GraphicsFrameSlot {
     }
 }
 
+/// Makes a handler for the audio of each connection (see [`IronRdpEngine::new_with_sound_handler`]).
+pub type SoundHandlerFactory = std::sync::Arc<dyn Fn() -> Box<dyn ironrdp_rdpsnd::client::RdpsndClientHandler> + Send + Sync>;
+
 impl IronRdpEngine {
     pub fn new(target: &Target) -> anyhow::Result<Self> {
+        Self::build(target, None)
+    }
+
+    /// Asks for the session's audio whatever `target.sound` says, and hands it to handlers made by
+    /// `handler` (one per connection) instead of this computer's speakers: for tests, and for an
+    /// embedder that plays it itself. The audio comes on the `RDPSND` static channel; a server that
+    /// offers the dynamic audio channel instead still reaches this computer's speakers.
+    pub fn new_with_sound_handler(target: &Target, handler: SoundHandlerFactory) -> anyhow::Result<Self> {
+        Self::build(target, Some(handler))
+    }
+
+    fn build(target: &Target, sound_handler: Option<SoundHandlerFactory>) -> anyhow::Result<Self> {
         if target.accept_invalid_certificate {
             tracing::warn!("server certificate validation is DISABLED; the connection is open to man-in-the-middle attacks");
         }
@@ -396,6 +411,10 @@ impl IronRdpEngine {
             // The connection does not wait for the UDP setup; see `Target::udp`.
             .with_concurrent_udp_bootstrap(true)
             .with_clipboard(if target.clipboard.is_some() { ClipboardType::Enable } else { ClipboardType::Disable });
+        if let Some(make) = sound_handler {
+            // Attached after IronRDP's own `RDPSND` channel, which it replaces (same type).
+            builder = builder.with_sound(true).with_static_channel(move |_| Some(ironrdp_rdpsnd::client::Rdpsnd::new(make())));
+        }
         let udp_version = match target.udp {
             None => None,
             Some(UdpOffer::V1) => Some(UdpVersion::V1),
@@ -1142,6 +1161,12 @@ mod tests {
         let mut t = secure_target();
         t.sound = true;
         let on = IronRdpEngine::new(&t).unwrap();
+        assert!(on.config.channels().sound);
+        assert_eq!(on.config.connector().audio_playback_mode, Some(ironrdp_connector::AudioPlaybackMode::Client));
+    }
+    #[test] fn engine_with_a_sound_handler_asks_for_audio() {
+        let handler: SoundHandlerFactory = std::sync::Arc::new(|| Box::new(ironrdp_rdpsnd::client::NoopRdpsndBackend));
+        let on = IronRdpEngine::new_with_sound_handler(&secure_target(), handler).unwrap();
         assert!(on.config.channels().sound);
         assert_eq!(on.config.connector().audio_playback_mode, Some(ironrdp_connector::AudioPlaybackMode::Client));
     }

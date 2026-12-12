@@ -290,14 +290,55 @@ conversion.
 
 ## Task 5: Clipboard and sound
 
-- [ ] Clipboard through IronRDP's `WinClipboard` on the server side: text, images and files in
-  both directions.
-- [ ] Sound: WASAPI loopback capture of the default output device in `rmstsc-platform`, sent over
-  the sound channel. Codec decided from what our client and mstsc accept (PCM is the safe start).
-- [ ] No sound capture while no client is connected.
+- [x] Clipboard glue: the machine's clipboard is shared with a session from the moment its
+  clipboard channel is built (IronRDP does that only after authentication) until the channel is
+  dropped; both ways, text and images; a takeover stops the first session's share and nothing it
+  still says reaches the new client (validity flag on every message). (`clipboard.rs`:
+  `ClipboardAccess`/`ClipboardShare`, `ClipboardFactory`, `SessionClipboard`; end-to-end with a
+  fake clipboard on the server and a recording backend in our client:
+  `text_and_images_are_copied_both_ways_while_a_client_is_connected`, the takeover test, and
+  `--no-clipboard` sharing nothing. A mutation without the validity flag fails the takeover test.)
+- [ ] The real clipboard through IronRDP's `WinClipboard` on the server side, files included.
+  (Implemented: `rmstsc_platform::ServerClipboard`, a thread of its own in a single-threaded
+  apartment with a message loop, file transfer on, as in our client; IronRDP's `CliprdrServer`
+  routes the file stream messages and drives the lock timeouts. Tested only that the thread starts
+  and stops without touching the laptop's clipboard; the server role of `WinClipboard` and files
+  are for the hand check.)
+- [x] Sound: WASAPI loopback capture of the default output device in `rmstsc-platform`, sent over
+  the sound channel as 16-bit PCM (offered: 48 kHz stereo first, then 44.1 and 22.05 kHz stereo,
+  44.1 and 22.05 kHz mono), on the `RDPSND` static channel. ADPCM, G.711 and GSM exist in IronRDP
+  but cost a codec block of delay per wave; not offered. (`rmstsc_platform::sound`: shared mode,
+  event driven, the engine's own buffer (`hnsBufferDuration` 0), the mix format; the default
+  device is compared every 500 ms and a change reopens the capture; a removed or reconfigured
+  device (`AUDCLNT_E_DEVICE_INVALIDATED`) and no device at all are retried every second.
+  `rmstsc-server`'s pure `audio.rs` converts any rate, float or 16/24/32-bit integer, 1 to 8
+  channels (mixed down by speaker position) to what the client took; `sound.rs` runs one capture
+  thread per session. Silence is not sent: silent packets only during 200 ms after the last
+  audible one; MS-RDPEA needs no stream of waves, the client plays silence when none comes. At
+  most 6 waves wait for the connection; a wave that finds no room is dropped, not queued.)
+- [x] No sound capture while no client is connected. (The capture starts in the sound handler's
+  `start`, only for a client that asked for audio and agreed on a format, and stops in `stop` or
+  when the session ends or is taken over; end-to-end tests count the fake's opens and open
+  captures: none before a client, none for a client without audio, none with `--no-sound`.)
+- Measured 2026-12-12 on the Snapdragon laptop (release, `loopback_delay_with_silence_playing`,
+  digital silence played on the default device so the engine runs; nothing audible): loopback
+  packets of 480 frames (10 ms at 48 kHz float stereo), age of the first frame when read: median
+  10.1 ms, 95th percentile 10.3 ms, longest 165 ms (the first packets after the start). From
+  reading a packet to handing its wave to the connection the pipeline adds well under a
+  millisecond (end-to-end test with a fake whose packets are 10 ms old: average capture-to-
+  connection delay 10.02 ms, longest 10.11 ms, debug and release alike, with 44.1 kHz float
+  converted to 48 kHz 16-bit). So a sound reaches the connection about 10 to 11 ms after the
+  engine mixed it, plus the client's own playback buffer.
+- [ ] Hand check with `rmstsc-gui` against `nuck10`: copy text and an image both ways (and a file
+  from the laptop into Explorer on `nuck10` and back); play a video on `nuck10` and judge the
+  sound's delay by ear against the picture; unplug or switch the output device while it plays;
+  `--no-clipboard` and `--no-sound`; the start-up lines say what is shared.
 
 Clipboard and sound capture go behind the same kind of interface as capture and the encoder (see
-"Global constraints"), implemented for Windows only in this plan.
+"Global constraints"), implemented for Windows only in this plan: the core's `ClipboardAccess`
+and `SoundAccess`, the platform's `ServerClipboard` and `LoopbackCapture` (a "not supported"
+error elsewhere), fakes through `ServerConfig::injected_clipboard` and `injected_sound`. Like
+input, the machine's own clipboard and sound are used only with the real screen and input on.
 
 ## Task 6: Transport and resilience
 

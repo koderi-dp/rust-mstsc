@@ -14,6 +14,8 @@ ironrdp-connector.workspace = true
 ironrdp-session.workspace = true
 ironrdp-pdu.workspace = true
 ironrdp-cliprdr.workspace = true
+# The audio handler type of `IronRdpEngine::new_with_sound_handler`.
+ironrdp-rdpsnd.workspace = true
 ironrdp-tls.workspace = true
 # The H.264 decoder trait, to time the decoder IronRDP is given (`media.rs`); the graphics sink
 # adapter's tests also drive the graphics pipeline directly.

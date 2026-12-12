@@ -14,4 +14,5 @@ pub mod link;
 pub mod lock_keys;
 pub mod logon;
 pub mod power;
+pub mod sound;
 pub mod ui_font;

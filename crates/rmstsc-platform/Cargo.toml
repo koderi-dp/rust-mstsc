@@ -62,6 +62,15 @@ windows = { workspace = true, features = [
     # The display's power (`power`): its state, a request to keep it on.
     "Win32_System_Power",
     "Win32_System_SystemServices",
+    # The server's clipboard thread (`clipboard`) and sound capture (`sound`): COM, WASAPI
+    # loopback of the default output device, its formats and capture times.
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_Multimedia",
+    "Win32_System_Performance",
 ] }
 
 [target.'cfg(windows)'.dev-dependencies]

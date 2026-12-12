@@ -1057,3 +1057,590 @@ async fn the_clients_input_reaches_the_machines_input_and_what_it_holds_is_let_g
     })
     .await;
 }
+
+// ---- Clipboard and sound (plan 5 task 5) ---------------------------------------------------------
+//
+// Both ends use fakes: the server a fake clipboard and a fake sound source, our client a recording
+// clipboard backend and a recording sound handler. The laptop's own clipboard is never read or
+// written, and nothing is played.
+
+use ironrdp_cliprdr::backend::{ClipboardMessage, ClipboardMessageProxy, CliprdrBackend, CliprdrBackendFactory};
+use ironrdp_cliprdr::pdu::{
+    ClipboardFormat, ClipboardFormatId, ClipboardGeneralCapabilityFlags, FileContentsRequest, FileContentsResponse, FormatDataRequest,
+    FormatDataResponse, LockDataId,
+};
+use ironrdp_rdpsnd::client::RdpsndClientHandler;
+use ironrdp_rdpsnd::pdu::{AudioFormat, AudioFormatFlags, PitchPdu, VolumePdu, WaveFormat};
+use rmstsc_server::{
+    ClipboardAccess, ClipboardShare, InjectedClipboard, InjectedSound, LoopbackEvent, LoopbackFormat, SampleType, SoundAccess, SoundError,
+    SoundPacket, SoundSource,
+};
+use rmstsc_session::{ClipboardFactory, SoundHandlerFactory};
+
+/// What a clipboard backend was told, by which end (`0..` the server's shares in order, `CLIENT`).
+#[derive(Debug, Clone, PartialEq)]
+enum Clip {
+    Ready,
+    RequestFormatList,
+    RemoteCopy(Vec<u32>),
+    DataRequest(u32),
+    DataResponse(Option<Vec<u8>>),
+}
+
+const CLIENT: usize = usize::MAX;
+
+#[derive(Debug)]
+struct RecordingClipboard {
+    end: usize,
+    events: mpsc::UnboundedSender<(usize, Clip)>,
+}
+
+ironrdp_svc::impl_as_any!(RecordingClipboard);
+
+impl RecordingClipboard {
+    fn note(&self, clip: Clip) {
+        drop(self.events.send((self.end, clip)));
+    }
+}
+
+impl CliprdrBackend for RecordingClipboard {
+    fn temporary_directory(&self) -> &str {
+        ".cliprdr"
+    }
+    fn client_capabilities(&self) -> ClipboardGeneralCapabilityFlags {
+        ClipboardGeneralCapabilityFlags::empty()
+    }
+    fn on_ready(&mut self) {
+        self.note(Clip::Ready);
+    }
+    fn on_request_format_list(&mut self) {
+        self.note(Clip::RequestFormatList);
+    }
+    fn on_process_negotiated_capabilities(&mut self, _capabilities: ClipboardGeneralCapabilityFlags) {}
+    fn on_remote_copy(&mut self, available_formats: &[ClipboardFormat]) {
+        self.note(Clip::RemoteCopy(available_formats.iter().map(|f| f.id().0).collect()));
+    }
+    fn on_format_data_request(&mut self, request: FormatDataRequest) {
+        self.note(Clip::DataRequest(request.format.0));
+    }
+    fn on_format_data_response(&mut self, response: FormatDataResponse<'_>) {
+        self.note(Clip::DataResponse((!response.is_error()).then(|| response.data().to_vec())));
+    }
+    fn on_file_contents_request(&mut self, _request: FileContentsRequest) {}
+    fn on_file_contents_response(&mut self, _response: FileContentsResponse<'_>) {}
+    fn on_lock(&mut self, _data_id: LockDataId) {}
+    fn on_unlock(&mut self, _data_id: LockDataId) {}
+}
+
+/// Our client's clipboard: records what it is told.
+struct ClientClipboard(mpsc::UnboundedSender<(usize, Clip)>);
+
+impl CliprdrBackendFactory for ClientClipboard {
+    fn build_cliprdr_backend(&self) -> Box<dyn CliprdrBackend> {
+        Box::new(RecordingClipboard { end: CLIENT, events: self.0.clone() })
+    }
+}
+
+/// The server's clipboard: each share records what it is told and keeps the way to the client, so
+/// the test can copy and answer as the machine's clipboard would.
+#[derive(Default)]
+struct FakeClipboardState {
+    to_client: Vec<Box<dyn ClipboardMessageProxy>>,
+    stopped: usize,
+}
+
+struct FakeClipboard {
+    state: Arc<std::sync::Mutex<FakeClipboardState>>,
+    events: mpsc::UnboundedSender<(usize, Clip)>,
+}
+
+impl FakeClipboard {
+    fn started(state: &std::sync::Mutex<FakeClipboardState>) -> usize {
+        state.lock().unwrap().to_client.len()
+    }
+    fn stopped(state: &std::sync::Mutex<FakeClipboardState>) -> usize {
+        state.lock().unwrap().stopped
+    }
+    /// What the share `index` hands to the client (as the machine's clipboard would).
+    fn send(state: &std::sync::Mutex<FakeClipboardState>, index: usize, message: ClipboardMessage) {
+        state.lock().unwrap().to_client[index].send_clipboard_message(message);
+    }
+}
+
+struct FakeShare {
+    index: usize,
+    state: Arc<std::sync::Mutex<FakeClipboardState>>,
+    events: mpsc::UnboundedSender<(usize, Clip)>,
+}
+
+impl ClipboardShare for FakeShare {
+    fn backend(&self) -> Box<dyn CliprdrBackend> {
+        Box::new(RecordingClipboard { end: self.index, events: self.events.clone() })
+    }
+}
+
+impl Drop for FakeShare {
+    fn drop(&mut self) {
+        self.state.lock().unwrap().stopped += 1;
+    }
+}
+
+impl ClipboardAccess for FakeClipboard {
+    fn share(&self, to_client: Box<dyn ClipboardMessageProxy>) -> anyhow::Result<Box<dyn ClipboardShare>> {
+        let mut state = self.state.lock().unwrap();
+        state.to_client.push(to_client);
+        Ok(Box::new(FakeShare { index: state.to_client.len() - 1, state: self.state.clone(), events: self.events.clone() }))
+    }
+}
+
+/// Waits for `wanted` from `end`, skipping everything else.
+async fn clip(rx: &mut mpsc::UnboundedReceiver<(usize, Clip)>, end: usize, wanted: Clip) {
+    while let Some((from, got)) = rx.recv().await {
+        if from == end && got == wanted {
+            return;
+        }
+    }
+    panic!("the clipboard events ended before {wanted:?} from {end}");
+}
+
+/// Our client with an input channel and, optionally, a recording sound handler.
+async fn connect_client(target: &Target, sound: Option<SoundHandlerFactory>) -> (InputHandle, CancellationToken, tokio::task::JoinHandle<StopReason>) {
+    let engine = match sound {
+        Some(handler) => IronRdpEngine::new_with_sound_handler(target, handler).unwrap(),
+        None => IronRdpEngine::new(target).unwrap(),
+    };
+    let (input, source) = input_channel(64);
+    let supervisor = Supervisor::new(engine, ReconnectController::new(Backoff::default(), Limits::default())).with_input(source);
+    let (tx, mut rx) = mpsc::channel(256);
+    let close = CancellationToken::new();
+    let task = tokio::spawn(supervisor.run(tx, close.clone()));
+    wait_for(&mut rx, |e| matches!(e, SessionEvent::Connected)).await;
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    (input, close, task)
+}
+
+fn clipboard_target(server: &TestServer, events: &mpsc::UnboundedSender<(usize, Clip)>) -> Target {
+    let mut t = target(server.addr, "user", "pass", server.sha256);
+    t.clipboard = Some(ClipboardFactory::new(Box::new(ClientClipboard(events.clone()))));
+    t
+}
+
+/// Brings the client's clipboard channel up: it offers its (empty) clipboard when asked, which
+/// the server's clipboard takes as its start.
+async fn clipboard_ready(rx: &mut mpsc::UnboundedReceiver<(usize, Clip)>, input: &InputHandle, share: usize) {
+    clip(rx, CLIENT, Clip::RequestFormatList).await;
+    assert!(input.send(SessionInput::Clipboard(ClipboardMessage::SendInitiateCopy(Vec::new()))));
+    clip(rx, share, Clip::Ready).await;
+}
+
+const TEXT: ClipboardFormatId = ClipboardFormatId::CF_UNICODETEXT;
+const IMAGE: ClipboardFormatId = ClipboardFormatId::CF_DIB;
+
+fn utf16z(text: &str) -> Vec<u8> {
+    text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect()
+}
+
+/// A tiny 2 x 2 bottom-up 32-bit DIB (BITMAPINFOHEADER and pixels), as an image copy carries.
+fn dib(seed: u8) -> Vec<u8> {
+    let mut data = Vec::new();
+    for v in [40u32, 2, 2] {
+        data.extend_from_slice(&v.to_le_bytes());
+    }
+    data.extend_from_slice(&1u16.to_le_bytes());
+    data.extend_from_slice(&32u16.to_le_bytes());
+    data.extend_from_slice(&[0; 24]);
+    data.extend((0..16).map(|i| seed.wrapping_add(i)));
+    data
+}
+
+#[tokio::test]
+async fn text_and_images_are_copied_both_ways_while_a_client_is_connected() {
+    limit(async {
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let state = Arc::new(std::sync::Mutex::new(FakeClipboardState::default()));
+        let access = FakeClipboard { state: state.clone(), events: events.clone() };
+        let server = spawn_server(move |c| c.injected_clipboard = Some(InjectedClipboard(Arc::new(access)))).await;
+        assert_eq!(FakeClipboard::started(&state), 0, "nothing is shared before a client connects");
+
+        // A client without the clipboard: the share starts with its session (it authenticated),
+        // but nothing is asked of it, and it stops when the session ends.
+        let (_input, close, task) = connect_client(&target(server.addr, "user", "pass", server.sha256), None).await;
+        close.cancel();
+        assert_eq!(task.await.unwrap(), StopReason::UserClosed);
+        eventually("the share stops with the session", || FakeClipboard::stopped(&state) == FakeClipboard::started(&state)).await;
+        let first = FakeClipboard::started(&state);
+
+        let (input, close, task) = connect_client(&clipboard_target(&server, &events), None).await;
+        clipboard_ready(&mut rx, &input, first).await;
+
+        // From the client to the server: text, then an image.
+        let text = utf16z("Grüße from the client");
+        let image = dib(7);
+        assert!(input.send(SessionInput::Clipboard(ClipboardMessage::SendInitiateCopy(vec![ClipboardFormat::new(TEXT), ClipboardFormat::new(IMAGE)]))));
+        clip(&mut rx, first, Clip::RemoteCopy(vec![TEXT.0, IMAGE.0])).await;
+        for (format, data) in [(TEXT, &text), (IMAGE, &image)] {
+            FakeClipboard::send(&state, first, ClipboardMessage::SendInitiatePaste(format));
+            clip(&mut rx, CLIENT, Clip::DataRequest(format.0)).await;
+            assert!(input.send(SessionInput::Clipboard(ClipboardMessage::SendFormatData(FormatDataResponse::new_data(data.clone())))));
+            clip(&mut rx, first, Clip::DataResponse(Some(data.clone()))).await;
+        }
+
+        // From the server to the client.
+        let text = utf16z("and back from the server");
+        let image = dib(99);
+        FakeClipboard::send(&state, first, ClipboardMessage::SendInitiateCopy(vec![ClipboardFormat::new(IMAGE), ClipboardFormat::new(TEXT)]));
+        clip(&mut rx, CLIENT, Clip::RemoteCopy(vec![IMAGE.0, TEXT.0])).await;
+        for (format, data) in [(IMAGE, &image), (TEXT, &text)] {
+            assert!(input.send(SessionInput::Clipboard(ClipboardMessage::SendInitiatePaste(format))));
+            clip(&mut rx, first, Clip::DataRequest(format.0)).await;
+            FakeClipboard::send(&state, first, ClipboardMessage::SendFormatData(FormatDataResponse::new_data(data.clone())));
+            clip(&mut rx, CLIENT, Clip::DataResponse(Some(data.clone()))).await;
+        }
+        assert!(ServerStats::get(&server.stats.clipboard_messages_to_client) >= 5);
+
+        close.cancel();
+        assert_eq!(task.await.unwrap(), StopReason::UserClosed);
+        eventually("the share stops when the session ends", || FakeClipboard::stopped(&state) == first + 1).await;
+        assert_eq!(FakeClipboard::started(&state), first + 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn with_the_clipboard_off_nothing_is_shared() {
+    limit(async {
+        let (events, _rx) = mpsc::unbounded_channel();
+        let state = Arc::new(std::sync::Mutex::new(FakeClipboardState::default()));
+        let access = FakeClipboard { state: state.clone(), events: events.clone() };
+        let server = spawn_server(move |c| {
+            c.injected_clipboard = Some(InjectedClipboard(Arc::new(access)));
+            c.clipboard = false;
+        })
+        .await;
+        let (_input, close, task) = connect_client(&clipboard_target(&server, &events), None).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        close.cancel();
+        assert_eq!(task.await.unwrap(), StopReason::UserClosed);
+        assert_eq!(FakeClipboard::started(&state), 0);
+    })
+    .await;
+}
+
+/// The machine's sound, faked: each open gives the next of `opens` (the last one again when they
+/// run out), and its source delivers a packet of 10 ms every 10 ms holding `level` in every sample,
+/// or silence while `silent` is set.
+struct FakeSound {
+    opens: std::sync::Mutex<std::collections::VecDeque<FakeOpen>>,
+    opened: AtomicU64,
+    live: Arc<AtomicI64>,
+    silent: Arc<AtomicBool>,
+}
+
+#[derive(Clone)]
+enum FakeOpen {
+    Fails(SoundError),
+    /// The format, and after how many packets the device changes (if it does).
+    Plays(LoopbackFormat, Option<usize>),
+}
+
+impl FakeSound {
+    fn new(opens: impl IntoIterator<Item = FakeOpen>) -> Self {
+        Self { opens: std::sync::Mutex::new(opens.into_iter().collect()), opened: AtomicU64::new(0), live: Arc::default(), silent: Arc::default() }
+    }
+}
+
+const LEVEL: f32 = 0.25;
+/// `LEVEL` as the client gets it.
+const LEVEL_PCM: i16 = 8192;
+
+struct FakeSoundSource {
+    format: LoopbackFormat,
+    change_after: Option<usize>,
+    packets: usize,
+    next_due: Instant,
+    live: Arc<AtomicI64>,
+    silent: Arc<AtomicBool>,
+}
+
+impl Drop for FakeSoundSource {
+    fn drop(&mut self) {
+        self.live.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl SoundSource for FakeSoundSource {
+    fn format(&self) -> LoopbackFormat {
+        self.format
+    }
+
+    fn next(&mut self, timeout: Duration) -> Result<LoopbackEvent, SoundError> {
+        let now = Instant::now();
+        if self.next_due > now + timeout {
+            std::thread::sleep(timeout);
+            return Ok(LoopbackEvent::Nothing);
+        }
+        std::thread::sleep(self.next_due.saturating_duration_since(now));
+        self.next_due += Duration::from_millis(10);
+        if self.change_after == Some(self.packets) {
+            return Ok(LoopbackEvent::DeviceChanged);
+        }
+        self.packets += 1;
+        let frames = (self.format.sample_rate / 100) as usize;
+        let silent = self.silent.load(Ordering::SeqCst);
+        let sample: Vec<u8> = match self.format.sample {
+            SampleType::F32 => LEVEL.to_le_bytes().to_vec(),
+            SampleType::I16 => ((LEVEL * 32768.0) as i16).to_le_bytes().to_vec(),
+            other => unreachable!("the fake does not make {other:?}"),
+        };
+        let data = if silent { vec![0; frames * self.format.frame_bytes()] } else { sample.repeat(frames * usize::from(self.format.channels)) };
+        Ok(LoopbackEvent::Audio(SoundPacket { data, silent, discontinuity: false, age: Some(Duration::from_millis(10)) }))
+    }
+}
+
+impl SoundAccess for FakeSound {
+    fn open(&self) -> Result<Box<dyn SoundSource>, SoundError> {
+        self.opened.fetch_add(1, Ordering::SeqCst);
+        let open = {
+            let mut opens = self.opens.lock().unwrap();
+            if opens.len() > 1 { opens.pop_front() } else { opens.front().cloned() }
+        };
+        match open.expect("the fake has a plan") {
+            FakeOpen::Fails(error) => Err(error),
+            FakeOpen::Plays(format, change_after) => {
+                self.live.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(FakeSoundSource {
+                    format,
+                    change_after,
+                    packets: 0,
+                    next_due: Instant::now(),
+                    live: self.live.clone(),
+                    silent: self.silent.clone(),
+                }))
+            }
+        }
+    }
+}
+
+fn float_stereo(rate: u32) -> LoopbackFormat {
+    LoopbackFormat { sample_rate: rate, channels: 2, sample: SampleType::F32, channel_mask: 0x3 }
+}
+
+/// Our client's audio: records the waves (nothing is played).
+#[derive(Debug)]
+struct Hear {
+    formats: Vec<AudioFormat>,
+    waves: Waves,
+}
+
+impl RdpsndClientHandler for Hear {
+    fn get_flags(&self) -> AudioFormatFlags {
+        AudioFormatFlags::ALIVE
+    }
+    fn get_formats(&self) -> &[AudioFormat] {
+        &self.formats
+    }
+    fn wave(&mut self, format: &AudioFormat, _ts: u32, data: std::borrow::Cow<'_, [u8]>) {
+        self.waves.lock().unwrap().push((format.clone(), data.into_owned()));
+    }
+    fn set_volume(&mut self, _volume: VolumePdu) {}
+    fn set_pitch(&mut self, _pitch: PitchPdu) {}
+    fn close(&mut self) {}
+}
+
+type Waves = Arc<std::sync::Mutex<Vec<(AudioFormat, Vec<u8>)>>>;
+
+/// A recording handler that takes 16-bit PCM at 48 and 44.1 kHz stereo, as IronRDP's player does.
+fn hearing() -> (SoundHandlerFactory, Waves) {
+    let waves = Waves::default();
+    let pcm = |rate: u32| AudioFormat {
+        format: WaveFormat::PCM,
+        n_channels: 2,
+        n_samples_per_sec: rate,
+        n_avg_bytes_per_sec: rate * 4,
+        n_block_align: 4,
+        bits_per_sample: 16,
+        data: None,
+    };
+    let recorded = waves.clone();
+    let factory: SoundHandlerFactory = Arc::new(move || Box::new(Hear { formats: vec![pcm(48_000), pcm(44_100)], waves: recorded.clone() }));
+    (factory, waves)
+}
+
+fn heard_samples(waves: &Waves) -> Vec<i16> {
+    waves.lock().unwrap().iter().flat_map(|(_, data)| data.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect::<Vec<_>>()).collect()
+}
+
+fn heard_ms(waves: &Waves) -> usize {
+    waves.lock().unwrap().iter().map(|(_, data)| data.len()).sum::<usize>() / (48 * 4)
+}
+
+#[tokio::test]
+async fn the_client_hears_the_machines_sound_in_its_format_and_nothing_is_captured_without_it() {
+    limit(async {
+        let fake = Arc::new(FakeSound::new([FakeOpen::Plays(float_stereo(44_100), None)]));
+        let access = fake.clone();
+        let server = spawn_server(move |c| c.injected_sound = Some(InjectedSound(access))).await;
+        assert_eq!(fake.opened.load(Ordering::SeqCst), 0, "nothing is captured before a client connects");
+
+        // A client that asks for no audio: nothing is captured.
+        let (_input, close, task) = connect_client(&target(server.addr, "user", "pass", server.sha256), None).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(fake.opened.load(Ordering::SeqCst), 0, "a client without audio starts no capture");
+        close.cancel();
+        assert_eq!(task.await.unwrap(), StopReason::UserClosed);
+
+        // A client that asks for audio hears it as 16-bit PCM at 48 kHz stereo (converted from
+        // 44.1 kHz float).
+        let (handler, waves) = hearing();
+        let (_input, close, task) = connect_client(&target(server.addr, "user", "pass", server.sha256), Some(handler)).await;
+        eventually("half a second of sound arrives", || heard_ms(&waves) >= 500).await;
+        assert_eq!(fake.opened.load(Ordering::SeqCst), 1);
+        {
+            let heard = waves.lock().unwrap();
+            assert!(heard.iter().all(|(f, _)| f.n_samples_per_sec == 48_000 && f.n_channels == 2 && f.bits_per_sample == 16));
+        }
+        let samples = heard_samples(&waves);
+        assert!(samples.iter().all(|s| *s == LEVEL_PCM), "every sample is the source's level");
+        let stats = &server.stats;
+        let sent = ServerStats::get(&stats.sound_waves);
+        let average = Duration::from_micros(ServerStats::get(&stats.sound_delay_micros) / sent.max(1));
+        let longest = Duration::from_micros(ServerStats::get(&stats.sound_longest_delay_micros));
+        eprintln!("{sent} waves, capture to connection: average {average:?}, longest {longest:?} (the fake's packets are 10 ms old when read)");
+        assert!(average < Duration::from_millis(40), "average delay {average:?}");
+
+        close.cancel();
+        assert_eq!(task.await.unwrap(), StopReason::UserClosed);
+        eventually("the capture stops when the session ends", || fake.live.load(Ordering::SeqCst) == 0).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn silence_is_not_sent_and_the_capture_follows_a_missing_or_changed_device() {
+    limit(async {
+        // No device at first; then 48 kHz float stereo, whose device changes after 50 packets to
+        // one that plays 16-bit mono at 22.05 kHz.
+        let mono = LoopbackFormat { sample_rate: 22_050, channels: 1, sample: SampleType::I16, channel_mask: 0 };
+        let fake = Arc::new(FakeSound::new([
+            FakeOpen::Fails(SoundError::NoDevice),
+            FakeOpen::Plays(float_stereo(48_000), Some(50)),
+            FakeOpen::Plays(mono, None),
+        ]));
+        fake.silent.store(true, Ordering::SeqCst);
+        let access = fake.clone();
+        let server = spawn_server(move |c| c.injected_sound = Some(InjectedSound(access))).await;
+        let (handler, waves) = hearing();
+        let (_input, close, task) = connect_client(&target(server.addr, "user", "pass", server.sha256), Some(handler)).await;
+
+        // The capture is retried until a device appears; silence is captured but not sent.
+        eventually("the capture opens after the device appears", || fake.live.load(Ordering::SeqCst) == 1).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(heard_ms(&waves), 0, "silence is not sent");
+
+        // Sound: it arrives, and goes on from the new device after the change.
+        fake.silent.store(false, Ordering::SeqCst);
+        eventually("sound from the new device arrives", || fake.opened.load(Ordering::SeqCst) == 3 && heard_ms(&waves) >= 600).await;
+        let samples = heard_samples(&waves);
+        let off = samples.iter().filter(|s| (**s - LEVEL_PCM).abs() > 1).count();
+        // Only the first frame after the change may start from the converter's fresh state.
+        assert!(off <= 2, "{off} of {} samples are not the level", samples.len());
+        assert_eq!(fake.live.load(Ordering::SeqCst), 1, "the old device's capture was closed");
+
+        // Silence again: the stream stops after its short tail.
+        fake.silent.store(true, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let quiet = heard_ms(&waves);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(heard_ms(&waves), quiet, "nothing is sent during silence");
+
+        close.cancel();
+        assert_eq!(task.await.unwrap(), StopReason::UserClosed);
+        eventually("the capture stops when the session ends", || fake.live.load(Ordering::SeqCst) == 0).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn with_sound_off_nothing_is_captured() {
+    limit(async {
+        let fake = Arc::new(FakeSound::new([FakeOpen::Plays(float_stereo(48_000), None)]));
+        let access = fake.clone();
+        let server = spawn_server(move |c| {
+            c.injected_sound = Some(InjectedSound(access));
+            c.sound = false;
+        })
+        .await;
+        let (handler, waves) = hearing();
+        let (_input, close, task) = connect_client(&target(server.addr, "user", "pass", server.sha256), Some(handler)).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        close.cancel();
+        assert_eq!(task.await.unwrap(), StopReason::UserClosed);
+        assert_eq!(fake.opened.load(Ordering::SeqCst), 0);
+        assert_eq!(heard_ms(&waves), 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_client_that_takes_the_session_over_gets_the_sound_and_clipboard_and_the_first_gets_nothing_more() {
+    limit(async {
+        let fake = Arc::new(FakeSound::new([FakeOpen::Plays(float_stereo(48_000), None)]));
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let state = Arc::new(std::sync::Mutex::new(FakeClipboardState::default()));
+        let clipboard = FakeClipboard { state: state.clone(), events: events.clone() };
+        let access = fake.clone();
+        let server = spawn_server(move |c| {
+            c.injected_sound = Some(InjectedSound(access));
+            c.injected_clipboard = Some(InjectedClipboard(Arc::new(clipboard)));
+        })
+        .await;
+
+        let (first_hears, first_waves) = hearing();
+        let (first_input, close_first, first) = connect_client(&clipboard_target(&server, &events), Some(first_hears)).await;
+        clipboard_ready(&mut rx, &first_input, 0).await;
+        eventually("the first client hears", || heard_ms(&first_waves) >= 200).await;
+
+        // A second client of the same user takes the session over.
+        let (second_events, mut second_rx) = mpsc::unbounded_channel();
+        let (second_hears, second_waves) = hearing();
+        let (second_input, close_second, second) = connect_client(&clipboard_target(&server, &second_events), Some(second_hears)).await;
+        close_first.cancel();
+        drop(first.await);
+        // The second client's clipboard reports to its own channel, the server's shares to `rx`.
+        clip(&mut second_rx, CLIENT, Clip::RequestFormatList).await;
+        assert!(second_input.send(SessionInput::Clipboard(ClipboardMessage::SendInitiateCopy(Vec::new()))));
+        clip(&mut rx, 1, Clip::Ready).await;
+        eventually("the second client hears", || heard_ms(&second_waves) >= 200).await;
+        eventually("the first session's capture and share stopped", || {
+            fake.live.load(Ordering::SeqCst) == 1 && FakeClipboard::stopped(&state) == 1
+        })
+        .await;
+        let first_heard = heard_ms(&first_waves);
+
+        // What the first session's share still says goes nowhere; the second's reaches its client.
+        FakeClipboard::send(&state, 0, ClipboardMessage::SendInitiateCopy(vec![ClipboardFormat::new(IMAGE)]));
+        FakeClipboard::send(&state, 1, ClipboardMessage::SendInitiateCopy(vec![ClipboardFormat::new(TEXT)]));
+        // Everything the second client is told until the second share's copy arrives, then a while.
+        loop {
+            let (end, got) = second_rx.recv().await.unwrap();
+            assert_ne!((end, &got), (CLIENT, &Clip::RemoteCopy(vec![IMAGE.0])), "the first share's copy reached the second client");
+            if (end, &got) == (CLIENT, &Clip::RemoteCopy(vec![TEXT.0])) {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        while let Ok((end, got)) = second_rx.try_recv() {
+            assert_ne!((end, got), (CLIENT, Clip::RemoteCopy(vec![IMAGE.0])), "the first share's copy reached the second client");
+        }
+        while let Ok((end, got)) = rx.try_recv() {
+            assert_ne!((end, got), (CLIENT, Clip::RemoteCopy(vec![IMAGE.0])), "the first share's copy reached the first client");
+        }
+        assert_eq!(heard_ms(&first_waves), first_heard, "the first client hears nothing more");
+        assert_eq!(fake.opened.load(Ordering::SeqCst), 2);
+
+        close_second.cancel();
+        assert_eq!(second.await.unwrap(), StopReason::UserClosed);
+        eventually("everything stops with the last session", || fake.live.load(Ordering::SeqCst) == 0 && FakeClipboard::stopped(&state) == 2).await;
+    })
+    .await;
+}

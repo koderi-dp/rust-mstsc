@@ -29,7 +29,7 @@ mod ironrdp_engine;
 mod pinning;
 
 pub use pinning::{format_sha256, parse_sha256_hex};
-pub use ironrdp_engine::{H264Decode, IronRdpEngine, Secret, Target, UdpOffer};
+pub use ironrdp_engine::{H264Decode, IronRdpEngine, Secret, SoundHandlerFactory, Target, UdpOffer};
 
 /// For tests in other crates (feature `test-support`): the adapter the session puts between
 /// IronRDP's graphics pipeline and a [`GraphicsSink`], as an IronRDP handler.
