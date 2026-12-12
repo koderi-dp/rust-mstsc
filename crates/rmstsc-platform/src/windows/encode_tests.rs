@@ -69,11 +69,47 @@ fn texture_with(device: &ID3D11Device, width: u32, height: u32, pixels: &[u8]) -
 fn hardware_or_skip(open: impl FnOnce() -> Result<GpuEncoder, EncodeError>) -> Option<GpuEncoder> {
     match open() {
         Ok(encoder) => Some(encoder),
-        Err(EncodeError::Unavailable(why)) => {
-            eprintln!("SKIPPED: no hardware H.264 encoder here: {why}");
+        Err(error @ (EncodeError::Unavailable(_) | EncodeError::NoVideoDevice(_))) => {
+            eprintln!("SKIPPED: no hardware H.264 encoder here: {error}");
             None
         }
         Err(error) => panic!("{error}"),
+    }
+}
+
+/// Direct3D's software rasterizer (WARP) without video support: the kind of device a machine
+/// without a GPU has (GitHub's hosted runners, where the capture's device is one).
+fn software_device() -> ID3D11Device {
+    let mut device = None;
+    // SAFETY: no adapter, so any driver type is allowed; the out pointer is a valid local.
+    unsafe {
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_WARP,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            None,
+        )
+    }
+    .unwrap();
+    device.unwrap()
+}
+
+/// On a device that cannot process video, every kind of encoder is refused with its own kind of
+/// error, the one the tests of a captured screen skip on (and the server falls back to OpenH264
+/// on, as on any error).
+#[test]
+fn a_device_without_video_is_refused_with_its_own_error() {
+    let gpu = GpuDevice::from_device(software_device());
+    for choice in [EncoderChoice::Auto, EncoderChoice::HardwareOnly, EncoderChoice::SoftwareOnly] {
+        match GpuEncoder::for_capture(&gpu, 640, 360, choice) {
+            Err(EncodeError::NoVideoDevice(why)) => println!("{choice:?}: {why}"),
+            other => panic!("{choice:?}: expected NoVideoDevice, got {other:?}"),
+        }
     }
 }
 
@@ -152,7 +188,9 @@ fn a_gpu_frame_is_encoded_where_it_is() {
 }
 
 /// The real screen, from the capture's own copy on the GPU, decodes to what the capture copies
-/// to memory. Skipped where the screen cannot be captured (SSH, the lock screen).
+/// to memory. Skipped where the screen cannot be captured (SSH, the lock screen), and where the
+/// capture's device cannot process video (a machine without a GPU, where the capture runs on
+/// Direct3D's software rasterizer: [`a_device_without_video_is_refused_with_its_own_error`]).
 #[test]
 fn the_captured_screen_is_encoded_from_the_gpu() {
     let _serial = crate::windows::capture::tests::serial();
@@ -167,6 +205,10 @@ fn the_captured_screen_is_encoded_from_the_gpu() {
     let device = capture.gpu_device().expect("the capture's device");
     let mut encoder = match GpuEncoder::for_capture(&device, width, height, EncoderChoice::Auto) {
         Ok(encoder) => encoder,
+        Err(error @ EncodeError::NoVideoDevice(_)) => {
+            eprintln!("SKIPPED: the capture's device cannot process video here: {error}");
+            return;
+        }
         Err(error) => panic!("no encoder for the capture: {error}"),
     };
     println!("{}: {:?}", encoder.info(), encoder.info());

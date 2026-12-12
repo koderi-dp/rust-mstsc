@@ -586,7 +586,9 @@ async fn a_screen_that_is_unavailable_at_start_is_shared_once_it_comes_back() {
 
 /// How far the client's picture is from the pattern screen with its bar where the client shows
 /// it: the mean largest-channel difference over the whole picture and over the still block of
-/// stripes. `None` while the client's picture has no bar on its middle row.
+/// stripes. `None` while the client's picture has no bar on its middle row. For the H.264 tests,
+/// which run where our client decodes H.264 (Windows; see below).
+#[cfg(windows)]
 fn pattern_error(framebuffer: &SharedFramebuffer) -> Option<(u16, f64, f64)> {
     framebuffer.take_dirty(|s| {
         assert_eq!((s.width, s.height), (WIDTH, HEIGHT), "the client's desktop has the server's size");
@@ -777,15 +779,21 @@ async fn a_full_acknowledgement_window_stops_submissions_until_acknowledgements_
 }
 
 /// A still desktop (the pattern's, its bar parked) with a text cursor that blinks every
-/// [`BLINK`]: the case measured on a real host, where every blink cost two key frames.
+/// [`BLINK`]: the case measured on a real host, where every blink cost two key frames. For the
+/// H.264 test below, Windows only like it.
+#[cfg(windows)]
 struct BlinkScreen {
     blinks: Arc<AtomicU64>,
 }
 
+#[cfg(windows)]
 const BLINK: Duration = Duration::from_millis(400);
+#[cfg(windows)]
 const BLINK_CURSOR: Rect = Rect { x: 400, y: 300, width: 2, height: 20 };
+#[cfg(windows)]
 const PARKED_BAR: u16 = 700;
 
+#[cfg(windows)]
 impl ScreenAccess for BlinkScreen {
     fn primary_output(&self) -> Result<OutputInfo, CaptureError> {
         Ok(fake_output())
@@ -808,6 +816,7 @@ impl ScreenAccess for BlinkScreen {
     }
 }
 
+#[cfg(windows)]
 struct BlinkSource {
     blinks: Arc<AtomicU64>,
     /// When the cursor next changes; `None` before the first picture.
@@ -815,6 +824,7 @@ struct BlinkSource {
     on: bool,
 }
 
+#[cfg(windows)]
 impl ScreenSource for BlinkSource {
     fn output(&self) -> OutputInfo {
         fake_output()
@@ -1999,6 +2009,8 @@ use tokio::net::UdpSocket;
 struct UdpRelay {
     up: Arc<AtomicU64>,
     down: Arc<AtomicU64>,
+    /// Switched only by the tests in which the graphics go over UDP, which need H.264 (Windows).
+    #[cfg(windows)]
     dropping: Arc<AtomicBool>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -2039,7 +2051,13 @@ impl UdpRelay {
                 }
             }
         });
-        Self { up, down, dropping, task }
+        Self {
+            up,
+            down,
+            #[cfg(windows)]
+            dropping,
+            task,
+        }
     }
 
     fn down(&self) -> u64 {
@@ -2050,6 +2068,7 @@ impl UdpRelay {
         self.up.load(Ordering::SeqCst)
     }
 
+    #[cfg(windows)]
     fn set_dropping(&self, on: bool) {
         self.dropping.store(on, Ordering::SeqCst);
     }
@@ -2181,6 +2200,8 @@ async fn resumes_with_the_cookie(rx: &mut mpsc::Receiver<SessionEvent>, within: 
 
 /// What the 15 s stall limit allows: noticed after the limit, and not much later (the capture
 /// thread looks at the window every few milliseconds, the write timer fires at its deadline).
+/// The limit is on unacknowledged H.264 frames, so its tests run where our client decodes H.264.
+#[cfg(windows)]
 fn within_the_stall_limit(took: Duration) -> bool {
     (Duration::from_secs(15)..Duration::from_secs(19)).contains(&took)
 }
@@ -2430,12 +2451,12 @@ impl Drop for Highest {
 }
 
 /// A cut link: the client resumes without a new logon, the old session's capture, sound, clipboard
-/// and held keys are let go before the new session has its own, and the picture restarts with a
-/// key frame.
-#[cfg(windows)]
+/// and held keys are let go before the new session has its own, and the picture restarts: with a
+/// key frame where our client decodes H.264 (Windows), with bitmaps elsewhere.
 #[tokio::test]
 async fn after_a_cut_the_session_resumes_and_everything_comes_back() {
     use ironrdp_input::{Database, Operation, Scancode};
+    let h264 = cfg!(windows);
     limit(async {
         let (screen, held) = counting_screen();
         let fake_sound = Arc::new(FakeSound::new([FakeOpen::Plays(float_stereo(48_000), None)]));
@@ -2467,7 +2488,7 @@ async fn after_a_cut_the_session_resumes_and_everything_comes_back() {
         let mut t = clipboard_target(&server, &events);
         t.host = proxy.addr().ip().to_string();
         t.port = proxy.addr().port();
-        t.h264 = true;
+        t.h264 = h264;
         let (hears, waves) = hearing();
         let engine = IronRdpEngine::new_with_sound_handler(&t, hears).unwrap();
         let (keys, source) = input_channel(64);
@@ -2483,7 +2504,11 @@ async fn after_a_cut_the_session_resumes_and_everything_comes_back() {
         eventually("the key is held", || input.lock().unwrap().holds_any()).await;
         clipboard_ready(&mut rx, &keys, 0).await;
         eventually("the client hears", || heard_ms(&waves) >= 200).await;
-        eventually("frames flow", || ServerStats::get(&stats.h264_frames) >= 5).await;
+        if h264 {
+            eventually("frames flow", || ServerStats::get(&stats.h264_frames) >= 5).await;
+        } else {
+            wait_for(&mut c_rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+        }
         let key_frames = ServerStats::get(&stats.h264_key_frames);
         tokio::time::sleep(Duration::from_millis(500)).await;
 
@@ -2500,8 +2525,10 @@ async fn after_a_cut_the_session_resumes_and_everything_comes_back() {
         eventually("the key held before the cut is let go", || !input.lock().unwrap().holds_any()).await;
         let release = [Input::Key { scancode: 0x2A, extended: false, down: false }];
         assert!(in_order(&input.lock().unwrap().sent, &release));
-        // The picture restarts with a key frame.
-        eventually("a key frame for the new session", || ServerStats::get(&stats.h264_key_frames) > key_frames).await;
+        // The picture restarts, with H.264 with a key frame.
+        if h264 {
+            eventually("a key frame for the new session", || ServerStats::get(&stats.h264_key_frames) > key_frames).await;
+        }
         wait_for(&mut c_rx, |e| matches!(e, SessionEvent::FrameReady)).await;
         // Sound and clipboard come back for the new session; the old session's are gone.
         let heard = heard_ms(&waves);
@@ -3118,7 +3145,10 @@ impl ScreenSource for DeskSource {
 #[derive(Clone, Copy, Debug)]
 enum GraphicsPath {
     Bitmaps,
+    /// The H.264 paths exist where our client decodes H.264 (Windows).
+    #[cfg(windows)]
     H264,
+    #[cfg(windows)]
     H264OverUdp,
 }
 
@@ -3145,10 +3175,13 @@ async fn drag_a_window(desk: &Desk, path: GraphicsPath) -> (Vec<PointerEvent>, V
     let base = target(server.addr, "user", "pass", server.sha256);
     let target = match path {
         GraphicsPath::Bitmaps => base,
+        #[cfg(windows)]
         GraphicsPath::H264 => Target { h264: true, ..base },
+        #[cfg(windows)]
         GraphicsPath::H264OverUdp => Target { h264: true, udp: Some(UdpOffer::Default), ..base },
     };
     let engine = IronRdpEngine::new(&target).unwrap();
+    #[cfg(windows)]
     let udp = engine.udp();
     let (input, source) = input_channel(256);
     let supervisor = Supervisor::new(engine, ReconnectController::new(Backoff::default(), Limits::default())).with_input(source);
@@ -3201,6 +3234,7 @@ async fn drag_a_window(desk: &Desk, path: GraphicsPath) -> (Vec<PointerEvent>, V
     .await;
     // Whatever the server says about that move has time to arrive.
     tokio::time::sleep(Duration::from_millis(700)).await;
+    #[cfg(windows)]
     if matches!(path, GraphicsPath::H264OverUdp) {
         assert_eq!(udp.get(), UdpState::InUse, "the graphics came over UDP");
     }

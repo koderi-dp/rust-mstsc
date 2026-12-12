@@ -73,6 +73,10 @@ pub enum EncodeError {
     NotSupported,
     /// No encoder of the kind asked for could be set up here; the text says why.
     Unavailable(String),
+    /// The graphics device the pictures are on cannot process video, so no encoder can convert
+    /// its pictures; the text says why. Windows: a Direct3D 11 device without a video device, such
+    /// as Direct3D's software rasterizer on a machine without a GPU.
+    NoVideoDevice(String),
     /// Encoding failed (the device may have been lost); make a new encoder.
     Failed(String),
 }
@@ -82,6 +86,7 @@ impl fmt::Display for EncodeError {
         match self {
             Self::NotSupported => write!(f, "GPU H.264 encoding is not supported on this operating system"),
             Self::Unavailable(why) => write!(f, "no H.264 encoder could be set up: {why}"),
+            Self::NoVideoDevice(why) => write!(f, "no H.264 encoder could be set up: the graphics device cannot process video: {why}"),
             Self::Failed(why) => write!(f, "H.264 encoding failed: {why}"),
         }
     }
@@ -199,5 +204,6 @@ mod tests {
     fn errors_say_what_happened() {
         assert!(EncodeError::Unavailable("no GPU".into()).to_string().contains("no GPU"));
         assert!(EncodeError::Failed("device removed".into()).to_string().contains("device removed"));
+        assert!(EncodeError::NoVideoDevice("no video device".into()).to_string().contains("cannot process video: no video device"));
     }
 }

@@ -3,14 +3,15 @@
 //! a device of its own for pictures that come from memory.
 
 use ironrdp_egfx_native::{EncoderConfig, EncoderSelection, FrameSettings, MediaFoundationH264Encoder, QpControl};
-use windows::Win32::Foundation::HMODULE;
+use windows::Win32::Foundation::{E_NOINTERFACE, HMODULE};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
     D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11CreateDevice,
-    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, ID3D11VideoDevice,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::core::Interface as _;
 
 use crate::capture::{GpuDevice, GpuFrame, Rect};
 use crate::encode::{EncodeError, Encoded, EncoderChoice, EncoderInfo};
@@ -55,6 +56,21 @@ fn video_device(driver: D3D_DRIVER_TYPE) -> windows::core::Result<ID3D11Device> 
     device.ok_or_else(windows::core::Error::empty)
 }
 
+/// Whether `device` has the video device every Media Foundation encoder needs: the picture is
+/// converted to NV12 with its video processor (also for Microsoft's software encoder). A device
+/// without one (Direct3D's software rasterizer, the only device on a machine without a GPU, such
+/// as GitHub's hosted runners) answers the query with `E_NOINTERFACE`.
+fn has_video(device: &ID3D11Device) -> Result<(), EncodeError> {
+    match device.cast::<ID3D11VideoDevice>() {
+        Ok(_) => Ok(()),
+        // Only the code: the message windows-rs attaches to it can be a stale one of the thread's.
+        Err(error) if error.code() == E_NOINTERFACE => {
+            Err(EncodeError::NoVideoDevice(format!("the Direct3D 11 device has no video device (E_NOINTERFACE, {:#010X})", error.code().0)))
+        }
+        Err(error) => Err(EncodeError::Unavailable(format!("the Direct3D 11 video device could not be queried: {error}"))),
+    }
+}
+
 /// A BGRA texture of `width` x `height` on `device`, black.
 fn bgra_texture(device: &ID3D11Device, width: u32, height: u32) -> windows::core::Result<ID3D11Texture2D> {
     let description = D3D11_TEXTURE2D_DESC {
@@ -97,6 +113,7 @@ impl Encoder {
     }
 
     fn open(device: &ID3D11Device, width: u32, height: u32, choice: EncoderChoice, own: Option<OwnPicture>) -> Result<Self, EncodeError> {
+        has_video(device)?;
         let config = EncoderConfig { selection: selection(choice), ..EncoderConfig::new(width, height) };
         let mut encoder = MediaFoundationH264Encoder::new(device, config).map_err(|e| EncodeError::Unavailable(e.to_string()))?;
         let probe = encoder.probe_refinement().map_err(|e| EncodeError::Unavailable(format!("the first test frames failed: {e}")))?;

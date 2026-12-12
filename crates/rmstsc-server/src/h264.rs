@@ -355,12 +355,20 @@ pub fn open_encoder(
         EncoderPreference::Auto | EncoderPreference::Cpu => None,
         EncoderPreference::HardwareOnly => Some(EncoderChoice::HardwareOnly),
     };
-    if let Some(choice) = choice {
-        match GpuScreenEncoder::open(width, height, device, choice) {
-            Ok(encoder) => return Ok(Box::new(encoder)),
-            Err(rmstsc_platform::encode::EncodeError::NotSupported) => {}
-            Err(error) => warn!(%error, "no GPU H.264 encoder; encoding with OpenH264 on the CPU"),
-        }
+    gpu_or_openh264(choice.map(|choice| GpuScreenEncoder::open(width, height, device, choice)), width, height)
+}
+
+/// The GPU encoder that was set up, else OpenH264: whatever kept the GPU encoder from being set up
+/// (none on this OS, none on this machine, a device that cannot process video, a failure).
+fn gpu_or_openh264(
+    gpu: Option<Result<GpuScreenEncoder, rmstsc_platform::encode::EncodeError>>,
+    width: u32,
+    height: u32,
+) -> Result<Box<dyn ScreenEncoder>, EncodeError> {
+    match gpu {
+        Some(Ok(encoder)) => return Ok(Box::new(encoder)),
+        None | Some(Err(rmstsc_platform::encode::EncodeError::NotSupported)) => {}
+        Some(Err(error)) => warn!(%error, "no GPU H.264 encoder; encoding with OpenH264 on the CPU"),
     }
     Ok(Box::new(OpenH264Encoder::new(width, height)?))
 }
@@ -736,6 +744,26 @@ mod tests {
         assert!(!description.gpu_input, "pictures from memory");
     }
 
+    /// Whatever keeps the GPU encoder from being set up, the screen is encoded with OpenH264: on
+    /// an OS without one, on a machine without a GPU (the capture's device then cannot process
+    /// video, as on CI's runners), and when setting it up fails.
+    #[test]
+    fn the_server_encodes_with_openh264_when_the_gpu_encoder_cannot_be_set_up() {
+        use rmstsc_platform::encode::EncodeError as GpuError;
+        let refusals = [
+            None,
+            Some(GpuError::NotSupported),
+            Some(GpuError::Unavailable("no hardware encoder".into())),
+            Some(GpuError::NoVideoDevice("the Direct3D 11 device has no video device".into())),
+            Some(GpuError::Failed("device removed".into())),
+        ];
+        for refusal in refusals {
+            let encoder = gpu_or_openh264(refusal.clone().map(Err), 320, 240).unwrap();
+            assert_eq!(encoder.describe().name, "OpenH264 (CPU)", "{refusal:?}");
+            assert!(!encoder.describe().hardware, "{refusal:?}");
+        }
+    }
+
     /// The GPU's encoder with the quantiser per frame: a change of step is an ordinary frame where
     /// the encoder sharpens that way, a key frame comes on request, and rate control's offset
     /// makes motion frames smaller. Skipped where there is no hardware encoder.
@@ -744,10 +772,15 @@ mod tests {
         let (width, height) = (320, 240);
         let mut encoder = match GpuScreenEncoder::open(width, height, None, EncoderChoice::HardwareOnly) {
             Ok(encoder) => encoder,
-            Err(error) => {
+            Err(
+                error @ (rmstsc_platform::encode::EncodeError::NotSupported
+                | rmstsc_platform::encode::EncodeError::Unavailable(_)
+                | rmstsc_platform::encode::EncodeError::NoVideoDevice(_)),
+            ) => {
                 eprintln!("SKIPPED: no hardware H.264 encoder here: {error}");
                 return;
             }
+            Err(error) => panic!("the hardware encoder failed: {error}"),
         };
         assert!(encoder.update(Rect::new(0, 0, width, height), &bgra(width, height, text)));
         let first = encoder.encode(Quality::Sharp, Duration::ZERO).unwrap();
