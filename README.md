@@ -32,6 +32,10 @@ When the server's certificate is not trusted (self-signed, for example), the win
 asks; the headless client needs `--cert-sha256 <fingerprint>` and logs the fingerprint when it
 rejects the certificate.
 
+A server, `rmstsc-server`, is in progress (not merged yet): run inside a logged-on Windows
+session, it shares that desktop with our client or mstsc, as H.264 encoded on the GPU. See the
+[reference](docs/reference.md#server) for what it can and cannot do.
+
 ## Build
 
 You need Rust (the version in `rust-toolchain.toml` installs itself), LLVM's `clang-cl` on PATH,
@@ -40,12 +44,13 @@ and [`just`](https://github.com/casey/just).
 ```powershell
 just check   # compile and lint
 just test    # unit tests
-just e2e     # reconnect tests against a fault-injecting proxy
+just e2e     # reconnect and server tests, partly through a fault-injecting proxy
 ```
 
 ## More
 
-- [Reference](docs/reference.md): prerequisites in detail, all options, certificates, exit codes.
+- [Reference](docs/reference.md): prerequisites in detail, all options, certificates, exit codes,
+  the server.
 - [Roadmap](docs/05-roadmap.md): what is planned and why.
 - [Verification](docs/verification.md): what has been tested, on which machines.
 

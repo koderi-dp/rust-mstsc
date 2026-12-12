@@ -1,7 +1,8 @@
 # Standalone Server Implementation Plan (plan 5)
 
-> **Status: accepted (2026-12-11), task 1 in progress.** The decisions at the end were made by
-> the user on 2026-12-11.
+> **Status: accepted (2026-12-11); tasks 1 to 6 implemented on `feat/standalone-server`, not
+> merged; task 7's documentation written 2026-12-12, its hand checks open.** The decisions at the
+> end were made by the user on 2026-12-11.
 
 **Goal:** A Windows program, `rmstsc-server`, that shares the desktop of the session it runs in
 over RDP: our client (and mstsc) connects to it, sees the screen as H.264 encoded on the GPU,
@@ -199,7 +200,7 @@ The purpose is to get the pipeline glue right with an encoder that already exist
 `ironrdp-egfx` an encoder input that is a D3D11 texture. (Done differently for the second part,
 2026-12-12: `ironrdp-egfx` is OS-neutral and names no Direct3D type, so the texture input lives in
 `ironrdp-egfx-native`'s own `MediaFoundationH264Encoder::encode(&ID3D11Texture2D, FrameSettings)`;
-`ironrdp-egfx` is unchanged. Fork commits `22bd8d7f`, `658bf387`, not yet pushed or pinned.)
+`ironrdp-egfx` is unchanged. Fork commits `22bd8d7f`, `658bf387`, pushed and pinned 2026-12-12.)
 
 Where things are: the fork's `media_foundation/encoder.rs` (transform choice, video processor,
 asynchronous event loop, capabilities, refinement probe); `rmstsc-platform`'s neutral
@@ -264,7 +265,7 @@ conversion.
   2560 x 1600 on Intel, 2 x 8 ms on Qualcomm, still within 60 frames per second, plus a shader to
   build the auxiliary view on the GPU. Not implemented in this task: the numbers say it is worth
   doing for coloured text; it is a task of its own.)
-- [ ] Measured with the server in the test VM: encode time per frame, frames per second end to end with
+- [ ] Measured with the server on `nuck10`: encode time per frame, frames per second end to end with
   `rmstsc-gui` as the client, compared with the Windows host's numbers in `verification.md`.
   Encode time measured 2026-12-12 (release, synthetic dense text scrolling 24 rows a frame, from a
   texture on the GPU, conversion included; `gpu_encode_speed` and the fork's `encode_speed`):
@@ -404,19 +405,32 @@ input, the machine's own clipboard and sound are used only with the real screen 
 
 ## Task 7: Verification and docs
 
-- [ ] `docs/reference.md`: running the server, its options, the firewall rule it needs, what it
-  cannot show.
-- [ ] `docs/verification.md`: what was run where.
-- [ ] `README.md`, `CLAUDE.md`, the roadmap.
+- [x] `docs/reference.md`: running the server, its options, the firewall rule it needs, what it
+  cannot show. (Section "Server", 2026-12-12.)
+- [x] `docs/verification.md`: what was run where. (Section "Plan 5", with `nuck10` in the hardware
+  inventory, 2026-12-12.)
+- [x] `README.md`, `CLAUDE.md`, the roadmap.
+- [ ] The open hand checks, all against `nuck10` with the server started in its desktop session:
+  H.264 in our client's info panel, text sharp after motion, coloured text, frames per second
+  while scrolling and dragging, the encoder line (Intel Quick Sync, GPU input), the round trip,
+  `--no-gpu-encode` and `--no-h264` (tasks 3 and 4); mstsc with H.264 (task 3); the test
+  `the_captured_screen_is_encoded_from_the_gpu` in a desktop session (task 4); the real clipboard,
+  text and images both ways, a file both ways, sound delay by ear, switching or unplugging the
+  output device, `--no-clipboard`, `--no-sound`, the start-up lines (task 5); UDP in use, the
+  laptop's network pulled for 10 s and 75 s, the time the server takes to notice a really dead
+  link, the client process killed, a resolution change and a
+  rotation on `nuck10`, `--no-udp`, the firewall's UDP rule missing (task 6); the lock screen, a
+  UAC prompt, more than one monitor (task 2); rate control on a congested real link (task 4).
 
 ## Open risks
 
-- **Hardware encoders differ per vendor.** Only the Snapdragon laptop is available; plan 3 found a
+- **Hardware encoders differ per vendor.** Two are tested: Qualcomm (the Snapdragon laptop) and Intel
+  Quick Sync (`nuck10`); NVIDIA and AMD are not. Plan 3 found a
   decoder defect on it with one stream. The software encoder stays as the fallback.
 - **Desktop Duplication stops at the secure desktop** (UAC prompt, lock screen, Ctrl+Alt+Del). The
   client then sees a frozen or black picture until it ends. Only plan 6 removes this.
 - **One machine for both ends.** With client and server on the same laptop the GPU does both
-  jobs and the network is loopback, so the numbers are not those of two machines. The VM can be
+  jobs and the network is loopback, so the numbers are not those of two machines. `nuck10` can be
   the client's host only if it has a second display path; see decision 6.
 - **A listening server is an attack surface** the client never was. It needs its own review
   before anyone runs it on a network that is not their own.
@@ -438,7 +452,7 @@ input, the machine's own clipboard and sound are used only with the real screen 
 4. **AVC444 or AVC420.** AVC420 first, AVC444 after measuring what it costs on the encoder.
 5. **Resize.** The server keeps the display's resolution and the client scales; changing the
    display mode of a machine someone may be sitting at is opt-in.
-6. **The test pair.** The server runs in the test VM (`nuck10`), the client on the Snapdragon
+6. **The test pair.** The server runs on the test machine (`nuck10`), the client on the Snapdragon
    laptop. Checked over SSH on 2026-12-11: `nuck10` is a physical GMKtec NucBox K10 (x64,
    Windows 11 Pro 10.0.26300) with Intel Iris Xe graphics, so the hardware encoder of task 4 is
    Intel's. Not yet known: whether a display is attached, which Desktop Duplication needs for

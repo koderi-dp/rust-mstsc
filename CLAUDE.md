@@ -32,15 +32,16 @@ Crates under `crates/`:
 | `rmstsc` | Headless command-line client with metrics. |
 | `rmstsc-input` | winit keys and mouse to RDP input events. |
 | `rmstsc-render` | wgpu renderer: the desktop texture, scaling and dimming in a shader. |
-| `rmstsc-platform` | OS adapters, one module per OS plus fallbacks: saved passwords, clipboard, system keys, fonts, accent colour. The only crate that may contain `unsafe`. |
+| `rmstsc-platform` | OS adapters, one module per OS plus fallbacks: saved passwords, clipboard, system keys, fonts, accent colour; for the server: screen capture, input injection, the account check, display power, the GPU encoder, sound capture, the server clipboard. The only crate that may contain `unsafe`. |
 | `rmstsc-gui` | Windowed client: winit window, egui overlay (dialog, reconnect card, toolbar). |
+| `rmstsc-server` | Standalone server (plan 5): shares the session it runs in; OS-agnostic core on `ironrdp-server`, end-to-end tests with our client. |
 
 ## Verify
 
 ```
 just check   # cargo check for x64 and ARM64, clippy -D warnings
 just test    # unit and supervisor tests
-just e2e     # end-to-end reconnect tests (host architecture only)
+just e2e     # end-to-end client and server tests (host architecture only)
 ```
 
 ## Rules
@@ -55,12 +56,17 @@ just e2e     # end-to-end reconnect tests (host architecture only)
 - No `unsafe` code (the workspace forbids it). One planned exception, decided
   2026-12-09: a single platform crate, with one module per OS, holds the code
   that cannot avoid it (hardware decode, sharing textures into wgpu,
-  system-key capture). Every unsafe block there carries a `// SAFETY:`
+  system-key capture; for the server, screen capture, input injection,
+  encode and sound capture). Every unsafe block there carries a `// SAFETY:`
   comment and is covered by a test; all other crates keep
   `unsafe_code = "forbid"`.
 - Keep platform-specific code behind `cfg(target_os)` in that platform crate
   (and the IronRDP adapter where IronRDP requires it); everything else must
   build and pass its tests on Windows and Linux (macOS later).
+- The server's core (`rmstsc-server`) names no OS types: capture, input,
+  account check, display power, encoder, clipboard and sound are interfaces,
+  implemented in `rmstsc-platform` (the encoder in the fork's
+  `ironrdp-egfx-native`). Only Windows is implemented.
 - No general log-level option: the debug output of the authentication and
   connection crates is not audited for secrets. `--log-graphics` raises only
   `ironrdp_egfx` to debug.
@@ -110,7 +116,19 @@ just e2e     # end-to-end reconnect tests (host architecture only)
 - A test or script that presses keys system-wide (`SendInput`, `keybd_event`)
   reaches whatever window is in front. Never send Escape that way.
 - IronRDP's `RdpClient::run()` is not `Send`. The adapter runs it on its own
-  thread with a single-threaded runtime.
+  thread with a single-threaded runtime. The server's `Server` is not `Send`
+  either (current-thread runtime).
+- `rmstsc-server` must run in the user's interactive desktop session; from
+  SSH (session 0) Direct3D 11 and the encoder work but screen capture does
+  not. On `nuck10` (no keyboard) the session is moved to the console with
+  `tscon` and the server started there by a scheduled task
+  (`docs/reference.md`).
+- Windows refuses Desktop Duplication with access denied both while the
+  display is asleep and while a secure desktop (lock screen, UAC) is in
+  front. The injection and wake tests that call `SendInput` fail with
+  "Access is denied" while a lock screen or screen saver is in front.
+- mstsc takes AVC420, so it gets H.264 from our server; the bitmap path is
+  exercised with mstsc only with the server's `--no-h264`.
 
 ## Known limits (plan 4 is working on these)
 
@@ -129,7 +147,7 @@ just e2e     # end-to-end reconnect tests (host architecture only)
   16.8 s on the real host. Not yet measured by hand.
 - UDP is on by default (`--no-udp` turns it off) and is set up alongside the
   connection, so an unanswered offer no longer delays connecting. Version 2
-  is offered: the only one the test VM answers. With UDP up, the info
+  is offered: the only one the test host answers. With UDP up, the info
   panel's traffic and round-trip rows describe only the TCP connection.
 
 ## State and next
@@ -165,8 +183,16 @@ CPU slowed 5 to 8 times once while on battery (cause not confirmed), one
 6 s stall with GPU decode over UDP, a real driver reset during a session,
 the Adreno decoder's wrong output on one synthetic stream, GPU decode on
 NVIDIA, Intel and AMD. The performance goal stays 60 frames per second with
-GPU decode and a 3 to 5 ms round trip against the test VM.
+GPU decode and a 3 to 5 ms round trip against the test host (`nuck10`, a
+physical x64 machine with Intel Iris Xe that runs Windows' own RDP host).
 
 Plan 5 (standalone server,
-`docs/superpowers/plans/2026-12-11-standalone-server.md`) is in progress on
-`feat/standalone-server`: the server runs in the test VM, the client on the laptop.
+`docs/superpowers/plans/2026-12-11-standalone-server.md`): tasks 1 to 6 are
+implemented on `feat/standalone-server`, not merged. The server runs on
+`nuck10`, the client on the laptop. Done by hand: our client and mstsc see
+the real screen, input works, start with the display asleep. Still to check
+by hand: H.264 end to end (frames per second, sharp and coloured text,
+mstsc with H.264), `--no-gpu-encode`, the real clipboard and files, sound
+delay and device switch, UDP in use, network drops of 10 s and 75 s, a killed
+client, resolution change and rotation, the missing UDP firewall rule, lock
+screen and UAC.

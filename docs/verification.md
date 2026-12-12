@@ -211,9 +211,76 @@ explained: CPU decode 5 to 8 times slower for 10 s once on battery; one 6 s stre
 frames per second with GPU decode over UDP; one of four default runs ended by the host after
 10 s with "LogoffByUser".
 
+## Plan 5: standalone server on Windows (2026-12-11 and 2026-12-12)
+
+Branch `feat/standalone-server` (tasks 1 to 6, last commit `01b9473`), not merged; IronRDP from
+the fork at `658bf387`. Server: `rmstsc-server` on `nuck10` (inventory below), started in the
+desktop session; client: the Snapdragon laptop. Details and the tables behind these rows are in
+`docs/superpowers/plans/2026-12-11-standalone-server.md`.
+
+Automated checks:
+
+| Command (laptop, 2026-12-12, at `01b9473`) | Result |
+|---|---|
+| `just check` (x64 and ARM64, clippy `-D warnings`) | pass |
+| `just test`'s commands, with `--no-fail-fast` | 601 pass, 4 ignored, 1 fails: `the_system_takes_a_move_by_nothing` ("Access is denied"), because the laptop's lock screen was in front. The capture tests and `the_captured_screen_is_encoded_from_the_gpu` printed "SKIPPED" for the same reason. Not run again unlocked |
+| `just e2e` | pass: 1 input and 27 reconnect tests of the client, 36 server tests (about 145 s) |
+
+CI has not run on this branch (no pull request yet).
+
+Hand checks done:
+
+| Check | Result |
+|---|---|
+| `rmstsc-gui` against the test pattern (2026-12-11) | Pass: the pattern shows; first logon by a real Windows account |
+| mstsc against the server | 2026-12-11: ended with protocol error 0xd06 right after the first picture (the bitmap header gave the scan width in pixels, mstsc requires bytes). Fixed in the fork 2026-12-12; mstsc now connects to `nuck10` and shows the real screen |
+| `rmstsc-gui` controls `nuck10` (2026-12-12) | Pass: the real desktop (2560 x 1600) arrives, keyboard and mouse act on it. The server ran in Administrator's session moved to the console with `tscon`. Started inside a Remote Desktop session it exited with code 1, cause not looked at |
+| Server started with `nuck10`'s display asleep (2026-12-12) | Before the fix it exited (`E_ACCESSDENIED` from `DuplicateOutput`). After it: the server said so in one line and kept running; a client's session started capture 0.8 s after it began |
+| H.264 on the CPU (OpenH264) in a real session on `nuck10`, 2560 x 1600, still desktop with a blinking text cursor | Before the fix of 2026-12-12: 124 s, 486 frames, 451 of them key frames, 71 KiB and 99 ms each on average. After it the end-to-end test sends 10 blinks as 10 ordinary sharp frames, 675 bytes in all (before: 20 frames, 18 key frames, 34 KB); not measured again on `nuck10` |
+
+Encoder measurements (release builds, 2026-12-12; Intel over SSH, where Direct3D 11 and the
+hardware encoder work but screen capture does not):
+
+| What | Result |
+|---|---|
+| OpenH264 on the laptop, its own screen, mains power | 2560 x 1600: about 71 ms for a key frame (250 KB motion quality, 410 KB sharp), 43 to 55 ms for a typed word or a scroll; 1920 x 1080: about 36 ms and 23 to 31 ms; I420 conversion 4 ms and 2 ms. About 14 to 23 frames per second. On battery about 5% slower |
+| GPU encode, Intel Iris Xe (`nuck10`), synthetic text scrolling, from a GPU texture, conversion included | 2560 x 1600: median 9.1 ms (95th percentile 11.9), about 24 KB at QP 30, 87 frames per second back to back; 1920 x 1080: 6.7 ms (8.5), 16 KB, 141 per second. Sharp pass at QP 16: 16.6 and 13.2 ms. Software encoder on its CPU: 24.8 and 14.1 ms |
+| GPU encode, Qualcomm Adreno X2-90 (laptop), same test | 2560 x 1600: median 8.0 ms (95th 9.6), 21 KB; 1920 x 1080: 4.2 ms, 14 KB; a 64 x 16 change 4 to 5 ms, 4 to 7 KB. Software encoder: 6.6 and 4.5 ms |
+| Colour through the video processor, both GPUs | Luma exact, chroma 0.7 to 1.3 levels low (an RGB channel up to about 2 off) |
+| Gradual intra refresh, all three encoders | Not usable: Qualcomm's frames grew to key-frame size after about 25 frames, Intel put an intra stripe in every frame (45 to 59 KB instead of 5 to 25 KB at 1920 x 1080), the software encoder ignored it |
+| Thin coloured text through AVC420 at QP 16 | Black strokes 0.7 to 0.8 mean channel error, red, green and blue strokes 28 to 32: AVC444 would fix it (estimated 2 x 9 ms on Intel, 2 x 8 ms on Qualcomm at 2560 x 1600); not implemented |
+| Sound loopback on the laptop (silence playing) | First frame of a packet 10.1 ms old when read (median; 95th percentile 10.3 ms, longest 165 ms in the first packets); the server's pipeline adds well under 1 ms |
+
+Still to check by hand (all against `nuck10`, server in its desktop session):
+
+- H.264 end to end with `rmstsc-gui`: frames per second while scrolling and dragging a window,
+  the encoder line in the server's log (Intel Quick Sync, GPU input), H.264 in the info panel,
+  text sharp after motion, coloured text, the round trip; `--no-gpu-encode` and `--no-h264` for
+  comparison. mstsc with H.264. The test `the_captured_screen_is_encoded_from_the_gpu` in a
+  desktop session (skipped on 2026-12-12: the laptop's lock screen was in front).
+- The real clipboard: text and images both ways, a file from the laptop into Explorer and back;
+  `--no-clipboard`.
+- Sound: delay against a video's picture by ear, switching or unplugging the output device while
+  it plays; `--no-sound`; the start-up lines.
+- Transport: UDP in use (no "continuing TCP-only" warning, small TCP traffic rows while a video
+  plays); the laptop's network pulled for 10 s and for 75 s (resumes without a password prompt);
+  the time the server takes to notice a really dead link; the client process killed (the session
+  ends at once); `--no-udp`; the firewall's UDP rule missing.
+- Display: a resolution change and a rotation on `nuck10` during a session; the lock screen, a
+  UAC prompt, more than one monitor.
+- Rate control on a congested real link (unit tests only so far).
+
 ## Hardware inventory
 
-For plans 2, 3 and 8. Reported only; no code uses it yet.
+For plans 2, 3, 5 and 8. Reported only; no code uses it yet.
+
+### `nuck10` (2026-12-11)
+
+The test host of plans 2 to 4 (Windows' own Remote Desktop service, `nuck10.lan`) and plan 5's
+server machine. Earlier sections call it "the test VM"; it is a physical machine. Checked over
+SSH on 2026-12-11: a GMKtec NucBox K10, x64, Windows 11 Pro 10.0.26300, Intel Iris Xe graphics
+(the hardware H.264 encoder of plan 5 is Intel's). One monitor, desktop 2560 x 1600. No keyboard
+attached: see "Running it on the test machine" in `reference.md`.
 
 ### Snapdragon X2 Elite Extreme laptop (2026-12-09)
 
