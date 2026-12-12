@@ -2081,6 +2081,11 @@ async fn the_graphics_go_over_udp_when_the_client_offers_it() {
         assert!(frames >= 20, "frames flow: {frames} in 2 s");
         assert!(down >= h264 * 9 / 10, "the graphics go over UDP: {down} bytes over UDP for {h264} of H.264");
         assert_eq!(c.udp.get(), UdpState::InUse, "the client says its graphics come over UDP");
+        // The UDP transport's own round trip reaches the window (its connection-info panel).
+        let round_trip = c.udp.round_trip().expect("the round trip of the UDP transport in use");
+        assert!(round_trip.samples >= 1, "{round_trip:?}");
+        assert!(round_trip.smoothed.is_some_and(|rtt| rtt < Duration::from_secs(1)), "{round_trip:?}");
+        assert!(round_trip.lowest <= round_trip.smoothed, "{round_trip:?}");
         assert_eq!(ServerStats::get(&stats.sessions_started), 1);
         c.close.cancel();
         assert_eq!(c.task.await.unwrap(), StopReason::UserClosed);

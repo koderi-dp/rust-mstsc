@@ -91,6 +91,20 @@ fn link_statistics_count_the_traffic_and_give_a_round_trip_time() {
     assert!(after.round_trip < Duration::from_secs(1), "loopback round trip was {:?}", after.round_trip);
 }
 
+/// The OS also keeps the lowest round trip it measured on the connection (Windows `MinRttUs`,
+/// Linux `tcpi_min_rtt`), which delayed acknowledgements on an idle link do not inflate the way
+/// they do the smoothed value.
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn link_statistics_give_the_lowest_round_trip_measured() {
+    let (mut client, mut server) = connected_pair();
+    exchange(&mut client, &mut server);
+    std::thread::sleep(Duration::from_millis(100));
+    let stats = link_stats(&SockRef::from(&client)).unwrap().expect("this OS reports statistics");
+    let lowest = stats.min_round_trip.expect("a connection that exchanged data has a lowest round trip");
+    assert!(lowest < Duration::from_secs(1), "loopback lowest round trip was {lowest:?}");
+}
+
 #[cfg(any(windows, target_os = "linux"))]
 #[test]
 fn a_duplicate_of_the_socket_reports_the_same_statistics() {

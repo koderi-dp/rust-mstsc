@@ -1,10 +1,11 @@
-//! The UDP side channel as IronRDP reports it (`RdpOutputEvent::UdpTransport`), shared with the
-//! window's connection-info panel.
+//! The UDP side channel as IronRDP reports it (`RdpOutputEvent::UdpTransport`, and its round trip
+//! through `RdpOutputEvent::UdpTransportStats`), shared with the window's connection-info panel.
 
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
-use ironrdp_client::rdp::UdpTransportState;
+use ironrdp_client::rdp::{RttStats, UdpTransportState, UdpTransportStats};
 
 /// Where the UDP side channel of the current connection stands.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -45,9 +46,35 @@ impl From<UdpTransportState> for UdpState {
     }
 }
 
-/// The current connection's [`UdpState`], kept by the engine and read by the window.
+/// The round trip the UDP transport (MS-RDPEUDP) measures itself: from its handshake and from the
+/// acknowledgements of what this side sends over it, delayed acknowledgements left out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UdpRoundTrip {
+    /// The smoothed round trip (RFC 6298); `None` before the first sample.
+    pub smoothed: Option<Duration>,
+    /// The lowest sample of the connection.
+    pub lowest: Option<Duration>,
+    /// Samples taken; few means the smoothed value is old.
+    pub samples: u64,
+}
+
+impl From<RttStats> for UdpRoundTrip {
+    fn from(stats: RttStats) -> Self {
+        Self { smoothed: stats.smoothed, lowest: stats.min, samples: stats.samples }
+    }
+}
+
+#[derive(Default)]
+struct Udp {
+    state: UdpState,
+    /// The current tunnel's statistics, from IronRDP.
+    stats: Option<UdpTransportStats>,
+}
+
+/// The current connection's [`UdpState`] and UDP round trip, kept by the engine and read by the
+/// window.
 #[derive(Clone, Default)]
-pub struct SharedUdp(Arc<Mutex<UdpState>>);
+pub struct SharedUdp(Arc<Mutex<Udp>>);
 
 impl fmt::Debug for SharedUdp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -57,11 +84,28 @@ impl fmt::Debug for SharedUdp {
 
 impl SharedUdp {
     pub fn get(&self) -> UdpState {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).state
     }
 
+    /// The UDP transport's round trip while one is up; `None` without a tunnel, once it closed, or
+    /// between connections.
+    pub fn round_trip(&self) -> Option<UdpRoundTrip> {
+        let udp = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        udp.stats.as_ref()?.round_trip().map(UdpRoundTrip::from)
+    }
+
+    /// The state; [`UdpState::Unknown`] (between connections) also forgets the tunnel.
     pub(crate) fn set(&self, state: UdpState) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = state;
+        let mut udp = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        udp.state = state;
+        if state == UdpState::Unknown {
+            udp.stats = None;
+        }
+    }
+
+    /// The statistics of the tunnel that just came up.
+    pub(crate) fn set_stats(&self, stats: UdpTransportStats) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).stats = Some(stats);
     }
 }
 
@@ -91,5 +135,21 @@ mod tests {
         let window = shared.clone();
         shared.set(UdpState::InUse);
         assert_eq!(window.get(), UdpState::InUse);
+        assert_eq!(window.round_trip(), None, "no tunnel's statistics were given");
+    }
+
+    #[test]
+    fn a_round_trip_keeps_what_the_window_shows() {
+        let stats = RttStats {
+            smoothed: Some(Duration::from_micros(4_200)),
+            latest: Some(Duration::from_micros(5_000)),
+            min: Some(Duration::from_micros(3_100)),
+            samples: 57,
+            rto: Duration::from_millis(300),
+        };
+        assert_eq!(
+            UdpRoundTrip::from(stats),
+            UdpRoundTrip { smoothed: Some(Duration::from_micros(4_200)), lowest: Some(Duration::from_micros(3_100)), samples: 57 }
+        );
     }
 }

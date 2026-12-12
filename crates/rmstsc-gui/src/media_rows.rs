@@ -172,15 +172,15 @@ pub fn frame_size_row(snapshot: &MediaSnapshot, composer: Composer) -> String {
     averages(snapshot, composer).map_or(NONE.to_owned(), |(_, bytes, unit)| format!("{}{unit}", format_bytes(bytes)))
 }
 
-/// Transport: TCP, and what the UDP side channel does as IronRDP reports it. Round-trip time and
-/// traffic always come from the TCP socket, which carries only part of the session once the
-/// graphics go over UDP.
+/// Transport: TCP, and what the UDP side channel does as IronRDP reports it. The traffic rows
+/// always come from the TCP socket, which carries only part of the session once the graphics go
+/// over UDP; the round trip has a row per transport.
 pub fn transport_row(udp: UdpState) -> String {
     match udp {
         UdpState::Unknown | UdpState::NotAsked | UdpState::NotOffered => "TCP".to_owned(),
         UdpState::SettingUp => "TCP (UDP being set up)".to_owned(),
         UdpState::Established => "TCP (UDP up, not used yet)".to_owned(),
-        UdpState::InUse => "TCP + UDP (rows below: TCP only)".to_owned(),
+        UdpState::InUse => "TCP + UDP (traffic rows: TCP only)".to_owned(),
         UdpState::Failed(reason) => format!("TCP (UDP failed: {reason})"),
         UdpState::Closed => "TCP (UDP closed)".to_owned(),
     }
@@ -324,8 +324,8 @@ mod tests {
         }
         assert_eq!(transport_row(UdpState::SettingUp), "TCP (UDP being set up)");
         assert_eq!(transport_row(UdpState::Established), "TCP (UDP up, not used yet)");
-        // The round-trip and traffic rows read the TCP socket only.
-        assert_eq!(transport_row(UdpState::InUse), "TCP + UDP (rows below: TCP only)");
+        // The traffic rows read the TCP socket only.
+        assert_eq!(transport_row(UdpState::InUse), "TCP + UDP (traffic rows: TCP only)");
         assert_eq!(transport_row(UdpState::Failed("handshake-timeout")), "TCP (UDP failed: handshake-timeout)");
         assert_eq!(transport_row(UdpState::Closed), "TCP (UDP closed)");
     }

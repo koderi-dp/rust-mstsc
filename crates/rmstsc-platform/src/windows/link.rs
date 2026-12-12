@@ -85,7 +85,26 @@ pub fn stats(socket: &SockRef<'_>) -> io::Result<LinkStats> {
     }
     Ok(LinkStats {
         round_trip: Duration::from_micros(u64::from(info.RttUs)),
+        min_round_trip: min_round_trip(info.MinRttUs),
         bytes_in: info.BytesIn,
         bytes_out: info.BytesOut,
     })
+}
+
+/// `MinRttUs`, the lowest round trip of the connection; Windows reports `u32::MAX` (or zero) until
+/// it has a sample.
+fn min_round_trip(micros: u32) -> Option<Duration> {
+    (micros != 0 && micros != u32::MAX).then(|| Duration::from_micros(u64::from(micros)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lowest_round_trip_without_a_sample_is_none() {
+        assert_eq!(min_round_trip(u32::MAX), None);
+        assert_eq!(min_round_trip(0), None);
+        assert_eq!(min_round_trip(3_150), Some(Duration::from_micros(3_150)));
+    }
 }

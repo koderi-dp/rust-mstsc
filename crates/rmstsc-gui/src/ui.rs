@@ -556,7 +556,8 @@ mod tests {
                     vec![
                         ("State", "Reconnecting (attempt 12)".to_owned()),
                         ("Transport", crate::media_rows::transport_row(rmstsc_session::UdpState::Failed("unsupported-protocol"))),
-                        ("Round-trip time", "1250 ms".to_owned()),
+                        ("Round trip, UDP", "1250 ms (lowest 1250 ms, 18446744073709551615 samples)".to_owned()),
+                        ("Round trip, TCP", "1250 ms lowest (smoothed 1250 ms)".to_owned()),
                         ("Receiving", "1000.0 Mbit/s (34.5 GB in total)".to_owned()),
                         ("Sending", "850 kbit/s (34.5 MB in total)".to_owned()),
                     ],
@@ -566,7 +567,7 @@ mod tests {
                     vec![
                         ("Frame rate", "60 /s".to_owned()),
                         ("Regions updated", "240 /s".to_owned()),
-                        ("Resolution", "7680 × 4320 at 175%".to_owned()),
+                        ("Resolution", "7680 × 4320 (the server's size)".to_owned()),
                         ("Scaling", "Native, 1:1 with scrollbars".to_owned()),
                         ("Codec", "H.264 (AVC420, AVC444v2) + RemoteFX Progressive + ClearCodec + Alpha".to_owned()),
                         ("Decode", long_reason.to_owned()),

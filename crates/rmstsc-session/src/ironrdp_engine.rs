@@ -716,6 +716,8 @@ pub(crate) enum Action {
     Pointer(PointerEvent),
     /// The UDP side channel's state changed.
     Udp(UdpState),
+    /// A UDP tunnel came up: its statistics, for the window.
+    UdpStats(ironrdp_client::rdp::UdpTransportStats),
     /// IronRDP asks whether to resume with the reconnect cookie; `response` carries our answer back.
     Prompt { attempt: u32, response: oneshot::Sender<AutoReconnectDecision> },
     /// The engine run is over.
@@ -752,6 +754,7 @@ pub(crate) fn map_output_event(event: RdpOutputEvent) -> Action {
             tracing::info!(?state, "UDP side channel");
             Action::Udp(state.into())
         }
+        RdpOutputEvent::UdpTransportStats(stats) => Action::UdpStats(stats),
         RdpOutputEvent::LogonError(info) => {
             // Only the type is logged; the notification data can contain user details.
             tracing::warn!(error_type = ?info.error_type, "server reported a logon error");
@@ -1027,6 +1030,10 @@ async fn drive(
             }
             Action::Udp(state) => {
                 udp.set(state);
+                None
+            }
+            Action::UdpStats(stats) => {
+                udp.set_stats(stats);
                 None
             }
             Action::End(end) => break end,

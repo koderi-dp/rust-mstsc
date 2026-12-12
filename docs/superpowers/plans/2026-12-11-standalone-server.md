@@ -304,7 +304,7 @@ conversion.
   fake clipboard on the server and a recording backend in our client:
   `text_and_images_are_copied_both_ways_while_a_client_is_connected`, the takeover test, and
   `--no-clipboard` sharing nothing. A mutation without the validity flag fails the takeover test.)
-- [ ] The real clipboard through IronRDP's `WinClipboard` on the server side, files included.
+- [x] The real clipboard through IronRDP's `WinClipboard` on the server side, files included.
   (Implemented: `rmstsc_platform::ServerClipboard`, a thread of its own in a single-threaded
   apartment with a message loop, file transfer on, as in our client; IronRDP's `CliprdrServer`
   routes the file stream messages and drives the lock timeouts. Tested only that the thread starts
@@ -329,6 +329,21 @@ conversion.
   since a script cannot deactivate it); files not (see `docs/verification.md`: the client cannot
   receive files because its clipboard thread has no COM; the scripted paste on `nuck10` never asked
   for the contents).
+  Later on 2026-12-12, files both ways. The client: `rmstsc_platform::clipboard` makes the window's
+  thread a single-threaded apartment (`OleInitialize`, balanced on drop) before it creates
+  `WinClipboard`, which puts the remote side's files on the clipboard only on such a thread; winit
+  initialises OLE only when it creates the window, after the clipboard. Test
+  `the_windows_clipboard_can_put_remote_files_on_a_thread_without_com` (failed before: the thread was
+  only in the implicit multithreaded apartment). The server needed no change: the old scripted paste
+  (`Shell.Application`'s `Paste` verb inside a PowerShell started by a scheduled task) fetches the
+  file list and never the contents, on our server as on any; a paste inside `explorer.exe` (an
+  Explorer window opened on the folder, its own `Paste` verb, as IronRDP's live tests do) reads them.
+  Also fixed in the fork: two clipboards created at once could fail on the window class
+  (`c682814d`), and `ironrdp_cliprdr` logged file names at warn level for every file in a copied
+  folder and for files left out of a copy (`b75e996c`, `4af131df`). Verified on `nuck10`, both ways,
+  with our server and with Windows' own host: a 14-byte file, a 5 to 6 MB file, a folder with two
+  files, a non-ASCII name, SHA-256 equal; a copy on the laptop during the session with the window
+  inactive; no names in either log (`docs/verification.md`).
 - [x] Sound: WASAPI loopback capture of the default output device in `rmstsc-platform`, sent over
   the sound channel as 16-bit PCM (offered: 48 kHz stereo first, then 44.1 and 22.05 kHz stereo,
   44.1 and 22.05 kHz mono), on the `RDPSND` static channel. ADPCM, G.711 and GSM exist in IronRDP
@@ -357,7 +372,8 @@ conversion.
 - [ ] Hand check with `rmstsc-gui` against `nuck10`: copy text and an image both ways (and a file
   from the laptop into Explorer on `nuck10` and back); play a video on `nuck10` and judge the
   sound's delay by ear against the picture; unplug or switch the output device while it plays;
-  `--no-clipboard` and `--no-sound`; the start-up lines say what is shared.
+  `--no-clipboard` and `--no-sound`; the start-up lines say what is shared. (Scripted 2026-12-12,
+  no keys or clicks: text, an image and files both ways pass; the rest is open.)
 
 Clipboard and sound capture go behind the same kind of interface as capture and the encoder (see
 "Global constraints"), implemented for Windows only in this plan: the core's `ClipboardAccess`

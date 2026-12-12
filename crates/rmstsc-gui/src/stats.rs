@@ -4,6 +4,8 @@
 
 use std::time::{Duration, Instant};
 
+use rmstsc_session::UdpRoundTrip;
+
 /// Events per second over whole one-second windows: the panel shows the last complete window, so
 /// the number does not jitter with every frame.
 #[derive(Clone, Debug)]
@@ -73,9 +75,55 @@ impl ByteRate {
     }
 }
 
-/// "12 ms", or "< 1 ms" on a fast local network.
+/// "3.2 ms" (tenths below 10 ms, where a LAN's round trip lies), "12 ms", or "< 0.1 ms".
 pub fn format_round_trip(d: Duration) -> String {
-    if d < Duration::from_millis(1) { "< 1 ms".to_owned() } else { format!("{} ms", d.as_millis()) }
+    let ms = d.as_secs_f64() * 1000.0;
+    if ms < 0.05 {
+        "< 0.1 ms".to_owned()
+    } else if ms < 9.95 {
+        format!("{ms:.1} ms")
+    } else {
+        format!("{} ms", ms.round())
+    }
+}
+
+/// The UDP transport's own round trip, while one is up: smoothed (RFC 6298, delayed
+/// acknowledgements left out), with the lowest sample and the number of samples, since a side
+/// that sends little over UDP takes few and its smoothed value can be old. "—" without a tunnel.
+/// "4.2 ms (lowest 3.1 ms, 57 samples)", "3.8 ms (1 sample)".
+pub fn format_udp_round_trip(rtt: Option<UdpRoundTrip>) -> String {
+    let Some(rtt) = rtt else { return "—".to_owned() };
+    let Some(smoothed) = rtt.smoothed else { return "no sample yet".to_owned() };
+    let smoothed = format_round_trip(smoothed);
+    match (rtt.samples, rtt.lowest) {
+        (0 | 1, _) | (_, None) => format!("{smoothed} ({} sample{})", rtt.samples, if rtt.samples == 1 { "" } else { "s" }),
+        (n, Some(lowest)) => format!("{smoothed} (lowest {}, {n} samples)", format_round_trip(lowest)),
+    }
+}
+
+/// The TCP connection's round trip from the OS: the lowest it measured first, since on a link with
+/// little traffic the smoothed estimate mostly measures the peer's delayed acknowledgements (43 ms
+/// on an idle LAN whose real round trip is 3), then the smoothed one, named as such.
+/// "3.1 ms lowest (smoothed 43 ms)", or "43 ms smoothed" where the OS gives no lowest.
+pub fn format_tcp_round_trip(smoothed: Duration, lowest: Option<Duration>) -> String {
+    match lowest {
+        Some(lowest) => format!("{} lowest (smoothed {})", format_round_trip(lowest), format_round_trip(smoothed)),
+        None => format!("{} smoothed", format_round_trip(smoothed)),
+    }
+}
+
+/// The Resolution row: the session's desktop as the window last received it (`desktop`), which
+/// can change during a session. RDP has no answer to the scale factor the client asks for, so it
+/// is shown only where the server took the client's size (`asked`): a Windows host then applies
+/// the scale factor as well; a server that keeps its own display's size, as ours does, ignores it.
+/// "1280 × 800 at 175%", "2560 × 1600 (the server's size)", or "—" before the first picture.
+pub fn format_resolution(desktop: Option<(u16, u16)>, asked: (u16, u16), scale_percent: Option<u32>) -> String {
+    let Some((width, height)) = desktop else { return "—".to_owned() };
+    match scale_percent {
+        _ if (width, height) != asked => format!("{width} × {height} (the server's size)"),
+        Some(scale) => format!("{width} × {height} at {scale}%"),
+        None => format!("{width} × {height}"),
+    }
 }
 
 /// "850 kbit/s", "12.4 Mbit/s" (decimal units), or "…" while the first second is measured.
@@ -293,11 +341,35 @@ mod tests {
 
     #[test]
     fn round_trip_times_read_naturally() {
-        assert_eq!(format_round_trip(Duration::from_micros(300)), "< 1 ms");
-        assert_eq!(format_round_trip(Duration::ZERO), "< 1 ms");
-        assert_eq!(format_round_trip(Duration::from_millis(1)), "1 ms");
+        // Tenths below 10 ms, where the goal (3 to 5 ms) is judged.
+        assert_eq!(format_round_trip(Duration::from_micros(300)), "0.3 ms");
+        assert_eq!(format_round_trip(Duration::from_micros(40)), "< 0.1 ms");
+        assert_eq!(format_round_trip(Duration::ZERO), "< 0.1 ms");
+        assert_eq!(format_round_trip(Duration::from_millis(1)), "1.0 ms");
+        assert_eq!(format_round_trip(Duration::from_micros(3_160)), "3.2 ms");
+        assert_eq!(format_round_trip(Duration::from_micros(9_940)), "9.9 ms");
+        assert_eq!(format_round_trip(Duration::from_micros(9_960)), "10 ms");
         assert_eq!(format_round_trip(Duration::from_micros(12_400)), "12 ms");
         assert_eq!(format_round_trip(Duration::from_millis(1250)), "1250 ms");
+    }
+
+    #[test]
+    fn the_udp_round_trip_is_the_transports_own_with_its_lowest_sample_and_how_many_there_were() {
+        let ms = |tenths: u64| Some(Duration::from_micros(tenths * 100));
+        let rtt = |smoothed, lowest, samples| Some(UdpRoundTrip { smoothed, lowest, samples });
+        assert_eq!(format_udp_round_trip(None), "—");
+        assert_eq!(format_udp_round_trip(rtt(None, None, 0)), "no sample yet");
+        assert_eq!(format_udp_round_trip(rtt(ms(42), ms(31), 57)), "4.2 ms (lowest 3.1 ms, 57 samples)");
+        // The handshake alone: the smoothed value is that one sample, however old.
+        assert_eq!(format_udp_round_trip(rtt(ms(38), ms(38), 1)), "3.8 ms (1 sample)");
+    }
+
+    #[test]
+    fn the_tcp_round_trip_leads_with_the_lowest_and_names_the_smoothed_one() {
+        let ms = |tenths: u64| Duration::from_micros(tenths * 100);
+        // An idle link: delayed acknowledgements inflate the smoothed estimate.
+        assert_eq!(format_tcp_round_trip(ms(430), Some(ms(31))), "3.1 ms lowest (smoothed 43 ms)");
+        assert_eq!(format_tcp_round_trip(ms(430), None), "43 ms smoothed");
     }
 
     #[test]
@@ -323,6 +395,19 @@ mod tests {
         assert_eq!(format_bytes(999_700), "1.0 MB");
         assert_eq!(format_bytes(34_500_000), "34.5 MB");
         assert_eq!(format_bytes(1_200_000_000), "1.2 GB");
+    }
+
+    #[test]
+    fn the_resolution_is_the_sessions_desktop_with_the_scale_only_where_the_server_took_the_request() {
+        let asked = (1280, 800);
+        // A Windows host gives the session the asked size and applies the scale factor.
+        assert_eq!(format_resolution(Some((1280, 800)), asked, Some(175)), "1280 × 800 at 175%");
+        assert_eq!(format_resolution(Some((1280, 800)), asked, None), "1280 × 800");
+        // A server that keeps its own display's size (ours) ignores the scale factor too.
+        assert_eq!(format_resolution(Some((2560, 1600)), asked, Some(175)), "2560 × 1600 (the server's size)");
+        assert_eq!(format_resolution(Some((2560, 1600)), asked, None), "2560 × 1600 (the server's size)");
+        // No picture yet: nothing is known about the session's desktop.
+        assert_eq!(format_resolution(None, asked, Some(175)), "—");
     }
 
     #[test]

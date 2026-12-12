@@ -119,7 +119,7 @@ logs or the foreground window; "by hand" means the user did it.
 | 3 | Mouse | Pass: move, left click, drag. Right and middle click, double click and wheel not checked separately |
 | 4 | Window size and scaling | Pass by hand: native 1:1 with scrollbars, the window cannot grow past the session, Ctrl+Alt+S switches smart sizing, `--fullscreen` uses the monitor's resolution; no reconnect from any of it |
 | 5 | Full screen toggle; DPI change between monitors | Toggle passes. No second monitor, so the DPI change is not checked |
-| 6 | Clipboard | Pass: text local to remote and remote to local, an image local to remote. Image remote to local and file copy not checked |
+| 6 | Clipboard | Pass: text local to remote and remote to local, an image local to remote. Image remote to local and file copy both ways pass since 2026-12-12 (plan 5 section) |
 | 7 | Audio | Not checked (needs someone listening). The audio channel is on by default |
 | 8 | System keys | Pass by hand in full screen: the Windows key and Alt+Tab act on the VM only. Scripted in a normal window: the Windows key opens the local Start menu |
 | 9 | No stuck Alt after switching away with the mouse | Not checked |
@@ -258,8 +258,8 @@ Still to check by hand (all against `nuck10`, server in its desktop session):
   text sharp after motion, coloured text, the round trip; `--no-gpu-encode` and `--no-h264` for
   comparison. mstsc with H.264. The test `the_captured_screen_is_encoded_from_the_gpu` in a
   desktop session (skipped on 2026-12-12: the laptop's lock screen was in front).
-- The real clipboard: a copy on the laptop while the session window is inactive (see the
-  clipboard section below), a file from the laptop into Explorer and back; `--no-clipboard`.
+- The real clipboard: `--no-clipboard` (copies on the laptop during a session and files both
+  ways pass, scripted; see below).
 - Sound: delay against a video's picture by ear, switching or unplugging the output device while
   it plays; `--no-sound`; the start-up lines.
 - Transport: UDP in use (the info panel's Transport row reads `TCP + UDP`, no "continuing
@@ -295,8 +295,8 @@ and read by scripts (in the `test` session through one-off scheduled tasks), no 
 | Text, `nuck10` to laptop | Pass: `from-nuck10-165018` and others; on the laptop by the time the script saw the setting task finish (polled every 0.5 s) |
 | Image, `nuck10` to laptop | Pass: a 37 x 23 bitmap of ARGB(255, 200, 40, 90) read back on the laptop with the same size and colour |
 | Text and image, laptop to `nuck10`, copied during the session | With the shipped client: not announced, because the session window stayed active (a test shell cannot move the activation; as in mstsc, local copies made while the window is active are not sent). With a diagnostic build that announces anyway (`WinClipboard::set_announce_while_active`, not kept): pass, text (`c-164120`, `d-164120`, `again-from-laptop-164208`) and a 41 x 19 bitmap of ARGB(255, 10, 180, 70) |
-| File, laptop to `nuck10` | Not verified. The client offered the file (`InitiateFileCopy`), the server's paste asked for the file list and got it, but no file contents were asked for and nothing was pasted. The paste was scripted (`Shell.Application`, `InvokeVerb('Paste')` on a folder), which may be the cause; not looked into further |
-| File, `nuck10` to laptop | Fails: the client's clipboard is created on the window's thread before that thread has COM (`Clipboard thread is not a single-threaded apartment; remote files can't be pasted`, a debug line), so the client cannot put remote files on the laptop's clipboard. Applies against Windows' host too. Not fixed here |
+| File, laptop to `nuck10` | Not verified. The client offered the file (`InitiateFileCopy`), the server's paste asked for the file list and got it, but no file contents were asked for and nothing was pasted. The paste was scripted (`Shell.Application`, `InvokeVerb('Paste')` on a folder), which may be the cause; not looked into further. (Later: that was the cause; passes, see below) |
+| File, `nuck10` to laptop | Fails: the client's clipboard is created on the window's thread before that thread has COM (`Clipboard thread is not a single-threaded apartment; remote files can't be pasted`, a debug line), so the client cannot put remote files on the laptop's clipboard. Applies against Windows' host too. Not fixed here. (Fixed later, see below) |
 | Server log | Now says `sharing the clipboard with the session` and `stopped sharing the clipboard` per session (info); a clipboard thread without COM would be a warning |
 
 Automated: `this_machines_clipboard_is_shared_both_ways` (ignored: it uses the machine's
@@ -304,6 +304,35 @@ clipboard, puts its text back at the end) runs the real server-side clipboard ag
 channel: text and an image each way, about 5 s, passed 3 times on the laptop, and fails without the
 fix. A window station of its own (its own clipboard) would avoid touching the user's clipboard;
 creating one was refused ("Access is denied") in the agent's shell, so it was not used.
+
+Files through the clipboard, and the info panel's rows (2026-12-12, evening). Laptop and
+`nuck10` built against the local fork clone (IronRDP `a1deb0e1` plus `c682814d`, `09d7cf6e`,
+`48e4c07f`, `95b6a8e0`, `b75e996c`, `4af131df`) through a temporary `[patch]` section. `nuck10`
+had rebooted with nobody logged on: `test` was logged on through Windows' host (port 3389) with our
+client, that session moved to the console (`tscon` as SYSTEM) and `rmstsc-server-test` started in
+it. Files set on the clipboard with `Set-Clipboard -Path`; pasted in an Explorer window opened by
+the script on the target folder, through that window's own `Paste` verb (the paste runs in
+`explorer.exe`, as a user's does; IronRDP's live tests paste the same way). Each side: `tiny`
+(14 bytes), `big` (6 291 777 bytes from the laptop, 5 242 957 from `nuck10`), a folder with two
+files (12 or 20 bytes and 70 000 or 90 000 bytes) and a non-ASCII name (`Grüße-žčć-日.txt`,
+`Grüße-šđ-日-nuck.txt`); SHA-256 of every file compared.
+
+| Check | Result |
+|---|---|
+| Laptop to Windows' host (3389), copied before connecting | Pass: 5 files, all hashes equal |
+| Windows' host to laptop | Pass: 5 files, all hashes equal; before the paste the laptop's clipboard offered `FileGroupDescriptorW`, `FileContents`, `Preferred DropEffect` (the old client offered none) |
+| Laptop to `nuck10` (our server), copied before connecting | Pass: 5 files, hashes equal, twice (two server builds) |
+| The old scripted paste (`Shell.Application` `Paste` verb inside PowerShell, scheduled task) | 0 files after 30 s: the file list was fetched, the contents never asked for. Explorer's paste right after: pass. So the failure of the afternoon was the test's paste, not the server |
+| `nuck10` to laptop (our server) | Pass: 5 files, hashes equal, three times (two client builds) |
+| Laptop to `nuck10`, copied during the session | Pass: 2 files (92 bytes, 6 291 777 bytes), hashes equal. The client's window was made inactive by an Explorer window the script opened (no keys or clicks) |
+| Text and images (our server, the client of this section, no diagnostic build) | Pass: text `nuck10` to laptop (`clipset.cmd`), text laptop to `nuck10` copied during the session (`from-laptop-181327 Grüsse`; `clipget.cmd` writes ASCII, so `?` for `ü`), an image 43 x 17 ARGB(255, 30, 120, 210) to the laptop, an image 29 x 31 ARGB(255, 220, 90, 15) to `nuck10` copied during the session |
+| File names in the logs | Before the fork fix both logs had `Sanitized potentially dangerous file path from remote original=pair-…\a.txt` (warn) for each file of a copied folder; after it, none in either log. Contents never appeared |
+| Info panel, against Windows' host (`--log-info-panel`) | `Resolution`: `1280 × 800 at 175%`. `Transport`: `TCP + UDP (traffic rows: TCP only)`. `Round trip, UDP`: `14 ms (lowest 3.0 ms, 139 samples)`. `Round trip, TCP`: `2.4 ms lowest (smoothed 18 ms)` |
+| Info panel, against our server | `Resolution`: `2560 × 1600 (the server's size)` (the client asked for 1280 x 800 at 175%). `Round trip, UDP`: `8.2 ms (lowest 3.0 ms, 7 samples)`, later `5.8 ms (lowest 2.0 ms, 41 samples)`. `Round trip, TCP`: `2.1 ms lowest (smoothed 48 ms)`, `3.7 ms lowest (smoothed 73 ms)`: the idle socket's smoothed estimate is inflated by delayed acknowledgements (`ping` was not run alongside) |
+
+Not checked: a change of `nuck10`'s display mode during a session (the Resolution row follows the
+desktop the window receives; no setting was changed on `nuck10`); files with `--no-clipboard`;
+a paste with Ctrl+V by a person (the scripted Explorer paste uses the same verb).
 
 ## Hardware inventory
 
