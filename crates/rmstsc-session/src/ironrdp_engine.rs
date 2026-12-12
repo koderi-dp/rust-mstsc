@@ -31,6 +31,7 @@ use crate::graphics::GraphicsSinkFactory;
 use crate::graphics_adapter::{GraphicsFrame, SinkAdapter};
 use crate::input::SessionInput;
 use crate::link::SharedLink;
+use crate::media::SharedMedia;
 use crate::pointer::{PointerEvent, PointerShape};
 
 /// IronRDP's own cookie-reconnect budget; our supervisor applies the real policy
@@ -310,6 +311,8 @@ pub struct IronRdpEngine {
     framebuffer: SharedFramebuffer,
     /// The current connection's socket, for its statistics.
     link: SharedLink,
+    /// The recent graphics frames and H.264 pictures, kept across reconnects.
+    media: SharedMedia,
     /// With a graphics sink: where the current run hears of the sink's completed frames.
     graphics_frames: Option<GraphicsFrameSlot>,
     /// With `Target::ask_about_certificate`: where the validation callback leaves a certificate it
@@ -411,9 +414,9 @@ impl IronRdpEngine {
         // A decoder is made for each connection; with a sink factory that follows the window's
         // display, its settings are those of the display when the connection starts.
         #[cfg(windows)]
-        {
+        let decoder = {
             use ironrdp_client::h264::H264DecoderFactory;
-            let decoder = match target.graphics.clone().filter(GraphicsSinkFactory::follows_display) {
+            Some(match target.graphics.clone().filter(GraphicsSinkFactory::follows_display) {
                 None => H264DecoderFactory::media_foundation_with(media_foundation_options(target)),
                 Some(graphics) => {
                     let decode = target.decode;
@@ -421,9 +424,14 @@ impl IronRdpEngine {
                         H264DecoderFactory::media_foundation_with(decoder_options(decode, Some(&graphics))).create()
                     })
                 }
-            };
-            builder = builder.with_h264_decoder(Some(decoder));
-        }
+            })
+        };
+        // Elsewhere IronRDP's default decoder, as the builder has it.
+        #[cfg(not(windows))]
+        let decoder = ironrdp_client::h264::H264DecoderFactory::platform_default();
+        // Every decoder is timed for the connection-info panel; it decodes as it would unwrapped.
+        let media = SharedMedia::default();
+        builder = builder.with_h264_decoder(decoder.map(|d| crate::media::timed_factory(d, media.clone())));
         if let Some(domain) = &target.domain {
             builder = builder.with_domain(domain.clone());
         }
@@ -431,8 +439,9 @@ impl IronRdpEngine {
         if let Some(sinks) = target.graphics.clone() {
             let slot = GraphicsFrameSlot::default();
             let frames = slot.clone();
+            let media = media.clone();
             let handlers = ironrdp_client::config::GraphicsHandlerFactory::new(move || {
-                Box::new(SinkAdapter::new(sinks.create(), frames.sender()))
+                Box::new(SinkAdapter::new(sinks.create(), frames.sender()).with_media(media.clone()))
             });
             builder = builder.with_graphics_handler(Some(handlers));
             graphics_frames = Some(slot);
@@ -458,6 +467,7 @@ impl IronRdpEngine {
             silence_timeout: target.silence_timeout,
             framebuffer: SharedFramebuffer::new(),
             link,
+            media,
             graphics_frames,
             rejected,
         })
@@ -473,6 +483,12 @@ impl IronRdpEngine {
     /// handing the engine to the supervisor.
     pub fn link(&self) -> SharedLink {
         self.link.clone()
+    }
+
+    /// The recent graphics frames and H.264 pictures of every engine run, for the window's
+    /// connection-info panel.
+    pub fn media(&self) -> SharedMedia {
+        self.media.clone()
     }
 }
 

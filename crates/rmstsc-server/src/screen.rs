@@ -506,7 +506,7 @@ fn capture_loop(
                 continue;
             }
             let now = Instant::now();
-            if let Some(due) = stream.next_sharp() {
+            if let Some(due) = stream.next_sharp(now) {
                 if due <= now && !full_frame {
                     if let Err(error) = stream.send_sharp(now) {
                         debug!(%error, "the sharp pass failed; the whole picture follows");
@@ -583,7 +583,7 @@ fn capture_loop(
                     match capture.copy_to_memory(&rects) {
                         Ok(data) => {
                             stream.write(&rects, data);
-                            match stream.send_motion(&rects, whole) {
+                            match stream.send_changes(&rects, whole) {
                                 Ok(()) => sent_any = true,
                                 Err(error) => {
                                     debug!(%error, "an H.264 frame was not sent; the whole picture follows");

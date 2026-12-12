@@ -700,6 +700,142 @@ async fn a_full_acknowledgement_window_stops_submissions_until_acknowledgements_
     .await;
 }
 
+/// A still desktop (the pattern's, its bar parked) with a text cursor that blinks every
+/// [`BLINK`]: the case measured on a real host, where every blink cost two key frames.
+struct BlinkScreen {
+    blinks: Arc<AtomicU64>,
+}
+
+const BLINK: Duration = Duration::from_millis(400);
+const BLINK_CURSOR: Rect = Rect { x: 400, y: 300, width: 2, height: 20 };
+const PARKED_BAR: u16 = 700;
+
+impl ScreenAccess for BlinkScreen {
+    fn primary_output(&self) -> Result<OutputInfo, CaptureError> {
+        Ok(fake_output())
+    }
+
+    fn open(&self) -> Result<Box<dyn ScreenSource>, CaptureError> {
+        Ok(Box::new(BlinkSource { blinks: self.blinks.clone(), next_at: None, on: false }))
+    }
+
+    fn display_state(&self) -> Option<DisplayState> {
+        Some(DisplayState::On)
+    }
+
+    fn wake_display(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn keep_display_on(&self) -> std::io::Result<Box<dyn std::any::Any>> {
+        Ok(Box::new(()))
+    }
+}
+
+struct BlinkSource {
+    blinks: Arc<AtomicU64>,
+    /// When the cursor next changes; `None` before the first picture.
+    next_at: Option<Instant>,
+    on: bool,
+}
+
+impl ScreenSource for BlinkSource {
+    fn output(&self) -> OutputInfo {
+        fake_output()
+    }
+
+    fn next_event(&mut self, timeout: Duration) -> Result<SourceEvent, CaptureError> {
+        let Some(next_at) = self.next_at else {
+            self.next_at = Some(Instant::now() + BLINK);
+            let whole = Rect::new(0, 0, u32::from(WIDTH), u32::from(HEIGHT));
+            return Ok(SourceEvent::Frame(FrameInfo { desktop_updated: true, dirty: vec![whole], ..FrameInfo::default() }));
+        };
+        let now = Instant::now();
+        if now < next_at {
+            std::thread::sleep((next_at - now).min(timeout));
+            if Instant::now() < next_at {
+                return Ok(SourceEvent::NoChange);
+            }
+        }
+        self.on = !self.on;
+        self.next_at = Some(next_at + BLINK);
+        self.blinks.fetch_add(1, Ordering::SeqCst);
+        Ok(SourceEvent::Frame(FrameInfo { desktop_updated: true, dirty: vec![BLINK_CURSOR], ..FrameInfo::default() }))
+    }
+
+    fn has_image(&self) -> bool {
+        self.next_at.is_some()
+    }
+
+    fn copy_to_memory(&mut self, rects: &[Rect]) -> Result<Vec<Vec<u8>>, CaptureError> {
+        let cursor = |x: u32, y: u32| {
+            self.on && (BLINK_CURSOR.x..BLINK_CURSOR.right()).contains(&x) && (BLINK_CURSOR.y..BLINK_CURSOR.bottom()).contains(&y)
+        };
+        Ok(rects
+            .iter()
+            .map(|r| r.clip(u32::from(WIDTH), u32::from(HEIGHT)))
+            .map(|r| {
+                (r.y..r.bottom())
+                    .flat_map(|y| (r.x..r.right()).map(move |x| (x, y)))
+                    .flat_map(|(x, y)| {
+                        let pixel = if cursor(x, y) {
+                            0
+                        } else {
+                            pattern::screen_pixel(PARKED_BAR, u16::try_from(x).unwrap(), u16::try_from(y).unwrap())
+                        };
+                        let [_, r, g, b] = pixel.to_be_bytes();
+                        [b, g, r, 0xFF]
+                    })
+                    .collect()
+            })
+            .collect())
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn a_blinking_cursor_on_a_still_desktop_costs_small_sharp_frames_and_no_key_frames() {
+    limit(async {
+        let blinks = Arc::new(AtomicU64::new(0));
+        let injected = InjectedScreen(Arc::new(BlinkScreen { blinks: blinks.clone() }));
+        let server = spawn_server(move |c| {
+            c.display = DisplaySource::Injected(injected);
+            c.inject_input = false;
+        })
+        .await;
+        let mut c = start_client(&h264_target(server.addr, &server), Limits::default());
+        wait_for(&mut c.rx, |e| matches!(e, SessionEvent::Connected)).await;
+        let stats = server.stats.clone();
+        eventually("the first picture", || ServerStats::get(&stats.h264_frames) >= 1).await;
+        let (first_keys, first_frames, first_bytes) =
+            (ServerStats::get(&stats.h264_key_frames), ServerStats::get(&stats.h264_frames), ServerStats::get(&stats.h264_bytes));
+        let blinks_before = blinks.load(Ordering::SeqCst);
+
+        // About 4 s of blinking: 10 blinks.
+        eventually("10 blinks", || blinks.load(Ordering::SeqCst) >= blinks_before + 10).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let keys = ServerStats::get(&stats.h264_key_frames) - first_keys;
+        let frames = ServerStats::get(&stats.h264_frames) - first_frames;
+        let sharp = ServerStats::get(&stats.h264_sharp_frames);
+        let bytes = ServerStats::get(&stats.h264_bytes) - first_bytes;
+        println!(
+            "first picture: {first_frames} frames, {first_keys} key frames, {first_bytes} bytes; \
+             then {frames} frames for {} blinks, {keys} key frames, {bytes} bytes; {sharp} sharp in all",
+            blinks.load(Ordering::SeqCst) - blinks_before
+        );
+        assert_eq!(first_keys, 1, "the first picture is one key frame");
+        assert_eq!(keys, 0, "a blink is no key frame");
+        assert!((10..=12).contains(&frames), "one frame per blink: {frames}");
+        assert_eq!(sharp, first_frames + frames, "every frame sharp: no motion step, no sharp pass after it");
+        // Measured 2026-12-12: 675 bytes for 10 blinks. With a key frame per change of step it was
+        // 34 KB for 10 blinks (18 key frames), at this size and with this flat picture.
+        assert!(bytes <= frames * 512, "a blink costs a small frame: {bytes} bytes in {frames} frames");
+        c.close.cancel();
+        assert_eq!(c.task.await.unwrap(), StopReason::UserClosed);
+    })
+    .await;
+}
+
 /// A client that does not ask for H.264 (`--no-h264`) gets bitmaps from a server that offers it,
 /// even where the client has an H.264 decoder.
 #[tokio::test]

@@ -16,6 +16,7 @@ mod display;
 mod gpu;
 mod icon;
 mod icons;
+mod media_rows;
 mod path;
 mod remember;
 mod remote_keys;

@@ -9,8 +9,29 @@
 //! coarse tiles are due for the sharp pass, after which they are sharp until the next change. So a
 //! video playing in one corner does not keep text elsewhere blurred: stillness is per tile.
 //!
+//! **Small changes stay sharp** ([`Policy`], 2026-12-12). With OpenH264 each change of step is a
+//! key frame of the whole picture, so a blinking text cursor on a still desktop cost a motion key
+//! frame on every blink and a sharp one 300 ms later, forever (measured on a 2560 x 1600 host: 451
+//! key frames in 486, 280 KiB/s for an idle desktop). Now only *real motion* enters the motion
+//! step: [`MOTION_SHARE`] of the desktop's 16-pixel blocks changed within [`STILL_AFTER`], with no
+//! single frame counting for more than half of that, so one large change (a window opening, a
+//! switch of application) is sent sharp too. Every other change is sent at once at the step the
+//! stream is in, as an ordinary frame: sharp on a still, sharp picture. Leaving the motion step
+//! (the sharp pass, a key frame) waits until the changes have calmed down to [`CALM_SHARE`] of the
+//! desktop, but not longer than [`MAX_HOLD`] after an area became due; the gap between the two
+//! shares keeps the stream from flipping between steps around one threshold.
+//!
+//! Measured on the Snapdragon laptop (release, OpenH264 without assembly, 2560 x 1600 of its own
+//! screen; `h264::tests::small_change_cost`): an ordinary sharp frame costs about 31 ms and 1.7 KB
+//! for a 2 x 20 cursor, 32 ms and 2.8 KB for a 200 x 40 clock, 60 to 77 ms and 18 to 27 KB for a
+//! 400 x 300 tooltip, 96 ms and 63 KB for a quarter of the screen, against 66 ms and 195 KB for a
+//! motion key frame plus 67 ms and 320 KB for the sharp one after it. A motion frame of the same
+//! area is about half the bytes of a sharp one and not faster, so a change is worth the two key
+//! frames only when it goes on: as when scrolling, dragging a window or playing a video.
+//!
 //! This module only decides; it holds no pixels and sends nothing.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use rmstsc_platform::capture::Rect;
@@ -134,6 +155,28 @@ impl Refiner {
         self.coarse_since.iter().flatten().min().map(|t| *t + STILL_AFTER)
     }
 
+    /// `rects` were sent at sharp quality: the tiles they cover entirely are sharp. A tile they
+    /// cover in part keeps its state (the rest of it is as coarse as it was).
+    pub fn sent_sharp(&mut self, rects: &[Rect]) {
+        for rect in rects {
+            let rect = rect.clip(self.width, self.height);
+            if rect.is_empty() {
+                continue;
+            }
+            for row in rect.y.div_ceil(TILE)..rect.bottom().div_ceil(TILE) {
+                for column in rect.x.div_ceil(TILE)..rect.right().div_ceil(TILE) {
+                    let (right, bottom) = (((column + 1) * TILE).min(self.width), ((row + 1) * TILE).min(self.height));
+                    if right <= rect.right()
+                        && bottom <= rect.bottom()
+                        && let Some(tile) = self.tile_mut(column, row)
+                    {
+                        *tile = None;
+                    }
+                }
+            }
+        }
+    }
+
     fn tile_mut(&mut self, column: u32, row: u32) -> Option<&mut Option<Instant>> {
         if column >= self.columns {
             return None;
@@ -145,6 +188,149 @@ impl Refiner {
 
 fn tile_edge(column: usize) -> u32 {
     u32::try_from(column).unwrap_or(u32::MAX / TILE) * TILE
+}
+
+/// Side of the blocks changes are counted in: an H.264 macroblock.
+pub const BLOCK: u32 = 16;
+/// Changes count as motion once this share of the desktop's blocks (1 in 4) changed within
+/// [`STILL_AFTER`]. A frame counts for at most half of it.
+pub const MOTION_SHARE: u64 = 4;
+/// In the motion step, the sharp pass waits until less than this share of the desktop's blocks (1
+/// in 16) changed within [`STILL_AFTER`].
+pub const CALM_SHARE: u64 = 16;
+/// The sharp pass waits for calm at most this long after an area became due, so that a video in
+/// one corner does not keep text elsewhere blurred.
+pub const MAX_HOLD: Duration = Duration::from_secs(1);
+
+/// The step of each frame and when the sharp pass runs. Pure: it is told what was sent, and when.
+#[derive(Debug)]
+pub struct Policy {
+    tiles: Refiner,
+    width: u32,
+    height: u32,
+    motion_blocks: u64,
+    calm_blocks: u64,
+    /// The step of the last frame sent; `None` before the first.
+    step: Option<Quality>,
+    /// Blocks changed per frame (at most half of `motion_blocks` each), oldest first.
+    recent: VecDeque<(Instant, u64)>,
+}
+
+impl Policy {
+    /// For a desktop of `width` x `height` pixels, nothing sent yet.
+    pub fn new(width: u32, height: u32) -> Self {
+        let blocks = u64::from(width.div_ceil(BLOCK)) * u64::from(height.div_ceil(BLOCK));
+        Self {
+            tiles: Refiner::new(width, height),
+            width,
+            height,
+            motion_blocks: (blocks / MOTION_SHARE).max(2),
+            calm_blocks: (blocks / CALM_SHARE).max(1),
+            step: None,
+            recent: VecDeque::new(),
+        }
+    }
+
+    /// The step of the last frame sent.
+    pub fn step(&self) -> Option<Quality> {
+        self.step
+    }
+
+    /// The step for a frame carrying `rects`, which changed at `now`. `key`: the frame is a key
+    /// frame anyway (the whole picture again, for a new surface or a redraw); its rectangles are
+    /// then not a change on the screen and are not counted.
+    ///
+    /// Motion while the changes are real motion (see the module's notes) or while the stream is in
+    /// the motion step (it stays there, without a key frame, until the sharp pass); sharp otherwise.
+    /// A key frame is sharp unless the screen is moving: it costs a key frame either way, and a
+    /// sharp one needs no sharp pass after it.
+    pub fn frame(&mut self, rects: &[Rect], key: bool, now: Instant) -> Quality {
+        self.forget(now);
+        if !key {
+            let blocks = rects.iter().map(|r| blocks(r.clip(self.width, self.height))).sum::<u64>();
+            self.recent.push_back((now, blocks.min(self.motion_blocks / 2)));
+        }
+        let moving = self.moving(now);
+        if moving || (!key && self.step == Some(Quality::Motion)) { Quality::Motion } else { Quality::Sharp }
+    }
+
+    /// A frame with `rects` as its regions was sent at `quality` at `now`.
+    pub fn sent(&mut self, rects: &[Rect], quality: Quality, now: Instant) {
+        self.step = Some(quality);
+        match quality {
+            Quality::Motion => self.tiles.sent_coarse(rects, now),
+            Quality::Sharp => self.tiles.sent_sharp(rects),
+        }
+    }
+
+    /// When the sharp pass may run, if any area is coarse. In the sharp step that is as soon as an
+    /// area is due (the pass is then an ordinary frame); in the motion step it is also once the
+    /// changes have calmed down, or [`MAX_HOLD`] after the area became due.
+    pub fn sharp_at(&self, now: Instant) -> Option<Instant> {
+        let due = self.tiles.next_due()?;
+        if self.step == Some(Quality::Sharp) {
+            return Some(due);
+        }
+        Some(due.max(self.calm_at(now)).min(due + MAX_HOLD))
+    }
+
+    /// The areas for the sharp pass at `now` (see [`Refiner::take_still`]). Send them with
+    /// [`Policy::sharp_sent`], or give them back with [`Policy::sharp_failed`].
+    pub fn take_sharp(&mut self, now: Instant) -> Vec<Rect> {
+        self.tiles.take_still(now)
+    }
+
+    /// The sharp pass was sent.
+    pub fn sharp_sent(&mut self) {
+        self.step = Some(Quality::Sharp);
+    }
+
+    /// The sharp pass of `rects` could not be sent: they are coarse again, due after a new wait.
+    pub fn sharp_failed(&mut self, rects: &[Rect], now: Instant) {
+        self.tiles.sent_coarse(rects, now);
+    }
+
+    fn forget(&mut self, now: Instant) {
+        while self.recent.front().is_some_and(|(at, _)| now.saturating_duration_since(*at) >= STILL_AFTER) {
+            self.recent.pop_front();
+        }
+    }
+
+    /// The frames within [`STILL_AFTER`] of `now`.
+    fn alive(&self, now: Instant) -> impl Iterator<Item = &(Instant, u64)> {
+        self.recent.iter().filter(move |(at, _)| now.saturating_duration_since(*at) < STILL_AFTER)
+    }
+
+    /// Real motion: many blocks changed lately, or, once in the motion step, not yet few.
+    fn moving(&self, now: Instant) -> bool {
+        let changed: u64 = self.alive(now).map(|(_, b)| b).sum();
+        changed >= self.motion_blocks || (self.step == Some(Quality::Motion) && changed >= self.calm_blocks)
+    }
+
+    /// When fewer than the calm share of blocks will have changed within [`STILL_AFTER`], if
+    /// nothing more changes: `now` if that is already so.
+    fn calm_at(&self, now: Instant) -> Instant {
+        let mut changed: u64 = self.alive(now).map(|(_, b)| b).sum();
+        let mut at = now;
+        for (when, b) in self.alive(now) {
+            if changed < self.calm_blocks {
+                break;
+            }
+            changed -= b;
+            at = *when + STILL_AFTER;
+        }
+        at
+    }
+}
+
+/// The 16-pixel blocks `rect` touches.
+fn blocks(rect: Rect) -> u64 {
+    if rect.is_empty() {
+        return 0;
+    }
+    let columns = rect.right().div_ceil(BLOCK) - rect.x / BLOCK;
+    let rows = rect.bottom().div_ceil(BLOCK) - rect.y / BLOCK;
+    u64::from(columns) * u64::from(rows)
 }
 
 #[cfg(test)]
@@ -241,5 +427,209 @@ mod tests {
             .collect();
         refiner.sent_coarse(&rects, start);
         assert_eq!(refiner.take_still(start + STILL_AFTER), vec![Rect::new(0, 0, 2560, 1600)]);
+    }
+
+    #[test]
+    fn a_sharp_frame_makes_only_the_tiles_it_covers_entirely_sharp() {
+        let mut refiner = Refiner::new(640, 480);
+        let start = Instant::now();
+        refiner.sent_coarse(&[Rect::new(0, 0, 640, 480)], start);
+        // Covers tile (1, 0) entirely and (0, 0) and (2, 0) in part.
+        refiner.sent_sharp(&[Rect::new(32, 0, 140, 64)]);
+        let mut due = refiner.take_still(start + STILL_AFTER);
+        due.sort_by_key(|r| (r.y, r.x));
+        assert_eq!(due[..2], [Rect::new(0, 0, 64, 64), Rect::new(128, 0, 512, 64)], "{due:?}");
+    }
+
+    /// What the stream would do: each frame at the policy's step, and the sharp pass when due.
+    /// Counts the frames that change step (each a key frame with OpenH264).
+    struct Stream {
+        policy: Policy,
+        frames: Vec<Quality>,
+        passes: Vec<Instant>,
+        step_changes: usize,
+    }
+
+    impl Stream {
+        fn new(width: u32, height: u32, start: Instant) -> Self {
+            let mut stream = Self { policy: Policy::new(width, height), frames: Vec::new(), passes: Vec::new(), step_changes: 0 };
+            // The first frame: the whole picture, a key frame anyway.
+            let whole = [Rect::new(0, 0, width, height)];
+            let quality = stream.policy.frame(&whole, true, start);
+            assert_eq!(quality, Quality::Sharp, "a still desktop starts sharp");
+            stream.policy.sent(&whole, quality, start);
+            stream
+        }
+
+        fn change(&mut self, rects: &[Rect], now: Instant) -> Quality {
+            self.pass_if_due(now);
+            let before = self.policy.step();
+            let quality = self.policy.frame(rects, false, now);
+            self.policy.sent(rects, quality, now);
+            self.step_changes += usize::from(before != Some(quality));
+            self.frames.push(quality);
+            quality
+        }
+
+        fn pass_if_due(&mut self, now: Instant) {
+            while let Some(at) = self.policy.sharp_at(now).filter(|at| *at <= now) {
+                let before = self.policy.step();
+                assert!(!self.policy.take_sharp(at).is_empty(), "a pass that is due has areas");
+                self.policy.sharp_sent();
+                self.step_changes += usize::from(before != Some(Quality::Sharp));
+                self.passes.push(at);
+            }
+        }
+    }
+
+    const CURSOR: Rect = Rect { x: 1000, y: 650, width: 2, height: 20 };
+    const FRAME: Duration = Duration::from_millis(33);
+
+    #[test]
+    fn a_blinking_cursor_on_a_still_sharp_picture_stays_sharp_without_a_key_frame() {
+        let start = Instant::now();
+        let mut stream = Stream::new(2560, 1600, start);
+        // Windows blinks the cursor every 530 ms; a minute of it.
+        for blink in 1..=113u32 {
+            assert_eq!(stream.change(&[CURSOR], start + Duration::from_millis(530) * blink), Quality::Sharp);
+        }
+        assert_eq!(stream.step_changes, 0, "no change of step: no key frame");
+        assert!(stream.passes.is_empty(), "nothing to sharpen: it was sent sharp");
+        assert_eq!(stream.policy.sharp_at(start + Duration::from_secs(60)), None);
+    }
+
+    #[test]
+    fn typing_a_spinner_a_clock_and_a_tooltip_stay_sharp() {
+        let start = Instant::now();
+        let mut stream = Stream::new(2560, 1600, start);
+        let mut now = start;
+        // Typing: a 10 x 16 character every 100 ms along a line, for 5 s.
+        for i in 0..50 {
+            now += Duration::from_millis(100);
+            stream.change(&[Rect::new(100 + i * 10, 300, 10, 16)], now);
+        }
+        // A 32 x 32 spinner at 30 frames a second for 5 s, with a clock ticking each second.
+        for i in 0..150u32 {
+            now += FRAME;
+            let mut rects = vec![Rect::new(1200, 800, 32, 32)];
+            if i % 30 == 0 {
+                rects.push(Rect::new(2300, 1550, 200, 40));
+            }
+            stream.change(&rects, now);
+        }
+        // A 400 x 300 tooltip fading in over 4 frames.
+        for _ in 0..4 {
+            now += FRAME;
+            stream.change(&[Rect::new(800, 500, 400, 300)], now);
+        }
+        assert!(stream.frames.iter().all(|q| *q == Quality::Sharp));
+        assert_eq!(stream.step_changes, 0);
+    }
+
+    #[test]
+    fn one_large_change_is_sent_sharp_but_sustained_large_changes_go_to_motion_and_sharpen_after_they_stop() {
+        let start = Instant::now();
+        let mut stream = Stream::new(2560, 1600, start);
+        let whole = [Rect::new(0, 0, 2560, 1600)];
+        // One frame of the whole screen (switching application): sharp, no key frame.
+        let mut now = start + Duration::from_secs(1);
+        assert_eq!(stream.change(&whole, now), Quality::Sharp);
+        // Scrolling for 2 s: motion from the second frame on, and no sharp pass meanwhile.
+        now += Duration::from_secs(1);
+        for _ in 0..60 {
+            now += FRAME;
+            stream.change(&whole, now);
+        }
+        assert_eq!(stream.frames[1], Quality::Sharp, "one frame is not yet motion");
+        assert!(stream.frames[2..].iter().all(|q| *q == Quality::Motion), "{:?}", stream.frames);
+        assert_eq!(stream.step_changes, 1);
+        assert!(stream.passes.is_empty());
+        // It stops: the sharp pass 300 ms after the last change, then nothing more.
+        let stopped = now;
+        assert_eq!(stream.policy.sharp_at(stopped + FRAME), Some(stopped + STILL_AFTER));
+        stream.pass_if_due(stopped + STILL_AFTER - LATER);
+        assert!(stream.passes.is_empty());
+        stream.pass_if_due(stopped + STILL_AFTER);
+        assert_eq!(stream.passes, vec![stopped + STILL_AFTER]);
+        assert_eq!(stream.policy.step(), Some(Quality::Sharp));
+        assert_eq!(stream.step_changes, 2, "into motion once and out once");
+        assert_eq!(stream.policy.sharp_at(stopped + Duration::from_secs(10)), None);
+    }
+
+    #[test]
+    fn a_blink_right_after_motion_neither_changes_step_nor_holds_back_the_sharp_pass() {
+        let start = Instant::now();
+        let mut stream = Stream::new(2560, 1600, start);
+        let mut now = start;
+        for _ in 0..30 {
+            now += FRAME;
+            stream.change(&[Rect::new(0, 0, 2560, 1600)], now);
+        }
+        assert_eq!(stream.policy.step(), Some(Quality::Motion));
+        let stopped = now;
+        let changes = stream.step_changes;
+        // The cursor blinks 100 ms after the scroll stopped: sent in the step the stream is in.
+        assert_eq!(stream.change(&[CURSOR], stopped + Duration::from_millis(100)), Quality::Motion);
+        assert_eq!(stream.step_changes, changes, "the blink is no change of step");
+        // The rest is sharpened when it would have been without the blink.
+        assert_eq!(stream.policy.sharp_at(stopped + Duration::from_millis(100)), Some(stopped + STILL_AFTER));
+        let rest = stream.policy.take_sharp(stopped + STILL_AFTER);
+        stream.policy.sharp_sent();
+        let cursor_tile = Rect::new(960, 640, 64, 64);
+        let overlaps = |r: &Rect| r.x < cursor_tile.right() && cursor_tile.x < r.right() && r.y < cursor_tile.bottom() && cursor_tile.y < r.bottom();
+        assert!(!rest.iter().any(overlaps), "the blink's tile is not yet due: {rest:?}");
+        assert_eq!(rest.iter().map(|r| u64::from(r.width) * u64::from(r.height)).sum::<u64>(), 2560 * 1600 - 64 * 64);
+        // The blink's own tile follows in the sharp step: an ordinary frame, when it is due.
+        assert_eq!(stream.policy.sharp_at(stopped + STILL_AFTER), Some(stopped + Duration::from_millis(100) + STILL_AFTER));
+        assert_eq!(stream.policy.take_sharp(stopped + Duration::from_millis(100) + STILL_AFTER), vec![cursor_tile]);
+        // Blinks from then on are sharp.
+        assert_eq!(stream.change(&[CURSOR], stopped + Duration::from_millis(630)), Quality::Sharp);
+    }
+
+    #[test]
+    fn changes_around_the_threshold_do_not_flip_the_step() {
+        let start = Instant::now();
+        let mut stream = Stream::new(2560, 1600, start);
+        // A 320 x 352 video (440 blocks) at an uneven rate: 9 or 10 frames in 300 ms, so the
+        // blocks changed within 300 ms go from 3960 to 4400, around the 4000 that mean motion.
+        let video = [Rect::new(640, 320, 320, 352)];
+        let mut now = start;
+        for i in 0..150 {
+            now += Duration::from_millis(if i % 2 == 0 { 25 } else { 40 });
+            stream.change(&video, now);
+        }
+        assert_eq!(stream.step_changes, 1, "into motion once, and it stays: {:?}", stream.frames);
+        assert_eq!(stream.policy.step(), Some(Quality::Motion));
+        // The same video at a lower rate stays below the threshold: sharp throughout.
+        let mut stream = Stream::new(2560, 1600, start);
+        let mut now = start;
+        for _ in 0..150 {
+            now += Duration::from_millis(40);
+            stream.change(&video, now);
+        }
+        assert_eq!(stream.step_changes, 0, "{:?}", stream.frames);
+    }
+
+    #[test]
+    fn in_the_motion_step_the_sharp_pass_waits_for_calm_but_not_longer_than_the_hold() {
+        let start = Instant::now();
+        let mut stream = Stream::new(2560, 1600, start);
+        // A 800 x 600 window dragged to the right for 3 s: what it leaves behind is still.
+        let mut now = start;
+        let mut passes_while_dragging = 0;
+        for i in 0..90u32 {
+            now += FRAME;
+            stream.change(&[Rect::new(i * 16, 400, 816, 600)], now);
+            if i == 89 {
+                passes_while_dragging = stream.passes.len();
+            }
+        }
+        assert!(stream.frames[3..].iter().all(|q| *q == Quality::Motion));
+        // Areas became due from about 300 ms in; at most one pass per hold, not one per frame.
+        assert!((1..=3).contains(&passes_while_dragging), "{:?}", stream.passes);
+        for pair in stream.passes.windows(2) {
+            assert!(pair[1] - pair[0] >= MAX_HOLD, "{:?}", stream.passes);
+        }
+        assert!(stream.step_changes <= 1 + 2 * passes_while_dragging, "{} changes of step", stream.step_changes);
     }
 }

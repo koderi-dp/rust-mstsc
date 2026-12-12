@@ -21,6 +21,7 @@ use ironrdp_client::config::{
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::graphics::{Avc444Variant, Avc444View, Color, GpuPicture, GraphicsSink, Picture, Point, Quality, Rect, Region, YuvPicture};
+use crate::media::{Codec, CodecSet, FrameRecord, SharedMedia};
 use crate::quant_stats::{QuantStats, RectQuant};
 
 /// One graphics frame the sink completed, for the session's frame notifications and statistics.
@@ -33,6 +34,23 @@ pub(crate) struct GraphicsFrame {
     pub gpu_pictures: u32,
     /// H.264 pictures the sink got as planes in memory in this frame.
     pub plane_pictures: u32,
+    /// The codecs the frame's commands used, whether or not the sink could take their pictures.
+    pub codecs: CodecSet,
+}
+
+/// The codec of a `WireToSurface1` command or bitmap update.
+fn codec(id: ironrdp_client::config::Codec1Type) -> Codec {
+    use ironrdp_client::config::Codec1Type;
+    match id {
+        Codec1Type::Uncompressed => Codec::Uncompressed,
+        Codec1Type::RemoteFx => Codec::RemoteFx,
+        Codec1Type::ClearCodec => Codec::ClearCodec,
+        Codec1Type::Planar => Codec::Planar,
+        Codec1Type::Avc420 => Codec::Avc420,
+        Codec1Type::Alpha => Codec::Alpha,
+        Codec1Type::Avc444 => Codec::Avc444,
+        Codec1Type::Avc444v2 => Codec::Avc444v2,
+    }
 }
 
 /// A decoder's GPU picture as plain data, or `None` for a kind of picture this session does not
@@ -168,11 +186,27 @@ pub(crate) struct SinkAdapter {
     warned_opaque: bool,
     /// The H.264 pictures' quantization and quality values, collected only while they are logged.
     quant: QuantStats,
+    /// Where completed frames are recorded for the connection-info panel.
+    media: Option<SharedMedia>,
 }
 
 impl SinkAdapter {
     pub(crate) fn new(sink: Box<dyn GraphicsSink>, frames: Option<UnboundedSender<GraphicsFrame>>) -> Self {
-        Self { sink, frames, surfaces: std::collections::BTreeMap::new(), frame: GraphicsFrame::default(), warned_opaque: false, quant: QuantStats::default() }
+        Self {
+            sink,
+            frames,
+            surfaces: std::collections::BTreeMap::new(),
+            frame: GraphicsFrame::default(),
+            warned_opaque: false,
+            quant: QuantStats::default(),
+            media: None,
+        }
+    }
+
+    /// Also records each completed frame in `media`.
+    pub(crate) fn with_media(mut self, media: SharedMedia) -> Self {
+        self.media = Some(media);
+        self
     }
 
     /// Calls the sink and adds the time it took to the frame's composition time.
@@ -302,10 +336,13 @@ impl GraphicsPipelineHandler for SinkAdapter {
     }
 
     fn on_bitmap_updated(&mut self, update: &BitmapUpdate) {
+        // RemoteFX Progressive tiles come as uncompressed updates; see `on_frame_complete`.
+        self.frame.codecs.insert(codec(update.codec_id));
         self.upload(update.surface_id, rect(&update.destination_rectangle), &update.data);
     }
 
     fn on_alpha_updated(&mut self, update: &AlphaUpdate) {
+        self.frame.codecs.insert(Codec::Alpha);
         let dest = rect(&update.destination_rectangle);
         self.timed(|sink| sink.write_alpha(update.surface_id, dest, &update.data));
     }
@@ -337,6 +374,7 @@ impl GraphicsPipelineHandler for SinkAdapter {
     }
 
     fn on_avc420_picture(&mut self, update: &Avc420Update<'_>) {
+        self.frame.codecs.insert(Codec::Avc420);
         let surface = update.surface_id;
         let view = &update.view;
         if QuantStats::enabled() {
@@ -374,6 +412,10 @@ impl GraphicsPipelineHandler for SinkAdapter {
                 return;
             }
         };
+        self.frame.codecs.insert(match variant {
+            Avc444Variant::V1 => Codec::Avc444,
+            Avc444Variant::V2 => Codec::Avc444v2,
+        });
         // Both views must be YUV pictures, planes or on the GPU: the merge works on the planes.
         let (main, aux) = match (view_picture(update.main.as_ref()), view_picture(update.auxiliary.as_ref())) {
             (Ok(main), Ok(aux)) => (main, aux),
@@ -397,7 +439,20 @@ impl GraphicsPipelineHandler for SinkAdapter {
 
     fn on_frame_complete(&mut self, _frame_id: u32) {
         self.timed(|sink| sink.end_frame());
-        let frame = std::mem::take(&mut self.frame);
+        let mut frame = std::mem::take(&mut self.frame);
+        // Progressive tiles arrive as uncompressed bitmap updates: a frame with Progressive counts
+        // its uncompressed updates as Progressive (a real uncompressed update beside it is not told).
+        if frame.codecs.contains(Codec::Progressive) {
+            frame.codecs.remove(Codec::Uncompressed);
+        }
+        if let Some(media) = &self.media {
+            media.frame_done(FrameRecord {
+                codecs: frame.codecs,
+                gpu_pictures: frame.gpu_pictures,
+                plane_pictures: frame.plane_pictures,
+                ..FrameRecord::default()
+            });
+        }
         if QuantStats::enabled() {
             self.quant.end_frame_and_log(Instant::now());
         }
@@ -412,7 +467,14 @@ impl GraphicsPipelineHandler for SinkAdapter {
         self.timed(|sink| sink.restart());
     }
 
+    fn on_wire_to_surface2(&mut self, _pdu: &ironrdp_client::config::WireToSurface2Pdu) {
+        self.frame.codecs.insert(Codec::Progressive);
+    }
+
     fn on_unhandled_pdu(&mut self, pdu: &GfxPdu) {
+        if let GfxPdu::WireToSurface1(wire) = pdu {
+            self.frame.codecs.insert(codec(wire.codec_id));
+        }
         tracing::debug!(pdu = pdu_name(pdu), "graphics command not composed");
     }
 }
@@ -1010,6 +1072,60 @@ mod tests {
         assert_eq!((first.gpu_pictures, first.plane_pictures), (0, 3));
         let second = rx.try_recv().unwrap();
         assert_eq!((second.gpu_pictures, second.plane_pictures), (0, 0), "counts start over each frame");
+    }
+
+    #[test]
+    fn each_frame_is_recorded_with_its_codecs_pictures_and_decoded_bytes() {
+        let media = SharedMedia::default();
+        let decoder = crate::media::TimedDecoder::new(Box::new(YuvDecoder), media.clone());
+        let adapter = SinkAdapter::new(Box::new(Recording::default()), None).with_media(media.clone());
+        let mut client = GraphicsPipelineClient::new(Box::new(adapter), Some(Box::new(decoder))).with_external_composition();
+        client.start(0).unwrap();
+        send(&mut client, &[confirm(), reset(64, 48), create(SURFACE, SURFACE_W, SURFACE_H)]);
+        let main = [r(0, 0, 16, 16)];
+        let bgrx = vec![10, 20, 30, 0, 40, 50, 60, 0];
+        send(
+            &mut client,
+            &[
+                start(1),
+                avc420(r(0, 0, 16, 16), &main, 1),
+                end(1),
+                start(2),
+                avc444(Codec1Type::Avc444v2, Encoding::LUMA_AND_CHROMA, (&main, 2), Some((&main, 3))),
+                wire(Codec1Type::Uncompressed, r(1, 1, 3, 2), bgrx),
+                end(2),
+                // Fills only: a frame without a codec.
+                start(3),
+                GfxPdu::SolidFill(SolidFillPdu { surface_id: SURFACE, fill_pixel: PduColor { b: 1, g: 2, r: 3, xa: 0 }, rectangles: vec![r(0, 0, 4, 4)] }),
+                end(3),
+                start(4),
+                wire(Codec1Type::Alpha, r(0, 0, 2, 1), ironrdp_graphics::alpha::encode(&[7, 8])),
+                end(4),
+                // RemoteFX Progressive (data the decoder rejects, which does not matter here): its
+                // tiles would come as uncompressed updates, so the frame's uncompressed one is not
+                // listed apart.
+                start(5),
+                GfxPdu::WireToSurface2(ironrdp_egfx::pdu::WireToSurface2Pdu {
+                    surface_id: SURFACE,
+                    codec_id: ironrdp_egfx::pdu::Codec2Type::RemoteFxProgressive,
+                    codec_context_id: 1,
+                    pixel_format: PixelFormat::XRgb,
+                    bitmap_data: vec![0; 8],
+                }),
+                wire(Codec1Type::Uncompressed, r(1, 1, 3, 2), vec![10, 20, 30, 0, 40, 50, 60, 0]),
+                end(5),
+            ],
+        );
+        let frames = media.snapshot().frames;
+        let codecs: Vec<Vec<Codec>> = frames.iter().map(|f| f.codecs.iter().collect()).collect();
+        assert_eq!(
+            codecs,
+            vec![vec![Codec::Avc420], vec![Codec::Avc444v2, Codec::Uncompressed], vec![], vec![Codec::Alpha], vec![Codec::Progressive]]
+        );
+        // Each H.264 view hands the decoder one byte (the test's tag).
+        let decoded: Vec<_> = frames.iter().map(|f| (f.decoded, f.h264_bytes, f.plane_pictures, f.gpu_pictures)).collect();
+        assert_eq!(decoded, vec![(1, 1, 1, 0), (2, 2, 2, 0), (0, 0, 0, 0), (0, 0, 0, 0), (0, 0, 0, 0)]);
+        assert!(frames[0].has_h264() && frames[1].has_h264() && !frames[2].has_h264());
     }
 
     #[test]

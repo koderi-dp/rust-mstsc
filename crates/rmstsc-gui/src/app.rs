@@ -25,6 +25,7 @@ use crate::dialog::{ConnectRequest, ConnectionForm, DisplayChoice};
 use crate::display::{DisplayLadder, LossAction, Mode, REPEAT_LIMIT, StepDown};
 use crate::frame_log::{FrameLog, Redraw};
 use crate::gpu::{Gpu, UiFrame};
+use crate::media_rows::{self, Composer};
 use crate::path::{CpuDecode, Path};
 use crate::remember;
 use crate::resize::{clamp_size, scale_percent};
@@ -782,7 +783,8 @@ impl App {
     }
 
     /// The connection-info panel's rows. Round-trip time and traffic come from the OS's statistics of
-    /// the session socket; while reconnecting, or where the OS has none, they read "—".
+    /// the session socket; while reconnecting, or where the OS has none, they read "—". The picture
+    /// rows come from the session's recent graphics frames and the display path (`crate::media_rows`).
     fn info_panel(&mut self, link: Link, certificate: &str) -> InfoPanel {
         let now = Instant::now();
         let (round_trip, receiving, sending) = match self.session.as_ref().and_then(|s| s.link.stats()) {
@@ -813,11 +815,27 @@ impl App {
             ScaleMode::Stretch => "Stretched",
         };
         let up_for = self.stats.connected_for(now).map_or("—".to_owned(), format_duration);
+        let composer = match &self.session {
+            None => Composer::None,
+            Some(session) if session.composed.is_some() => Composer::Sink { composing: self.composed_shown.composing },
+            Some(_) => Composer::Framebuffer,
+        };
+        let media = self.session.as_ref().map(|s| s.media.snapshot()).unwrap_or_default();
+        let adapter = media_rows::adapter_row(self.gpu.as_ref().map(|g| {
+            let (backend, name) = g.adapter();
+            (backend, name, g.is_software())
+        }));
         InfoPanel {
             sections: vec![
                 (
                     "NETWORK",
-                    vec![("State", state), ("Round-trip time", round_trip), ("Receiving", receiving), ("Sending", sending)],
+                    vec![
+                        ("State", state),
+                        ("Transport", media_rows::transport_row(self.settings.udp)),
+                        ("Round-trip time", round_trip),
+                        ("Receiving", receiving),
+                        ("Sending", sending),
+                    ],
                 ),
                 (
                     "DISPLAY",
@@ -827,6 +845,12 @@ impl App {
                         ("Regions updated", format_rate(self.stats.updates.per_second(now))),
                         ("Resolution", resolution),
                         ("Scaling", scaling.to_owned()),
+                        ("Codec", media_rows::codec_row(&media, composer)),
+                        ("Decode", media_rows::decode_row(&media, composer, self.path.cpu_decode.as_ref())),
+                        ("Composition", media_rows::composition_row(composer, self.path.cpu_compose.as_deref())),
+                        ("Graphics adapter", adapter),
+                        ("Decode time", media_rows::decode_time_row(&media, composer)),
+                        ("Frame size", media_rows::frame_size_row(&media, composer)),
                     ],
                 ),
                 (

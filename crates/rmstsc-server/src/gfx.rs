@@ -9,7 +9,8 @@
 //!   declines, or never opens the pipeline, gets bitmap updates as before (task 2).
 //! - [`H264Stream`], driven by the capture thread: the surface (made when the client is ready,
 //!   made again after a resize or when the client resets its pipeline), the picture, the encoder
-//!   and the sharp pass, and the frames handed to the connection.
+//!   and the quality policy (`refine::Policy`: small changes sharp at once, real motion at motion
+//!   quality and sharpened once it stops), and the frames handed to the connection.
 //!
 //! Pacing lives in the capture thread: it takes no new frame while the client's acknowledgement
 //! window is full ([`H264Stream::window_full`]), so the operating system keeps adding up what
@@ -29,7 +30,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, info};
 
 use crate::h264::{self, EncodeError, MOTION_QP, SHARP_QP, ScreenEncoder};
-use crate::refine::{Quality, Refiner};
+use crate::refine::{Policy, Quality};
 use crate::stats::ServerStats;
 
 /// Where the connection's event sender is kept for the capture thread. The server hands it to the
@@ -141,13 +142,13 @@ struct Summary {
 }
 
 /// One session's H.264 output: the connection's pipeline, its surface, the encoder (which keeps
-/// the picture) and the sharp pass. Lives on the capture thread.
+/// the picture) and the quality policy. Lives on the capture thread.
 pub(crate) struct H264Stream {
     pipeline: GfxServerHandle,
     events: EventSlot,
     surface: Option<u16>,
     encoder: Box<dyn ScreenEncoder>,
-    refiner: Refiner,
+    policy: Policy,
     started: Instant,
     stats: Arc<ServerStats>,
     /// Waiting for the acknowledgement window since the last frame (counted once per wait).
@@ -168,7 +169,7 @@ impl H264Stream {
             events,
             surface: None,
             encoder,
-            refiner: Refiner::new(width, height),
+            policy: Policy::new(width, height),
             started: Instant::now(),
             stats,
             waiting: false,
@@ -206,7 +207,7 @@ impl H264Stream {
         pipeline.map_surface_to_output(id, 0, 0);
         self.surface = Some(id);
         self.encoder.request_key_frame();
-        self.refiner = Refiner::new(u32::from(width), u32::from(height));
+        self.policy = Policy::new(u32::from(width), u32::from(height));
         flush(&mut pipeline, &self.events)?;
         debug!(surface = id, width, height, "made the graphics surface");
         Ok(true)
@@ -222,9 +223,9 @@ impl H264Stream {
         full
     }
 
-    /// When the next sharp pass is due, if anything was sent coarse.
-    pub fn next_sharp(&self) -> Option<Instant> {
-        self.refiner.next_due()
+    /// When the next sharp pass may run, if anything was sent coarse.
+    pub fn next_sharp(&self, now: Instant) -> Option<Instant> {
+        self.policy.sharp_at(now)
     }
 
     /// Puts changed areas into the picture: `rects` from [`h264::even`], `data` one tight BGRA
@@ -237,27 +238,31 @@ impl H264Stream {
         }
     }
 
-    /// Encodes the picture at motion quality and sends it with `rects` as its regions; a key frame
-    /// when `key` or when the encoder needs one.
-    pub fn send_motion(&mut self, rects: &[Rect], key: bool) -> Result<(), SendError> {
+    /// Encodes the picture and sends it with the changed areas `rects` as its regions, at the step
+    /// the policy chooses; a key frame when `key` (the whole picture again), when the step changes
+    /// or when the encoder needs one.
+    pub fn send_changes(&mut self, rects: &[Rect], key: bool) -> Result<(), SendError> {
+        let now = Instant::now();
+        let quality = self.policy.frame(rects, key, now);
         if key {
             self.encoder.request_key_frame();
         }
-        self.send(rects, Quality::Motion)?;
-        self.refiner.sent_coarse(rects, Instant::now());
+        self.send(rects, quality)?;
+        self.policy.sent(rects, quality, now);
         Ok(())
     }
 
     /// Sends the areas that have stayed still since they went coarse again at high quality.
     pub fn send_sharp(&mut self, now: Instant) -> Result<(), SendError> {
-        let rects = self.refiner.take_still(now);
+        let rects = self.policy.take_sharp(now);
         if rects.is_empty() {
             return Ok(());
         }
         let sent = self.send(&rects, Quality::Sharp);
-        if sent.is_err() {
+        match sent {
+            Ok(()) => self.policy.sharp_sent(),
             // Still coarse: due again after the next wait.
-            self.refiner.sent_coarse(&rects, now);
+            Err(_) => self.policy.sharp_failed(&rects, now),
         }
         sent
     }

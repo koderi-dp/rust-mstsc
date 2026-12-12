@@ -167,6 +167,23 @@ The purpose is to get the pipeline glue right with an encoder that already exist
   key frame (250 KB at motion quality, 410 KB sharp) and 43 to 55 ms for a typed word or a scroll;
   at 1920 x 1080 about 36 ms and 23 to 31 ms; conversion to I420 4 ms and 2 ms. So about 14 to 23
   frames per second on the CPU without assembly, against the goal of 60: task 4.
+- Fixed 2026-12-12: a blinking text cursor on an otherwise still desktop (`nuck10`, 2560 x 1600)
+  cost a motion key frame per blink and a sharp one 300 ms later (124 s: 486 frames, 451 key
+  frames, 71 KiB and 99 ms each on average). Rule now (`refine::Policy`): changes enter the motion
+  step only when a quarter of the desktop's 16-pixel blocks changed within 300 ms, no frame
+  counting for more than half of that (so one large change, a window opening, is sent sharp too);
+  everything else goes at once in the step the stream is in, as an ordinary frame, so sharp on a
+  still picture. In the motion step the sharp pass waits until less than a sixteenth changed
+  within 300 ms (the gap is the hysteresis), at most 1 s after an area became due; a key frame
+  that is needed anyway (start, redraw) is sharp unless the screen is moving. Measured on the
+  laptop (release, 2560 x 1600 of its own screen, `small_change_cost`): an ordinary sharp frame
+  takes 31 ms and 1.7 KB for a 2 x 20 cursor, 32 ms and 2.8 KB for a 200 x 40 clock, 60 to 77 ms
+  and 18 to 27 KB for a 400 x 300 tooltip, 96 ms and 63 KB for a quarter of the screen, against
+  66 ms and 195 KB for a motion key frame plus 67 ms and 320 KB for the sharp key frame after it;
+  a motion frame of the same area is about half the bytes and not faster. End-to-end test: 10
+  blinks after the first picture are 10 sharp frames, no key frame, 675 bytes in all (before: 20
+  frames, 18 key frames, 34 KB). Entering and leaving the motion step still costs a key frame
+  each until task 4.
 - [ ] Hand check with `rmstsc-gui` against `nuck10`: H.264 in the info panel, text sharp after
   motion. Also mstsc, which now gets H.264 too (it takes AVC420), and the server's `--no-h264`.
 - Fixed 2026-12-12: our client with `--no-h264` still got H.264 from this server. It advertised

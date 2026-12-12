@@ -15,6 +15,9 @@ ironrdp-session.workspace = true
 ironrdp-pdu.workspace = true
 ironrdp-cliprdr.workspace = true
 ironrdp-tls.workspace = true
+# The H.264 decoder trait, to time the decoder IronRDP is given (`media.rs`); the graphics sink
+# adapter's tests also drive the graphics pipeline directly.
+ironrdp-egfx.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
@@ -49,8 +52,6 @@ async-trait = "0.1"
 num-traits = "0.2"
 ironrdp-graphics.workspace = true
 ironrdp-input.workspace = true
-# The graphics pipeline, driven directly in the graphics sink adapter's tests.
-ironrdp-egfx.workspace = true
 ironrdp-dvc.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 

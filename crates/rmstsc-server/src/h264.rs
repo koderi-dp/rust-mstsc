@@ -28,6 +28,12 @@
 //! the sharp step must be a key frame of its own. Task 4's encoder changes quality per frame
 //! without a key frame.
 //!
+//! Within a step, frames are ordinary (P) frames at that step's bounds: a 2 x 20 cursor in the
+//! sharp step at 2560 x 1600 is about 1.7 KB and 31 ms (`small_change_cost`). And once the sharp
+//! encoder has made its key frame, everything the client's decoder holds is at sharp quality, so
+//! a later sharp pass in the sharp step only tells the client to copy more of it: an ordinary
+//! frame too. `refine::Policy` keeps the changes of step to real motion.
+//!
 //! The picture is updated only where the screen changed: the conversion runs on changed pixels
 //! only, once, on the capture thread (never on the server's async runtime).
 
@@ -590,6 +596,88 @@ mod tests {
             step(&mut h264, Quality::Motion, "motion, whole screen scrolled");
             step(&mut h264, Quality::Sharp, "sharp key frame (after motion)");
             step(&mut h264, Quality::Sharp, "sharp, nothing changed");
+        }
+    }
+
+    /// What a small change costs as an ordinary frame in each step, at 2560 x 1600: the evidence
+    /// for `refine::SMALL_BLOCKS`. Run with
+    /// `cargo test --release -p rmstsc-server --lib small_change_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement, not a check; run by hand in a release build"]
+    fn small_change_cost() {
+        let (width, height) = (2560u32, 1600u32);
+        let screen = rmstsc_platform::capture::ScreenCapture::open().ok().and_then(|mut d| {
+            let output = d.output().clone();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !d.has_image() && Instant::now() < deadline {
+                let _ = d.next_frame(Duration::from_millis(200));
+            }
+            let whole = Rect::new(0, 0, output.width, output.height);
+            d.copy_to_memory(&[whole]).ok().map(|mut v| (output.width, output.height, v.remove(0)))
+        });
+        match &screen {
+            Some((w, h, _)) => println!("content: this machine's screen ({w}x{h}), cut to size"),
+            None => println!("content: synthetic text (no screen to capture)"),
+        }
+        // The screen's pixel at (x, y), repeated past its edges.
+        let source = |x: u32, y: u32| match &screen {
+            Some((sw, sh, data)) => {
+                let at = (((y % sh) * sw + (x % sw)) * 4) as usize;
+                [data[at + 2], data[at + 1], data[at]]
+            }
+            None => text(x, y),
+        };
+        let pixels = bgra(width, height, source);
+        // (what, rect): a text cursor, a clock, a tooltip, a quarter of the screen, all of it.
+        let areas = [
+            ("cursor 2x20", Rect::new(1000, 700, 2, 20)),
+            ("word 64x16", Rect::new(100, 100, 64, 16)),
+            ("clock 200x40", Rect::new(2300, 1550, 200, 40)),
+            ("tooltip 400x300", Rect::new(800, 500, 400, 300)),
+            ("window 800x600", Rect::new(600, 400, 800, 600)),
+            ("quarter 1280x800", Rect::new(0, 0, 1280, 800)),
+            ("whole 2560x1600", Rect::new(0, 0, 2560, 1600)),
+        ];
+        const ROUNDS: u32 = 6;
+        for quality in [Quality::Sharp, Quality::Motion] {
+            let mut h264 = OpenH264Encoder::new(width, height).unwrap();
+            assert!(h264.update(Rect::new(0, 0, width, height), &pixels));
+            let mut t = Duration::ZERO;
+            let key = h264.encode(quality, t).unwrap();
+            println!("{quality:?}: key frame {:.1} ms {} bytes", key.took.as_secs_f64() * 1000.0, key.data.len());
+            for _ in 0..3 {
+                t += Duration::from_millis(500);
+                let same = h264.encode(quality, t).unwrap();
+                println!("  {quality:?} nothing changed {:.1} ms {} bytes", same.took.as_secs_f64() * 1000.0, same.data.len());
+            }
+            for (what, rect) in areas {
+                let (mut took, mut bytes, mut keys) = (Duration::ZERO, 0usize, 0u32);
+                let mut each = Vec::new();
+                for round in 0..ROUNDS {
+                    // Alternate between two contents, as a blink or a ticking clock does.
+                    // A cursor is a dark bar or nothing; other areas show other content.
+                    let data = if rect.width <= 2 {
+                        bgra(rect.width, rect.height, |x, y| if round % 2 == 0 { [0, 0, 0] } else { source(rect.x + x, rect.y + y) })
+                    } else {
+                        let shift = if round % 2 == 0 { 37 } else { 0 };
+                        bgra(rect.width, rect.height, |x, y| source(rect.x + x + shift, rect.y + y + shift))
+                    };
+                    assert!(h264.update(rect, &data));
+                    t += Duration::from_millis(500);
+                    let frame = h264.encode(quality, t).unwrap();
+                    took += frame.took;
+                    bytes += frame.data.len();
+                    keys += u32::from(frame.key);
+                    each.push(format!("{:.0}ms/{}B", frame.took.as_secs_f64() * 1000.0, frame.data.len()));
+                }
+                let blocks = rect.width.div_ceil(16) * rect.height.div_ceil(16);
+                println!(
+                    "  {quality:?} {what:<18} {blocks:>6} blocks {:>7.1} ms {:>9} bytes per frame, {keys} key frames ({})",
+                    took.as_secs_f64() * 1000.0 / f64::from(ROUNDS),
+                    bytes / ROUNDS as usize,
+                    each.join(" ")
+                );
+            }
         }
     }
 }
