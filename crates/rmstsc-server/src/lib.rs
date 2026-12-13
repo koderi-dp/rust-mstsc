@@ -23,6 +23,7 @@ pub mod gfx;
 pub mod h264;
 mod hooks;
 pub mod input;
+pub mod link;
 mod listen;
 pub mod liveness;
 pub mod pattern;

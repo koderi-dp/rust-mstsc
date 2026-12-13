@@ -3428,3 +3428,179 @@ async fn every_pointer_shape_kind_reaches_the_client_as_the_same_arrow() {
     })
     .await;
 }
+
+// ---- The agent link (plan 6 task 4) --------------------------------------------------------------
+//
+// The screen behind an agent on a thread, linked to the server over in-memory pipes: what the
+// service in session 0 will do with an agent in a Windows session.
+
+use rmstsc_server::link::{Agent, AgentConnector, AgentServer, memory};
+
+/// Starts an agent serving `screen` on a thread for each connection asked for.
+fn agents_for(screen: Arc<dyn ScreenAccess>) -> impl AgentConnector {
+    move || {
+        let (service, agent, _cut) = memory::duplex();
+        let server = AgentServer::new(screen.clone());
+        std::thread::spawn(move || server.serve(agent));
+        Ok(service)
+    }
+}
+
+/// The server with `agent`'s screen as its display.
+fn linked_server_config(agent: &Agent) -> impl FnOnce(&mut ServerConfig) + Send + 'static {
+    let injected = InjectedScreen(Arc::new(agent.screen()));
+    move |c: &mut ServerConfig| {
+        c.display = DisplaySource::Injected(injected);
+        c.inject_input = false;
+    }
+}
+
+#[tokio::test]
+async fn the_pattern_reaches_a_client_through_the_agent_link() {
+    limit(async {
+        let screen: Arc<dyn ScreenAccess> = Arc::new(pattern::PatternScreen::new(WIDTH, HEIGHT));
+        let agent = tokio::task::spawn_blocking(move || Agent::connect(agents_for(screen))).await.unwrap().unwrap();
+        let server = spawn_server(linked_server_config(&agent)).await;
+
+        // Bitmaps: the changed areas are copied over the link.
+        let mut c = start_client(&target(server.addr, "user", "pass", server.sha256), Limits::default());
+        wait_for(&mut c.rx, |e| matches!(e, SessionEvent::Connected)).await;
+        let mut positions = Vec::new();
+        while positions.len() < 2 || positions.iter().all(|p| *p == positions[0]) {
+            wait_for(&mut c.rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+            if let Some(x) = bar_position(&c.framebuffer) {
+                positions.push(x);
+            }
+            assert!(positions.len() < 200, "the bar never moved: {positions:?}");
+        }
+        assert_eq!(ServerStats::get(&server.stats.h264_frames), 0);
+        c.close.cancel();
+        assert_eq!(c.task.await.unwrap(), StopReason::UserClosed);
+
+        // H.264, encoded by OpenH264 on the agent, where our client decodes it (Windows).
+        #[cfg(windows)]
+        {
+            let mut c = start_client(&h264_target(server.addr, &server), Limits::default());
+            wait_for(&mut c.rx, |e| matches!(e, SessionEvent::Connected)).await;
+            let mut moving = Vec::new();
+            while moving.len() < 5 {
+                wait_for(&mut c.rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+                if let Some(seen) = pattern_error(&c.framebuffer) {
+                    moving.push(seen);
+                }
+            }
+            assert!(ServerStats::get(&server.stats.h264_frames) >= 5, "the pattern came as H.264");
+            let bars: Vec<u16> = moving.iter().map(|m| m.0).collect();
+            assert!(bars.iter().any(|b| *b != bars[0]), "the bar moved: {bars:?}");
+            for (bar, mean, block) in &moving {
+                println!("through the agent link, bar at {bar}: mean error {mean:.2}, stripes {block:.2}");
+                assert!(*mean <= 3.0, "the decoded picture is the pattern: mean error {mean:.2}");
+            }
+            c.close.cancel();
+            assert_eq!(c.task.await.unwrap(), StopReason::UserClosed);
+        }
+        assert!(agent.is_linked(), "one agent served both sessions");
+    })
+    .await;
+}
+
+/// The pattern, whose capture stops answering while `stall` is set (as an agent that hangs).
+struct StallingScreen {
+    pattern: pattern::PatternScreen,
+    stall: Arc<AtomicBool>,
+}
+
+struct StallingSource {
+    inner: Box<dyn ScreenSource>,
+    stall: Arc<AtomicBool>,
+}
+
+impl ScreenAccess for StallingScreen {
+    fn primary_output(&self) -> Result<OutputInfo, CaptureError> {
+        self.pattern.primary_output()
+    }
+
+    fn open(&self) -> Result<Box<dyn ScreenSource>, CaptureError> {
+        Ok(Box::new(StallingSource { inner: self.pattern.open()?, stall: self.stall.clone() }))
+    }
+
+    fn display_state(&self) -> Option<DisplayState> {
+        Some(DisplayState::On)
+    }
+
+    fn wake_display(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn keep_display_on(&self) -> std::io::Result<Box<dyn std::any::Any>> {
+        Ok(Box::new(()))
+    }
+}
+
+impl ScreenSource for StallingSource {
+    fn output(&self) -> OutputInfo {
+        self.inner.output()
+    }
+
+    fn next_event(&mut self, timeout: Duration) -> Result<SourceEvent, CaptureError> {
+        while self.stall.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.inner.next_event(timeout)
+    }
+
+    fn has_image(&self) -> bool {
+        self.inner.has_image()
+    }
+
+    fn copy_to_memory(&mut self, rects: &[Rect]) -> Result<Vec<Vec<u8>>, CaptureError> {
+        self.inner.copy_to_memory(rects)
+    }
+}
+
+#[tokio::test]
+async fn a_slow_agent_does_not_stall_the_server() {
+    limit(async {
+        let stall = Arc::new(AtomicBool::new(false));
+        let screen: Arc<dyn ScreenAccess> = Arc::new(StallingScreen { pattern: pattern::PatternScreen::new(WIDTH, HEIGHT), stall: stall.clone() });
+        // Requests wait at most 1 s for their answers (3 s by default).
+        let agent = tokio::task::spawn_blocking(move || Agent::connect_with_timeout(agents_for(screen), Duration::from_secs(1)))
+            .await
+            .unwrap()
+            .unwrap();
+        let server = spawn_server(linked_server_config(&agent)).await;
+        let mut first = start_client(&target(server.addr, "user", "pass", server.sha256), Limits::default());
+        wait_for(&mut first.rx, |e| matches!(e, SessionEvent::Connected)).await;
+        wait_for(&mut first.rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+
+        // The agent stops answering; the capture thread waits on it.
+        stall.store(true, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let started = Instant::now();
+        first.close.cancel();
+        let closed = timeout(Duration::from_secs(10), first.task).await.expect("the first client's disconnect is handled");
+        assert_eq!(closed.unwrap(), StopReason::UserClosed);
+        let left = started.elapsed();
+
+        let started = Instant::now();
+        let mut second = start_client(&target(server.addr, "user", "pass", server.sha256), Limits::default());
+        timeout(Duration::from_secs(10), wait_for(&mut second.rx, |e| matches!(e, SessionEvent::Connected)))
+            .await
+            .expect("a second client connects while the agent does not answer");
+        let connected = started.elapsed();
+        println!("with the agent not answering: the first client left in {left:?}, the second connected in {connected:?}");
+        assert_eq!(ServerStats::get(&server.stats.sessions_started), 2);
+        // Longer than a request's time limit: the silent link is given up, and the agents started
+        // in its place do not answer either.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+
+        // The agent answers again (a new one: the silent link was given up): the picture comes back.
+        stall.store(false, Ordering::SeqCst);
+        timeout(Duration::from_secs(20), wait_for(&mut second.rx, |e| matches!(e, SessionEvent::FrameReady)))
+            .await
+            .expect("the picture comes back");
+        second.close.cancel();
+        assert_eq!(second.task.await.unwrap(), StopReason::UserClosed);
+    })
+    .await;
+}

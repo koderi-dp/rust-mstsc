@@ -323,6 +323,12 @@ pub trait ScreenEncoder {
     fn wants_gpu_picture(&self) -> bool {
         false
     }
+    /// Whether the encoder reaches the picture itself, where the capture is (an agent's encoder
+    /// across the agent link, see `link`): it is given neither changed areas from memory nor the
+    /// capture's picture on the GPU, and every frame comes from [`ScreenEncoder::encode`].
+    fn holds_its_picture(&self) -> bool {
+        false
+    }
     /// The next frame is a key frame (a new surface, a redraw).
     fn request_key_frame(&mut self);
     /// Whether a change of quality step costs a key frame (OpenH264: always; a GPU encoder that

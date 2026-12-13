@@ -433,6 +433,21 @@ one-off scheduled task as SYSTEM. `test` was logged on at the console (session 2
 Not checked: capture as SYSTEM on the lock screen or a UAC prompt (the secure desktop); the
 same inside a session made through the provider; frames per second.
 
+## Plan 6: the link between the service and its agents (2026-12-14)
+
+The service asks an agent in the session for frames and sends it input over a link
+(`rmstsc-server`, module `link`). On the laptop (ARM64): `just check`, `just test` (the server's
+unit tests: 124 passed) and `just e2e` (51 passed in `e2e_server`, with the test pattern behind
+an agent loop for bitmaps and for H.264) pass.
+
+The delay one frame request adds over a real named pipe, measured with
+`cargo test -p rmstsc-server --lib -- --ignored one_frame_request_over_a_named_pipe --nocapture`
+(an encode request answered with 30 KB, 2000 round trips between two threads, debug build):
+median 48 µs, 99th percentile 126 µs, largest 259 µs. The limit was 500 µs at the median.
+
+Not checked: the link between two processes in different sessions (it comes with the service);
+Linux (CI).
+
 ## Hardware inventory
 
 For plans 2, 3, 5 and 8. Reported only; no code uses it yet.
