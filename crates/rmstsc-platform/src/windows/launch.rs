@@ -229,48 +229,182 @@ fn quote(arg: &str) -> String {
     quoted
 }
 
-/// The test binary's own helper mode, which the launch tests start in another session or under
-/// another token. It acts only when its working directory holds the launching test's request
-/// file, so running it by name, or every ignored test, does nothing.
+/// The test binary's own helper modes, which the launch tests start in another session or under
+/// another token. Each acts only when its working directory holds the launching test's request
+/// file with that helper's own first line, so running one by name, or every ignored test, does
+/// nothing.
 #[cfg(test)]
 mod launch_helper {
     use std::io::{Read as _, Write as _};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use crate::pipe::PipeClientEnd;
     use crate::session::Sid;
 
     pub(super) const REQUEST_FILE: &str = "rmstsc-launch-helper.request";
-    pub(super) const MAGIC: &str = "rmstsc-launch-helper 1";
-    pub(super) const TEST_NAME: &str = "windows::launch::launch_helper::launched_helper_reports_its_identity";
 
-    #[test]
-    #[ignore = "helper mode of the launch tests: they start it; without their request file in the working directory it does nothing"]
-    fn launched_helper_reports_its_identity() {
-        let Ok(request) = std::fs::read_to_string(REQUEST_FILE) else { return };
+    /// A helper: the test that is its entry point, and the first line its request must have.
+    pub(crate) struct Helper {
+        pub test_name: &'static str,
+        pub magic: &'static str,
+    }
+
+    /// Reports the account, session, desktop and environment it got.
+    pub(crate) const IDENTITY: Helper = Helper {
+        test_name: "windows::launch::launch_helper::launched_helper_reports_its_identity",
+        magic: "rmstsc-launch-helper 1",
+    };
+
+    /// Also captures the screen and encodes it, as the server does.
+    pub(crate) const CAPTURE: Helper = Helper {
+        test_name: "windows::launch::launch_helper::launched_helper_captures_and_encodes_the_screen",
+        magic: "rmstsc-capture-helper 1",
+    };
+
+    /// The link to the launching test, if this process was started by one with `magic`: the pipe
+    /// (checked to belong to the launching process) and the name of the variable to look for.
+    fn link_to_parent(magic: &str) -> Option<(PipeClientEnd, String)> {
+        let request = std::fs::read_to_string(REQUEST_FILE).ok()?;
         let mut lines = request.lines();
-        if lines.next() != Some(MAGIC) {
-            return;
+        if lines.next() != Some(magic) {
+            return None;
         }
         let (Some(pipe), Some(parent), Some(marker)) = (lines.next(), lines.next(), lines.next()) else {
             panic!("an incomplete request");
         };
         let parent: u32 = parent.parse().expect("the parent's process id");
-        let mut link = PipeClientEnd::connect(pipe, Duration::from_secs(30)).expect("the launching test's pipe");
+        let link = PipeClientEnd::connect(pipe, Duration::from_secs(30)).expect("the launching test's pipe");
         assert_eq!(link.server_process_id().expect("the pipe's server"), parent, "the pipe belongs to the launching test");
+        Some((link, marker.to_owned()))
+    }
+
+    /// Writes `key=value` as one line of the report; line breaks in the value become spaces.
+    fn put(link: &mut PipeClientEnd, key: &str, value: impl std::fmt::Display) {
+        let value = value.to_string().replace(['\r', '\n'], " ");
+        link.write_all(format!("{key}={value}\n").as_bytes()).expect("the report");
+    }
+
+    /// The first lines of every report: who and where this process is.
+    fn put_identity(link: &mut PipeClientEnd, marker: &str) {
         let present = |name: &str| if std::env::var_os(name).is_some() { "present" } else { "absent" };
-        let report = format!(
-            "sid={}\nsession={}\ndesktop={}\nmarker={}\nsystemroot={}\nend\n",
-            Sid::current_user().expect("this process's account"),
-            crate::session::current_session_id().expect("this process's session"),
-            crate::windows::session::thread_desktop_name().unwrap_or_default(),
-            present(marker),
-            present("SystemRoot"),
-        );
-        link.write_all(report.as_bytes()).expect("the report");
-        // Stay alive until the test has looked, then end when it closes the pipe.
+        put(link, "sid", Sid::current_user().expect("this process's account"));
+        put(link, "session", crate::session::current_session_id().expect("this process's session"));
+        put(link, "desktop", crate::windows::session::thread_desktop_name().unwrap_or_default());
+        put(link, "marker", present(marker));
+        put(link, "systemroot", present("SystemRoot"));
+    }
+
+    /// Ends the report, then stays alive until the test has looked and closes the pipe.
+    fn finish(mut link: PipeClientEnd) {
+        link.write_all(b"end\n").expect("the report");
         let mut rest = Vec::new();
         let _ = link.read_to_end(&mut rest);
+    }
+
+    #[test]
+    #[ignore = "helper mode of the launch tests: they start it; without their request file in the working directory it does nothing"]
+    fn launched_helper_reports_its_identity() {
+        let Some((mut link, marker)) = link_to_parent(IDENTITY.magic) else { return };
+        put_identity(&mut link, &marker);
+        finish(link);
+    }
+
+    /// After its identity, in order, each step's result or error text (never a panic, so one run
+    /// tells how far it got): attaching to the input desktop, opening the capture as the server
+    /// does (`ScreenCapture::open`), the first frame (the first acquire after opening brings the
+    /// whole picture; no input is sent), the GPU encoder on the capture's device as the server
+    /// opens it (`GpuEncoder::for_capture`, `EncoderChoice::Auto`, the display's size), and one key
+    /// frame of the latest picture.
+    #[test]
+    #[ignore = "helper mode of the capture tests: they start it; without their request file in the working directory it does nothing"]
+    fn launched_helper_captures_and_encodes_the_screen() {
+        use windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC;
+
+        use crate::capture::{CaptureError, CaptureEvent, ScreenCapture};
+        use crate::encode::{EncoderChoice, GpuEncoder};
+
+        let Some((mut link, marker)) = link_to_parent(CAPTURE.magic) else { return };
+        put_identity(&mut link, &marker);
+        match crate::session::desktop::attach_to_input_desktop() {
+            Ok(desktop) => put(&mut link, "attach", format!("{desktop:?}")),
+            Err(e) => put(&mut link, "attach_error", e),
+        }
+        let mut capture = match ScreenCapture::open() {
+            Ok(capture) => capture,
+            Err(e) => {
+                put(&mut link, "capture_error", &e);
+                if let CaptureError::Refused(refusal) = e {
+                    put(&mut link, "capture_refused", refusal);
+                }
+                return finish(link);
+            }
+        };
+        let output = capture.output().clone();
+        put(&mut link, "capture", "open");
+        put(&mut link, "display", &output.name);
+        put(&mut link, "display_size", format!("{}x{}", output.width, output.height));
+
+        let started = Instant::now();
+        let mut last_unavailable = None;
+        let mut frame_size = None;
+        while frame_size.is_none() && started.elapsed() < Duration::from_secs(10) {
+            match capture.next_frame(Duration::from_millis(200)) {
+                Ok(CaptureEvent::Frame(frame)) if frame.info().desktop_updated => {
+                    let mut desc = D3D11_TEXTURE2D_DESC::default();
+                    // SAFETY: the texture of a frame that is held while it is looked at.
+                    unsafe { frame.gpu().d3d11_texture().GetDesc(&mut desc) };
+                    frame_size = Some((desc.Width, desc.Height));
+                }
+                Ok(CaptureEvent::Unavailable(e)) => last_unavailable = Some(e),
+                Ok(_) => {}
+                Err(e) => {
+                    last_unavailable = Some(e);
+                    break;
+                }
+            }
+        }
+        match frame_size {
+            Some((width, height)) => {
+                put(&mut link, "frame", "yes");
+                put(&mut link, "frame_size", format!("{width}x{height}"));
+                put(&mut link, "frame_after_ms", started.elapsed().as_millis());
+            }
+            None => {
+                put(&mut link, "frame", "no");
+                if let Some(e) = last_unavailable {
+                    put(&mut link, "frame_error", &e);
+                    if let CaptureError::Refused(refusal) = e {
+                        put(&mut link, "capture_refused", refusal);
+                    }
+                }
+                return finish(link);
+            }
+        }
+
+        let Some(device) = capture.gpu_device() else {
+            put(&mut link, "encoder_error", "the capture has no GPU device");
+            return finish(link);
+        };
+        let mut encoder = match GpuEncoder::for_capture(&device, output.width, output.height, EncoderChoice::Auto) {
+            Ok(encoder) => encoder,
+            Err(e) => {
+                put(&mut link, "encoder_error", e);
+                return finish(link);
+            }
+        };
+        let info = encoder.info().clone();
+        put(&mut link, "encoder", &info);
+        put(&mut link, "encoder_hardware", info.hardware);
+        put(&mut link, "encoder_gpu_input", info.gpu_input);
+        match encoder.encode(capture.latest_gpu(), true, 22) {
+            Ok(frame) => {
+                put(&mut link, "encoded_bytes", frame.data.len());
+                put(&mut link, "encoded_key", frame.key);
+                put(&mut link, "encode_ms", format!("{:.1}", (frame.convert + frame.encode).as_secs_f64() * 1000.0));
+            }
+            Err(e) => put(&mut link, "encode_error", e),
+        }
+        finish(link);
     }
 }
 
@@ -286,7 +420,7 @@ mod tests {
     use windows::Win32::Security::SECURITY_ATTRIBUTES;
     use windows::Win32::System::Pipes::{CreatePipe, PeekNamedPipe};
 
-    use super::launch_helper::{MAGIC, REQUEST_FILE, TEST_NAME};
+    use super::launch_helper::{CAPTURE, Helper, IDENTITY, REQUEST_FILE};
     use super::*;
     use crate::pipe::{Instances, PipeListener};
     use crate::session::Sid;
@@ -317,9 +451,13 @@ mod tests {
             .expect("the test needs a variable of its own to look for")
     }
 
-    /// Starts the helper with `start(program, args, working directory)`, links to it over a pipe
+    /// Starts `helper` with `start(program, args, working directory)`, links to it over a pipe
     /// that admits `clients`, and reads its report.
-    pub(crate) fn run_helper(clients: &[Sid], start: impl FnOnce(&Path, Vec<OsString>, &Path) -> io::Result<Launched>) -> Report {
+    pub(crate) fn run_helper(
+        helper: &Helper,
+        clients: &[Sid],
+        start: impl FnOnce(&Path, Vec<OsString>, &Path) -> io::Result<Launched>,
+    ) -> Report {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let exe = std::env::current_exe().expect("the test binary");
@@ -328,7 +466,7 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("the working folder");
         let pipe = format!("rmstsc-launch-test-{}-{n}", std::process::id());
         let marker = parent_only_variable();
-        std::fs::write(dir.join(REQUEST_FILE), format!("{MAGIC}\n{pipe}\n{}\n{marker}\n", std::process::id())).expect("request");
+        std::fs::write(dir.join(REQUEST_FILE), format!("{}\n{pipe}\n{}\n{marker}\n", helper.magic, std::process::id())).expect("request");
         let mut listener = PipeListener::create(&pipe, clients, Instances::Single).expect("the helper's pipe");
 
         // An inheritable handle: the write end of an anonymous pipe, open only here. If the helper
@@ -348,7 +486,7 @@ mod tests {
         // SAFETY: `read` is open; only its inherit flag changes.
         unsafe { SetHandleInformation(raw(&read), HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0)) }.expect("read end not inherited");
 
-        let args = ["--exact", TEST_NAME, "--ignored", "--test-threads=1"].map(OsString::from).to_vec();
+        let args = ["--exact", helper.test_name, "--ignored", "--test-threads=1"].map(OsString::from).to_vec();
         let child = start(&exe, args, &dir).expect("the helper starts");
         drop(write);
 
@@ -375,6 +513,52 @@ mod tests {
         Report { fields, client_session, inherited_handle: peeked.is_ok(), exit_code }
     }
 
+    /// Prints the capture helper's report in full, then checks it: run as `sid` in `session`,
+    /// capture opened and a frame of non-zero size arrived. `false` (after printing SKIPPED and
+    /// the reason) when Windows refused capture: the display asleep, or for an account other than
+    /// SYSTEM the lock screen or a UAC prompt in front.
+    pub(crate) fn check_capture(report: &Report, sid: &Sid, session: u32) -> bool {
+        let mut lines: Vec<_> = report.fields.iter().map(|(k, v)| format!("  {k}={v}")).collect();
+        lines.sort();
+        println!("the capture helper's report:\n{}", lines.join("\n"));
+        println!("  (seen by the pipe: session {}, exit code {:?})", report.client_session, report.exit_code);
+        assert_eq!(report.get("sid"), sid.to_string(), "the helper's account");
+        assert_eq!(report.get("session"), session.to_string(), "the helper's session");
+        assert_eq!(report.client_session, session);
+        assert!(!report.inherited_handle, "no handle reaches the program");
+        if !report.get("capture_refused").is_empty() {
+            println!("SKIPPED: Windows refused to duplicate the screen: {}", report.get("capture_refused"));
+            return false;
+        }
+        assert_eq!(report.get("capture"), "open", "capture opened: {}", report.get("capture_error"));
+        assert_eq!(report.get("frame"), "yes", "a first frame arrived: {}", report.get("frame_error"));
+        let size = report.get("frame_size");
+        let (width, height) = size.split_once('x').expect("a frame size");
+        assert!(width.parse::<u32>().is_ok_and(|w| w > 0) && height.parse::<u32>().is_ok_and(|h| h > 0), "frame size {size}");
+        assert_eq!(report.exit_code, Some(0), "the helper passed");
+        true
+    }
+
+    /// The capture helper started with this account's own token in this session: the path the
+    /// SYSTEM test takes, without the privileges. Skipped, as the capture tests are, where this
+    /// session cannot be captured (SSH, a disconnected session) or Windows refuses it (the lock
+    /// screen, the display asleep).
+    #[test]
+    fn capture_works_in_a_program_started_with_this_accounts_token() {
+        if crate::windows::capture::check_interactive().is_err() {
+            eprintln!("SKIPPED: this process does not run in an interactive session");
+            return;
+        }
+        let session = crate::session::current_session_id().expect("this session");
+        let me = Sid::current_user().expect("this account");
+        let report = run_helper(&CAPTURE, &[], |exe, args, dir| {
+            let spec = Launch::new(exe, session, RunAs::System).args(args).current_dir(dir);
+            let token = own_primary_token()?;
+            Ok(Launched { inner: start_with_token(&token, &spec)? })
+        });
+        check_capture(&report, &me, session);
+    }
+
     #[test]
     fn arguments_are_quoted_for_the_c_runtime() {
         assert_eq!(quote("plain"), "plain");
@@ -393,7 +577,7 @@ mod tests {
         // without the privileges.
         let session = crate::session::current_session_id().expect("this session");
         let me = Sid::current_user().expect("this account");
-        let report = run_helper(&[], |exe, args, dir| {
+        let report = run_helper(&IDENTITY, &[], |exe, args, dir| {
             let spec = Launch::new(exe, session, RunAs::System).args(args).current_dir(dir);
             let token = own_primary_token()?;
             Ok(Launched { inner: start_with_token(&token, &spec)? })
@@ -417,7 +601,7 @@ mod tests {
         let session = crate::session::current_session_id().expect("this session");
         for run_as in [RunAs::System, RunAs::SessionUser] {
             // The helper by name: harmless even if it started (no request file in its folder).
-            let spec = Launch::new(&exe, session, run_as).args(["--exact", TEST_NAME, "--ignored"]);
+            let spec = Launch::new(&exe, session, run_as).args(["--exact", IDENTITY.test_name, "--ignored"]);
             let error = spec.start().err().map(|e| e.kind());
             assert_eq!(error, Some(io::ErrorKind::PermissionDenied), "{run_as:?}");
         }
@@ -450,7 +634,8 @@ mod tests {
 /// runs them on `nuck10` through a scheduled task. Ignored under `just test`.
 #[cfg(test)]
 mod system_tests {
-    use super::tests::run_helper;
+    use super::launch_helper::{CAPTURE, IDENTITY};
+    use super::tests::{check_capture, run_helper};
     use crate::session::launch::{Launch, RunAs};
     use crate::session::{Sid, console_session_id, current_session_id, session_info};
 
@@ -465,7 +650,7 @@ mod system_tests {
     fn a_program_started_as_system_lands_in_the_console_session() {
         let console = console();
         let report =
-            run_helper(&[], |exe, args, dir| Launch::new(exe, console, RunAs::System).args(args).current_dir(dir).start());
+            run_helper(&IDENTITY, &[], |exe, args, dir| Launch::new(exe, console, RunAs::System).args(args).current_dir(dir).start());
         assert_eq!(report.get("sid"), Sid::local_system().to_string());
         assert_eq!(report.get("session"), console.to_string());
         assert_eq!(report.client_session, console);
@@ -480,7 +665,7 @@ mod system_tests {
     fn a_program_started_as_the_user_runs_as_that_user_and_inherits_nothing() {
         let console = console();
         let user = session_info(console).expect("the console session").user.expect("a user at the console");
-        let report = run_helper(std::slice::from_ref(&user.sid), |exe, args, dir| {
+        let report = run_helper(&IDENTITY, std::slice::from_ref(&user.sid), |exe, args, dir| {
             Launch::new(exe, console, RunAs::SessionUser).args(args).current_dir(dir).start()
         });
         assert_eq!(report.get("sid"), user.sid.to_string(), "runs as {}", user.name);
@@ -491,6 +676,18 @@ mod system_tests {
         assert_eq!(report.get("systemroot"), "present", "the environment is built for the user");
         assert!(!report.inherited_handle, "no handle of the service reaches the program");
         assert_eq!(report.exit_code, Some(0), "the helper passed");
+    }
+
+    /// The check stage 1 rests on: Desktop Duplication and the GPU encoder in a process that runs
+    /// as SYSTEM, started from session 0 into the console session, on the user's desktop.
+    #[test]
+    #[ignore = "needs SYSTEM in session 0 and a user at the console: run by `just system-test` on nuck10"]
+    fn capture_works_as_system_in_the_console_session() {
+        let console = console();
+        let report = run_helper(&CAPTURE, &[], |exe, args, dir| {
+            Launch::new(exe, console, RunAs::System).args(args).desktop(r"winsta0\default").current_dir(dir).start()
+        });
+        check_capture(&report, &Sid::local_system(), console);
     }
 
     #[test]

@@ -415,6 +415,24 @@ Left on the machines: `C:\rmstsc-gate2` on `nuck10` (the registry and driver lis
 the logs); on the laptop the Driver Kit and the certificate "CN=rmstsc gate2 test driver
 signing" in the user's personal store.
 
+## Plan 6: capture and encode as SYSTEM in a user's session (2026-12-13)
+
+The service of plan 6 runs as SYSTEM in session 0 and starts its screen agent inside the
+session it serves. `just system-test` runs the tests that need SYSTEM on `nuck10`: it builds
+`rmstsc-platform`'s test binary for x64, copies it over SSH and runs the ignored tests from a
+one-off scheduled task as SYSTEM. `test` was logged on at the console (session 2).
+
+| Check | Result |
+|---|---|
+| A program started as SYSTEM from session 0 lands in the console session | Pass: its token is `S-1-5-18`, its session 2, its desktop `Default`; it inherited no handle and no variable |
+| A program started as the session's user | Pass: runs as `test` in session 2, with that user's environment and nothing of the parent's |
+| `LockWorkStation` called from session 0 | Refused, as expected: a session is locked from inside it |
+| Desktop Duplication and the GPU encoder in the SYSTEM program | Pass: `\\.\DISPLAY1` 2560 x 1600, first frame after 28 ms, Intel Quick Sync with GPU input, one key frame of 51 791 bytes in 9.7 ms |
+| The same with `nuck10`'s display asleep | Skipped by the test: "Windows refused to duplicate the screen: the display is off (asleep)". It passed after a client of plan 5's server on 3390 had woken the display |
+
+Not checked: capture as SYSTEM on the lock screen or a UAC prompt (the secure desktop); the
+same inside a session made through the provider; frames per second.
+
 ## Hardware inventory
 
 For plans 2, 3, 5 and 8. Reported only; no code uses it yet.
