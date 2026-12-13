@@ -351,6 +351,70 @@ Not checked: a change of `nuck10`'s display mode during a session (the Resolutio
 desktop the window receives; no setting was changed on `nuck10`); files with `--no-clipboard`;
 a paste with Ctrl+V by a person (the scripted Explorer paste uses the same verb).
 
+## Plan 6, gate 2: upstream's provider and display driver on Windows 11 Pro (2026-12-13)
+
+The question before any plan 6 code: does Windows 11 Pro accept IronRDP's TermService protocol
+provider and its display driver at all? Microsoft documents the provider interfaces for
+Windows Server only. Run on `nuck10` (Windows 11 Pro 10.0.26300 x64, memory integrity on, Secure
+Boot off, test-signing mode off), driven from the laptop over SSH. Everything was removed again
+afterwards.
+
+Built in the fork clone at the pinned commit `4af131df`, unmodified, on the ARM64 laptop for
+`x86_64-pc-windows-msvc` with toolchain 1.100.1:
+
+```
+cargo build --release --locked --target x86_64-pc-windows-msvc -p ironrdp-termsrv -p ironrdp-wtsprotocol-provider
+$env:IRONRDP_IDD_LINK='1'; cargo build --release --locked --target x86_64-pc-windows-msvc -p ironrdp-idd
+```
+
+The driver needs the Windows Driver Kit (10.0.26100, `winget install Microsoft.WindowsWDK.10.0.26100`).
+The driver package: `ironrdp_idd.dll` copied as `IronRdpIdd.dll` beside `IronRdpIdd.inf`,
+`Inf2Cat /driver:<dir> /os:10_X64`, then `signtool sign /fd sha256` on the DLL and the catalog
+with a self-signed code-signing certificate made on the laptop (`New-SelfSignedCertificate
+-Type CodeSigningCert`, key not exportable). Upstream's signing script and its downloaded test
+certificates were not used.
+
+On `nuck10`: the certificate's public part into `LocalMachine\Root` and
+`LocalMachine\TrustedPublisher`; `pnputil /add-driver IronRdpIdd.inf /install`; the listener
+`IRDP-Tcp` registered by hand with the values upstream's `install-side-by-side.ps1` writes
+(a copy of `RDP-Tcp` with `LoadableProtocol_Object={89C7ED1E-25E5-4B15-8F52-AE6DF4A5CEAF}`,
+`PortNumber=4489`, the `Pd*` values cleared, and the CLSID's `InprocServer32` pointing at the
+provider DLL); the companion `ironrdp-termsrv.exe` started as SYSTEM by a scheduled task with
+`IRONRDP_WTS_PROVIDER=1` and `IRONRDP_WTS_LISTEN_ADDR=0.0.0.0:4489`; TermService restarted. The
+client was our headless `rmstsc --port 4489 --no-udp --cert-sha256 <the companion's>` as `test`.
+
+| Check | Result |
+|---|---|
+| The three crates build for x64 with 1.100.1 | Pass. ARM64 builds and the fork's unit tests: not run |
+| `WDF_TIMER_CONFIG` in the driver against `wdftimer.h` (UMDF 2.33) | Same fields, 40 bytes. The other hand-written structures: not compared |
+| Windows 11 Pro loads the provider | Pass. `TerminalServices-RemoteConnectionManager`: "Listener IRDP-Tcp has started listening", "Connection from listener IRDP-Tcp will have terminal class of {89c7ed1e-…}", "WDDM graphics mode is enabled"; the same log says "RD Session Host Server role is not installed". Port 4489 owned by the companion, 3389 still by Windows |
+| The driver package without test-signing mode | Pass: "Driver package added successfully", no reboot. Per session a device `SWD\REMOTEDISPLAYENUM\IRONRDPIDD&SESSIONID_000n`, status OK, in its own `WUDFHost.exe` |
+| A logon with user `test` and no domain | Fails after CredSSP succeeds: Security 4624 type 3 (NTLM, `nuck10\test`), then 4625 type 10 with status `0xC000006D`, sub-status `0xC0000064` (no such user), domain `-`; Windows' text: "The username or password is incorrect. Try again." The session stays at the logon screen |
+| The same with `--domain nuck10`, while `test` is active at the console | The logon is accepted (4624 type 10), then the new session shows "Another user is signed in. If you continue, they'll be disconnected. Do you want to sign in anyway?" and is ended after 30 s (reason code 12). The companion shows nothing before logon, so the client received 0 frames and could not answer. Twice |
+| The same after `tsdiscon` of the console session | Pass: "Session logon succeeded", Explorer in a new session 4 (`irdp-tcp#0`, Active), display 1280 x 720 on the IronRDP driver, 169 bitmap frames in 100 s of an idle desktop. The account's older session 2 stayed disconnected beside it, although `fSingleSessionPerUser=1` |
+| Disconnect, then a new logon | The session stays (Disc). The new logon got a temporary session 6, then "Session reconnection succeeded" for session 4, and session 6 was gone |
+| Logoff of the session | The connection ends; our client's reconnect made a fresh session 5 |
+| Plan 5's `rmstsc-server` inside the provider-made session (started with the user's token, port 3391) | Pass: "capturing the screen display=\\.\DISPLAY2 width=1280 height=720", Intel Quick Sync on the GPU, AVC420, UDP in use, clipboard shared. One frame in 24 s (nothing moved); frames per second under motion not measured. Started by a scheduled task with `/it` it landed in the disconnected session 2 instead and reported "no display is attached to the desktop" |
+| Channels TermService asked the provider for | `RDPDR`, `RDCamera_Device_Enumerator` (a 3 s timeout each time), `PNPDR`, `URBDRC`, `TextInput_ServerToClientDVC`: all refused, the logon completed |
+| The machine's keyboard and mouse devices | "GetInputHandles: failed to open pointer device handle" (`nuck10` has no mouse); the logon went on. Input through the provider: not tried |
+| The password in the provider's and companion's logs | Not present (searched). User names and client addresses are |
+| Undo | Listener, CLSID, TermService's `Environment` value, driver package and device nodes, certificate, firewall rules, tasks and files removed; TermService restarted. The `WinStations` registry export is byte-identical to the one taken before. `test`'s session back at the console with `tscon 2 /dest:console` from a SYSTEM task; plan 5's server on 3390 sends H.264 again |
+
+Control-pipe commands seen, by kind: `start_listen`, `wait_for_incoming` (every 350 ms),
+`accept_connection`, `get_connection_credentials` (several per connection),
+`set_capture_session_id` (from four callbacks), `get_remote_app_settings` (about 25 per
+connection), `open_virtual_channel`, `close_connection`; a broken connection is reported as the
+answer to `wait_for_incoming`.
+
+Not checked: mstsc against the listener; input, sound and clipboard through the provider; a
+second account while the first is connected; an account without the right to log on remotely;
+`SendSAS` into the session; the TermService trace; capture as SYSTEM or on the logon desktop of
+such a session; the same on a released Windows 11 build (`nuck10` runs an Insider build).
+
+Left on the machines: `C:\rmstsc-gate2` on `nuck10` (the registry and driver lists from before,
+the logs); on the laptop the Driver Kit and the certificate "CN=rmstsc gate2 test driver
+signing" in the user's personal store.
+
 ## Hardware inventory
 
 For plans 2, 3, 5 and 8. Reported only; no code uses it yet.
