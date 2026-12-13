@@ -45,12 +45,13 @@ fn process_token() -> io::Result<Token> {
 }
 
 /// The security identifier of the token's user, as bytes. Two SIDs are the same account exactly
-/// when their bytes are equal (this is what `EqualSid` compares).
-fn user_sid(token: &Token) -> io::Result<Vec<u8>> {
+/// when their bytes are equal (this is what `EqualSid` compares). `token` must be a valid token
+/// handle with `TOKEN_QUERY` access, open for the whole call.
+pub(crate) fn user_sid(token: HANDLE) -> io::Result<Vec<u8>> {
     let mut needed = 0u32;
     // SAFETY: a size query: no buffer is passed and `needed` is a valid place for the size. It
     // fails with ERROR_INSUFFICIENT_BUFFER by design; `needed` tells whether it worked.
-    let _ = unsafe { GetTokenInformation(token.0, TokenUser, None, 0, &mut needed) };
+    let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut needed) };
     let needed = usize::try_from(needed).map_err(io::Error::other)?;
     if needed < size_of::<TOKEN_USER>() {
         return Err(io::Error::other("GetTokenInformation(TokenUser) reported no size"));
@@ -61,7 +62,7 @@ fn user_sid(token: &Token) -> io::Result<Vec<u8>> {
     let len = u32::try_from(byte_len).map_err(io::Error::other)?;
     let mut written = 0u32;
     // SAFETY: `buffer` is writable for `len` bytes, aligned for TOKEN_USER, and outlives the call.
-    unsafe { GetTokenInformation(token.0, TokenUser, Some(buffer.as_mut_ptr().cast()), len, &mut written) }
+    unsafe { GetTokenInformation(token, TokenUser, Some(buffer.as_mut_ptr().cast()), len, &mut written) }
         .map_err(os_error)?;
     // SAFETY: on success the buffer starts with a TOKEN_USER (aligned, see above).
     let sid = unsafe { (*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid };
@@ -80,7 +81,7 @@ fn user_sid(token: &Token) -> io::Result<Vec<u8>> {
 
 /// The SID of the account this process runs as.
 pub(crate) fn current_user_sid() -> io::Result<Vec<u8>> {
-    user_sid(&process_token()?)
+    user_sid(process_token()?.0)
 }
 
 pub fn check_account(username: &str, domain: Option<&str>, password: &str) -> io::Result<AccountCheck> {
@@ -106,7 +107,7 @@ pub fn check_account(username: &str, domain: Option<&str>, password: &str) -> io
         return Ok(AccountCheck::Refused { code: u32::from_ne_bytes(error.code().0.to_ne_bytes()) });
     }
     let token = Token(handle);
-    if user_sid(&token)? == current_user_sid()? { Ok(AccountCheck::CurrentUser) } else { Ok(AccountCheck::OtherAccount) }
+    if user_sid(token.0)? == current_user_sid()? { Ok(AccountCheck::CurrentUser) } else { Ok(AccountCheck::OtherAccount) }
 }
 
 #[cfg(test)]

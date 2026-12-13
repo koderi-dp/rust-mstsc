@@ -71,6 +71,12 @@ windows = { workspace = true, features = [
     "Win32_Media_KernelStreaming",
     "Win32_Media_Multimedia",
     "Win32_System_Performance",
+    # Sessions, starting programs in them and the agents' pipes (`session`, `pipe`): environment
+    # blocks for a token, named pipes, their access lists read back, locking a workstation.
+    "Win32_System_Environment",
+    "Win32_System_Pipes",
+    "Win32_Security_Authorization",
+    "Win32_System_Shutdown",
 ] }
 
 [target.'cfg(windows)'.dev-dependencies]

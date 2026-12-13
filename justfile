@@ -31,6 +31,51 @@ e2e:
     cargo test -p rmstsc-session --test e2e_reconnect --test e2e_input -- --test-threads=1
     cargo test -p rmstsc-server --test e2e_server -- --test-threads=1
 
+# The test machine for tests that need SYSTEM (plan 6): key login as Administrator over Windows'
+# OpenSSH; its remote shell is cmd.
+nuck10 := "Administrator@nuck10"
+nuck10_key := "~/.ssh/nuck10_admin_ed25519"
+nuck10_dir := 'C:\rmstsc-systemtest'
+
+# Tests that need SYSTEM in session 0 (`#[ignore]`d under `just test`) on nuck10, which is x64:
+# builds rmstsc-platform's test binary for x64, copies it there, runs the tests whose names
+# contain `filter` with `--ignored` from a one-off scheduled task as SYSTEM, copies the output
+# back and fails if they failed. The launch tests also need a user logged on at nuck10's console.
+[windows]
+[script("C:/Program Files/Git/bin/bash.exe", "-euo", "pipefail")]
+system-test filter="system_tests::":
+    key="{{nuck10_key}}"; key="${key/#\~/$HOME}"
+    opts=(-i "$key" -o PreferredAuthentications=publickey -o BatchMode=yes)
+    remote() { C:/Windows/System32/OpenSSH/ssh.exe "${opts[@]}" "{{nuck10}}" "$@"; }
+    copy() { C:/Windows/System32/OpenSSH/scp.exe "${opts[@]}" "$@"; }
+    dir='{{nuck10_dir}}'; task=rmstsc-systemtest; work=$(mktemp -d)
+    # The unit-test binary for x64, found in cargo's messages (the only artifact with an executable).
+    exe=$(cargo test -p rmstsc-platform --lib --no-run --target x86_64-pc-windows-msvc --message-format=json \
+        | grep '"reason":"compiler-artifact"' | grep -o '"executable":"[^"]*rmstsc_platform[^"]*"' | tail -1 \
+        | sed 's/^"executable":"//; s/"$//; s/\\\\/\//g')
+    [ -n "$exe" ] || { echo "error: cargo named no test executable for rmstsc-platform" >&2; exit 1; }
+    # What the task runs: the marker variable lets the launch tests check that no variable of the
+    # parent reaches a started program; the exit code is written last, by rename, when done.
+    printf '%s\r\n' '@echo off' 'set RMSTSC_SYSTEM_TEST=1' "cd /d $dir" \
+        'rmstsc-platform-tests.exe --ignored --test-threads=1 {{filter}} > output.txt 2>&1' \
+        '> exitcode.tmp echo %ERRORLEVEL%' 'move /y exitcode.tmp exitcode.txt > nul' > "$work/run.cmd"
+    remote "if not exist $dir mkdir $dir"
+    remote "del /q $dir\\output.txt $dir\\exitcode.txt $dir\\exitcode.tmp 2> nul & exit 0"
+    copy "$exe" "{{nuck10}}:${dir//\\//}/rmstsc-platform-tests.exe"
+    copy "$work/run.cmd" "{{nuck10}}:${dir//\\//}/run.cmd"
+    trap 'remote "schtasks /delete /tn $task /f > nul 2>&1 & exit 0" || true; rm -rf "$work"' EXIT
+    remote "schtasks /create /tn $task /ru SYSTEM /rl HIGHEST /sc once /st 00:00 /tr $dir\\run.cmd /f"
+    remote "schtasks /run /tn $task"
+    for _ in $(seq 1 300); do
+        remote "if exist $dir\\exitcode.txt (exit 0) else (exit 1)" && break
+        sleep 2
+    done
+    remote "if exist $dir\\exitcode.txt (exit 0) else (exit 1)" || { echo "error: the tests did not finish within 10 minutes" >&2; exit 1; }
+    copy "{{nuck10}}:${dir//\\//}/output.txt" "$work/output.txt"
+    cat "$work/output.txt"
+    code=$(remote "type $dir\\exitcode.txt" | tr -d '\r\n ')
+    [ "$code" = 0 ] || { echo "error: the SYSTEM tests failed on nuck10 (exit code $code)" >&2; exit 1; }
+
 # Run the windowed client, for example: just gui <host> --user <name>
 gui *args:
     cargo run -p rmstsc-gui -- {{args}}

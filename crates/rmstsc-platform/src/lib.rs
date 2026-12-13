@@ -16,7 +16,9 @@ mod gpu_share;
 pub mod inject;
 mod link;
 pub mod logon;
+pub mod pipe;
 pub mod power;
+pub mod session;
 pub mod sound;
 mod ui_font;
 #[cfg(target_os = "linux")]

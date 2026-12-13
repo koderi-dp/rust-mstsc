@@ -103,7 +103,7 @@ pub(crate) fn check_interactive() -> Result<(), CaptureError> {
 }
 
 /// The name of a desktop (`Default`, `Winlogon`, `Screen-saver`).
-fn desktop_name(desktop: HANDLE) -> Option<String> {
+pub(crate) fn desktop_name(desktop: HANDLE) -> Option<String> {
     let mut name = [0u16; 128];
     let size = u32::try_from(size_of_val(&name)).unwrap_or(0);
     // SAFETY: `name` is writable for `size` bytes and outlives the call; the handle is valid.
