@@ -489,6 +489,31 @@ bringing up the security screen, the password typed on the lock screen, a UAC pr
 secure desktop accepted from the client (on a machine that shows it there), no stuck Ctrl or
 Alt afterwards, the GDI copies (never used here), frames per second on the secure desktop.
 
+## Plan 6: clipboard and sound through the user agent (2026-12-14)
+
+The service installed on `nuck10` with `--dev-console-session`; `test` logged on at the console.
+Our window client on the laptop connected on port 3391 as `test`, started and ended by a script
+(nobody typed or listened).
+
+| Check | Result |
+|---|---|
+| `just system-test the_user_agent_started_as_the_console_user` (as SYSTEM in session 0) | Pass: the real `agent --user` started as `test` in session 2 over the real pipe, linked, shared the clipboard, opened a sound capture (48 kHz, 2 channels, float) and ended after the goodbye |
+| Processes | Without a client: the service (session 0) and the screen agent (session 2). With a client: also `agent --user` in session 2. After the client left: the user agent ended within 15 ms of the service's notice |
+| Text, laptop to `nuck10` | A text put on the laptop's clipboard was read from the clipboard in `test`'s session |
+| Text, `nuck10` to laptop | A text put on the clipboard in `test`'s session was read from the laptop's clipboard |
+| A sound played in `test`'s session (`tada.wav`) | The client opened its playback device when the sound started. Not listened to |
+| The user agent killed during a session | A new one was linked 50 ms after the service noticed; the client stayed connected and a text copied afterwards arrived on `nuck10` |
+| The user agent's log (`%LOCALAPPDATA%\rmstsc-server\user-agent.log` of `test`) | Written by the agent as the user; start, shares and captures by number, no clipboard contents |
+| `uninstall --firewall --remove-data` | Service, firewall rules and data directory removed |
+
+Seen and not yet dealt with: the user agent's log stays in the user's profile after the
+uninstall; the agent's log shows two sound captures opened half a second apart at the start of
+a session.
+
+Not checked: an image and a file each way, the sound heard, a logoff and another logon during
+or between client sessions, a client whose account is not the one logged on, the clipboard and
+sound paused while the secure desktop is in front (not wired yet).
+
 ## Hardware inventory
 
 For plans 2, 3, 5 and 8. Reported only; no code uses it yet.
