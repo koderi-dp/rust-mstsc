@@ -26,6 +26,12 @@ impl Sid {
         Self(vec![1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0])
     }
 
+    /// The `NetworkService` account (`S-1-5-20`), which Windows' Remote Desktop service
+    /// (`TermService`) runs as, and with it the protocol provider it loads (plan 6).
+    pub fn network_service() -> Self {
+        Self(vec![1, 1, 0, 0, 0, 0, 0, 5, 20, 0, 0, 0])
+    }
+
     /// A SID from its binary form. Fails unless the bytes are one well-formed SID: revision 1, at
     /// most 15 sub-authorities, and exactly as long as they say.
     pub fn from_bytes(bytes: Vec<u8>) -> io::Result<Self> {
@@ -306,6 +312,7 @@ mod tests {
     #[test]
     fn a_sid_is_checked_and_written_in_its_string_form() {
         assert_eq!(Sid::local_system().to_string(), "S-1-5-18");
+        assert_eq!(Sid::network_service().to_string(), "S-1-5-20");
         let bytes = vec![1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 0x02, 0, 0];
         assert_eq!(Sid::from_bytes(bytes).expect("well formed").to_string(), "S-1-5-32-544");
         assert!(Sid::from_bytes(vec![1, 1, 0, 0, 0, 0, 0, 5]).is_err(), "too short for its count");

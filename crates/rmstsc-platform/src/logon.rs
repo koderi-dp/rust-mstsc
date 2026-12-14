@@ -88,6 +88,42 @@ pub fn check_account_against(
     }
 }
 
+/// A user account as the OS names it: its own spelling of the name, the domain it belongs to
+/// (for a local account, the machine's name) and its security identifier.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ResolvedAccount {
+    pub name: String,
+    pub domain: String,
+    pub sid: crate::session::Sid,
+}
+
+/// Only the SID: the name and the domain identify a user and stay out of debug output.
+impl std::fmt::Debug for ResolvedAccount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedAccount").field("sid", &self.sid).finish_non_exhaustive()
+    }
+}
+
+/// Finds the user account a logon names: `username` as the client typed it (a plain name, a UPN
+/// `user@domain`, or `DOMAIN\user`) with the domain the client sent, if any (an empty domain or
+/// `.` counts as none). For the service (plan 6): Windows' logon needs the domain filled in,
+/// which a client may leave empty and CredSSP's NTLM still resolves. No password is involved and
+/// nothing is logged on, so no account's lockout counter moves. `NotFound` for an account the OS
+/// does not know; `InvalidInput` for a name that is not a user's (a group, a computer). The error
+/// messages do not repeat the name. Windows: `LookupAccountNameW`, then `LookupAccountSidW` for
+/// the account's own spelling and domain. Elsewhere an `Unsupported` error.
+pub fn resolve_account(username: &str, domain: Option<&str>) -> std::io::Result<ResolvedAccount> {
+    #[cfg(windows)]
+    {
+        crate::windows::logon::resolve_account(username, domain)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (username, domain);
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "looking up a Windows account is possible on Windows only"))
+    }
+}
+
 /// The name of the account this process runs as, for messages only (the check compares security
 /// identifiers, not names). Windows: `DOMAIN\user` from the environment, or the user name alone
 /// without a domain. `None` where it cannot be told.
@@ -119,5 +155,6 @@ mod tests {
         let error = check_account_against("user", None, "not-a-password", &system).err().map(|e| e.kind());
         assert_eq!(error, Some(std::io::ErrorKind::Unsupported));
         assert_eq!(current_account_name(), None);
+        assert_eq!(resolve_account("user", None).err().map(|e| e.kind()), Some(std::io::ErrorKind::Unsupported));
     }
 }

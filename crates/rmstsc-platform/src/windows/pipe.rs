@@ -25,8 +25,9 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
 use windows::Win32::Security::{
-    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, AddAccessAllowedAce, DACL_SECURITY_INFORMATION, GetAce, InitializeAcl,
-    InitializeSecurityDescriptor, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SetSecurityDescriptorDacl,
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, AddAccessAllowedAce, DACL_SECURITY_INFORMATION, GetAce, GetLengthSid, InitializeAcl,
+    InitializeSecurityDescriptor, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
+    SetSecurityDescriptorDacl,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE, OPEN_EXISTING,
@@ -214,6 +215,43 @@ impl Listener {
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "no instance of the pipe waits for a client"))?;
         access_list(raw(instance))
     }
+
+    pub fn owner(&self) -> io::Result<Sid> {
+        let instance = self
+            .waiting
+            .as_ref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "no instance of the pipe waits for a client"))?;
+        owner(raw(instance))
+    }
+}
+
+/// The owner of a pipe handle.
+fn owner(handle: HANDLE) -> io::Result<Sid> {
+    let mut owner = PSID::default();
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: the handle is open with READ_CONTROL (part of a pipe server's access); `owner` and
+    // `descriptor` are valid places for the results. The descriptor is freed with LocalFree below;
+    // `owner` points into it.
+    let status = unsafe {
+        GetSecurityInfo(handle, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION, Some(&mut owner), None, None, None, Some(&mut descriptor))
+    };
+    if status.is_err() {
+        return Err(io::Error::from_raw_os_error(i32::try_from(status.0).unwrap_or(0)));
+    }
+    let sid = if owner.0.is_null() {
+        Err(io::Error::other("the pipe has no owner"))
+    } else {
+        // SAFETY: a non-null owner from GetSecurityInfo is a valid SID while its descriptor lives.
+        let len = usize::try_from(unsafe { GetLengthSid(owner) }).unwrap_or(0);
+        // SAFETY: the SID's `len` bytes lie inside the descriptor, which lives until LocalFree below
+        // and is not written to meanwhile; they are copied out at once.
+        let bytes = unsafe { std::slice::from_raw_parts(owner.0.cast::<u8>(), len) }.to_vec();
+        Sid::from_bytes(bytes)
+    };
+    // SAFETY: the descriptor was allocated by GetSecurityInfo for us and is freed once, here;
+    // nothing points into it any more (the SID was copied).
+    let _ = unsafe { LocalFree(Some(HLOCAL(descriptor.0))) };
+    sid
 }
 
 /// Waits for a client on `instance`, at most `timeout`.
@@ -586,6 +624,36 @@ mod tests {
         assert_eq!(refused, Some(io::ErrorKind::PermissionDenied));
     }
 
+    /// The administrators group, S-1-5-32-544.
+    fn administrators() -> Sid {
+        Sid::from_bytes(vec![1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 0x02, 0, 0]).expect("a SID")
+    }
+
+    /// The control pipe of plan 6 task 11, as the service makes it: many instances, open to SYSTEM
+    /// and NetworkService (TermService's account) besides its creator. The access list as the OS
+    /// holds it names exactly those; an identity that is none of them is refused; the owner is
+    /// the creator's default owner (the user, or the administrators group in an elevated
+    /// process), which the provider's check of the pipe reads.
+    #[test]
+    fn the_control_pipe_admits_system_and_network_service_and_names_its_owner() {
+        let name = unique_name("control");
+        let me = Sid::current_user().expect("this account");
+        let listener = PipeListener::create(&name, &[Sid::local_system(), Sid::network_service()], Instances::Many).expect("pipe");
+        let mut expected = vec![AccessEntry { sid: me.clone(), access: PipeAccess::Full }];
+        if me != Sid::local_system() {
+            expected.push(AccessEntry { sid: Sid::local_system(), access: PipeAccess::ReadWrite });
+        }
+        expected.push(AccessEntry { sid: Sid::network_service(), access: PipeAccess::ReadWrite });
+        assert_eq!(listener.access_list().expect("read back"), expected);
+        let owner = listener.owner().expect("the owner");
+        assert!(owner == me || owner == administrators(), "owned by {owner}, this account is {me}");
+
+        let refused = std::thread::spawn(move || as_restricted(|| PipeClientEnd::connect(&name, WAIT).err().map(|e| e.kind())))
+            .join()
+            .expect("the restricted client ran");
+        assert_eq!(refused, Some(io::ErrorKind::PermissionDenied));
+    }
+
     #[test]
     fn a_pipe_that_lists_only_another_account_keeps_its_creator_but_no_one_else() {
         let name = unique_name("system-only");
@@ -707,6 +775,20 @@ mod tests {
         let mut rest = Vec::new();
         assert_eq!(writer.read_to_end(&mut rest).expect("end of stream"), 0);
         assert_eq!(writer.write(b"z").err().map(|e| e.kind()), Some(io::ErrorKind::BrokenPipe));
+    }
+
+    /// What IronRDP's provider checks before it sends a command (`verify_pipe_server` in the
+    /// fork): the control pipe the service makes as SYSTEM is owned by SYSTEM or the
+    /// administrators group.
+    #[test]
+    #[ignore = "needs SYSTEM: run by `just system-test` on nuck10"]
+    fn a_control_pipe_made_as_system_is_owned_by_system_or_administrators() {
+        assert_eq!(Sid::current_user().expect("this account"), Sid::local_system(), "run as SYSTEM");
+        let name = unique_name("control-system");
+        let listener = PipeListener::create(&name, &[Sid::local_system(), Sid::network_service()], Instances::Many).expect("pipe");
+        let owner = listener.owner().expect("the owner");
+        println!("the control pipe's owner: {owner}");
+        assert!(owner == Sid::local_system() || owner == administrators(), "owned by {owner}");
     }
 
     #[test]

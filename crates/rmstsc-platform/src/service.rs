@@ -111,6 +111,24 @@ pub fn run_service(name: &str, main: ServiceMain) -> io::Result<()> {
     }
 }
 
+/// The process the service manager names as the running service `name`'s (Windows:
+/// `QueryServiceStatusEx`; for a service in a shared host process, that host process). `Ok(None)`
+/// while the service does not run; `NotFound` when there is no such service. Any account may ask.
+/// For the server's control pipe (plan 6): only the process of Windows' Remote Desktop service
+/// (`TermService`), which loads the protocol provider, is answered. `Unsupported` on every OS but
+/// Windows.
+pub fn service_process_id(name: &str) -> io::Result<Option<u32>> {
+    #[cfg(windows)]
+    {
+        crate::windows::install::service_process_id(name)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = name;
+        Err(io::Error::new(io::ErrorKind::Unsupported, "services are supported on Windows only"))
+    }
+}
+
 #[cfg(windows)]
 impl ServiceContext {
     pub(crate) fn new(controls: mpsc::Receiver<ServiceControl>, status: crate::windows::service::Status) -> Self {
@@ -135,6 +153,22 @@ mod tests {
         // Pause, continue, parameter change, power events: not taken.
         for code in [2, 3, 6, 13, 15] {
             assert_eq!(control_from_raw(code, 0, None), Handled::NotImplemented, "{code}");
+        }
+    }
+
+    /// RPCSS runs on every Windows machine from boot to shutdown; no service has this name.
+    #[test]
+    fn the_service_manager_names_a_running_services_process() {
+        if cfg!(windows) {
+            let rpc = service_process_id("RpcSs").expect("asked").expect("RPCSS runs");
+            assert!(rpc != 0 && rpc != std::process::id(), "{rpc}");
+            assert_eq!(service_process_id("RpcSs").expect("again"), Some(rpc), "the same process twice");
+            let missing = service_process_id("rmstsc-no-such-service").err().map(|e| e.kind());
+            assert_eq!(missing, Some(io::ErrorKind::NotFound));
+            // Printed only: whether Windows' Remote Desktop service runs on this machine.
+            println!("TermService: {:?}", service_process_id("TermService"));
+        } else {
+            assert_eq!(service_process_id("TermService").err().map(|e| e.kind()), Some(io::ErrorKind::Unsupported));
         }
     }
 

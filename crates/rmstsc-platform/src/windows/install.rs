@@ -24,7 +24,8 @@ use windows::Win32::Security::Authorization::{
 use windows::Win32::Security::{ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
 use windows::Win32::System::Services::{
     ChangeServiceConfig2W, CloseServiceHandle, ControlService, CreateServiceW, DeleteService, OpenSCManagerW, OpenServiceW,
-    QueryServiceStatus, SC_ACTION, SC_ACTION_RESTART, SC_HANDLE, SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE, SERVICE_ALL_ACCESS,
+    QueryServiceStatus, QueryServiceStatusEx, SC_ACTION, SC_ACTION_RESTART, SC_HANDLE, SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE,
+    SC_STATUS_PROCESS_INFO, SERVICE_ALL_ACCESS, SERVICE_RUNNING, SERVICE_STATUS_PROCESS,
     SERVICE_AUTO_START, SERVICE_CONFIG_DESCRIPTION, SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
     SERVICE_CONTROL_STOP, SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONS_FLAG, SERVICE_FAILURE_ACTIONSW,
     SERVICE_QUERY_STATUS, SERVICE_START, SERVICE_STATUS, SERVICE_STOP, SERVICE_STOPPED, SERVICE_WIN32_OWN_PROCESS, StartServiceW,
@@ -191,6 +192,21 @@ pub fn delete_service(name: &str, stop_within: Duration) -> io::Result<bool> {
         Err(e) if is_win32(&e, ERROR_SERVICE_MARKED_FOR_DELETE) => Ok(true),
         Err(e) => Err(sc_error(&e)),
     }
+}
+
+pub fn service_process_id(name: &str) -> io::Result<Option<u32>> {
+    let manager = open_manager(SC_MANAGER_CONNECT)?;
+    let service = open_service(&manager, name, SERVICE_QUERY_STATUS)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no service named {name}")))?;
+    let mut status = SERVICE_STATUS_PROCESS::default();
+    let mut needed = 0u32;
+    // SAFETY: `status` is a plain structure of integers, valid for any bytes; the slice covers
+    // exactly it and is not used otherwise while it exists.
+    let bytes = unsafe { std::slice::from_raw_parts_mut(std::ptr::from_mut(&mut status).cast::<u8>(), size_of::<SERVICE_STATUS_PROCESS>()) };
+    // SAFETY: the handle is open with SERVICE_QUERY_STATUS; `bytes` is writable and as large as the
+    // SERVICE_STATUS_PROCESS this level writes; `needed` is a valid place for the size.
+    unsafe { QueryServiceStatusEx(service.0, SC_STATUS_PROCESS_INFO, Some(bytes), &mut needed) }.map_err(|e| sc_error(&e))?;
+    Ok((status.dwCurrentState == SERVICE_RUNNING && status.dwProcessId != 0).then_some(status.dwProcessId))
 }
 
 pub fn service_exists(name: &str) -> io::Result<bool> {

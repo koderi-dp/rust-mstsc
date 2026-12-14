@@ -101,6 +101,21 @@ impl PipeListener {
             match self._never {}
         }
     }
+
+    /// The owner of the instance waiting for a client, as the OS holds it: the creating token's
+    /// default owner (for SYSTEM, the administrators group; for an ordinary user, the user).
+    /// IronRDP's protocol provider talks to a control pipe only if it is owned by SYSTEM or the
+    /// administrators group. `NotConnected` when no instance waits.
+    pub fn owner(&self) -> io::Result<Sid> {
+        #[cfg(windows)]
+        {
+            self.inner.owner()
+        }
+        #[cfg(not(windows))]
+        {
+            match self._never {}
+        }
+    }
 }
 
 /// The server's end of one connection.
