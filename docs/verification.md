@@ -514,6 +514,49 @@ Not checked: an image and a file each way, the sound heard, a logoff and another
 or between client sessions, a client whose account is not the one logged on, the clipboard and
 sound paused while the secure desktop is in front (not wired yet).
 
+## Plan 6: a logon through our service becomes a Windows session (2026-12-14)
+
+Our service (`rmstsc-server service`, no development switch) with the fork's provider at
+`58d5f6ef` inside TermService on `nuck10`, and gate 2's signed driver package. Registered by
+hand as in gate 2: listener `RMSTSC-Tcp` (a copy of `RDP-Tcp` with the provider's CLSID, port
+3391, the `Pd*` values cleared), the CLSID's `InprocServer32`, the driver with `pnputil`,
+`C:\ProgramData\IronRDPDisplay` with upstream's access list, the provider's debug log through
+TermService's `Environment`; TermService restarted. The client was our window, started by a
+script as `test` without a domain, 1280 x 800. Everything was removed again afterwards.
+
+| Check | Result |
+|---|---|
+| The provider against our control pipe | It talks to it: no refusal of the pipe's owner in the provider's log, no refused caller in ours. "Listener RMSTSC-Tcp has started listening"; 3389 stayed with Windows |
+| A logon as `test` with no domain | Windows logged `4624` type 10 for `nuck10\test`: the domain was filled in. Gate 2's "no such user" did not occur |
+| The order in our log | A logon passed CredSSP, Windows took it, the credentials were handed over, Windows named the session (0.4 s after CredSSP), the display's size was asked for, the screen agent started in the session (1 s) and captured `\\.\DISPLAY1` at 1280 x 800 with Quick Sync |
+| With `test` active at the console | The client saw the logon desktop of the new session with "Another user is signed in ... sign in anyway?" and its Yes and No buttons, which gate 2's companion could not show. After Yes: "Please wait for nuck10\test to respond" |
+| With `test`'s console session disconnected | Logged on in 0.4 s to a new session 8; the client saw the desktop (taskbar, icons). The user agent started in it. The older session 2 stayed disconnected beside it, as in gate 2 |
+| Channels Windows asked for | `RDPDR`, `RDCamera_Device_Enumerator`, `PNPDR`, `URBDRC`, `TextInput_ServerToClientDVC` refused; the logon completed |
+| The client leaves | Windows is told the connection broke and closes it; both agents end; the session stays, disconnected |
+| Commands in the provider's log (two logons, 6 minutes) | `start_listen` 1, `wait_for_incoming` 1074, `accept_connection` 6, `get_connection_credentials` 4, `get_remote_app_settings` 178, `set_capture_session_id` 14, `open_virtual_channel` 14, `close_connection` 4 |
+| The password in the provider's and our logs | Not present (searched) |
+| Undo | The `WinStations` registry export is byte-identical to the one taken before; services and firewall rules the same; no driver package, no `Environment` value; 3389 listens; `test`'s session 2 back at the console, not locked; plan 5's server still runs in it |
+
+Seen and not yet dealt with:
+
+- The service's first start failed with "cannot listen on 0.0.0.0:3391: only one usage of each
+  socket address"; the service manager started it again 5 s later and it listened. What held
+  the port is not known.
+- Sound in the new session: "the user agent's sound capture failed" (`0x80040154`, then
+  `0x80070057`), every second. A session made this way has no sound output device.
+- Before the agent is linked the service logs "cannot read the display's size", "cannot keep
+  the display on" and "the system refused injected input"; at the end "the H.264 encoder
+  failed ... no new H.264 encoder" as an error, although only the client left.
+- The provider's log: "Failed to create AgileReference for connection callback", no pointer
+  device (no mouse on `nuck10`), and it could not start `WUDFRd` (access denied). The logon
+  went on.
+
+Not checked: typing and the mouse in the session beyond one click; the clipboard there; a
+resize; rejoining a disconnected session; a second account; a wrong password against this
+mode; the control pipe's owner read by the SYSTEM test; frames per second; mstsc.
+
+Left on `nuck10`: `C:\rmstsc-t11` (the lists from before, the logs, the builds and scripts).
+
 ## Hardware inventory
 
 For plans 2, 3, 5 and 8. Reported only; no code uses it yet.
