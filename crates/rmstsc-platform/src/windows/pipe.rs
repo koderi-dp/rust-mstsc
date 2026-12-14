@@ -562,6 +562,30 @@ mod tests {
         assert_eq!(&client.join().expect("the client ran"), b"pong");
     }
 
+    /// The user agent's pipe (plan 6 task 8): the service (SYSTEM, its creator) lists SYSTEM and
+    /// the user logged on in the session. Made here by this test's account, with another user's
+    /// SID standing for the session's user: the access list as the OS holds it names exactly the
+    /// creator, SYSTEM and that user, and an identity that is none of them is refused.
+    #[test]
+    fn a_user_agents_pipe_admits_system_and_that_user_only() {
+        let name = unique_name("user-agent");
+        let me = Sid::current_user().expect("this account");
+        // S-1-5-21-1-2-3-1001: an account of another (made-up) domain.
+        let user = Sid::from_bytes(vec![1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 0xE9, 3, 0, 0]).expect("a SID");
+        let listener = PipeListener::create(&name, &[Sid::local_system(), user.clone()], Instances::Single).expect("pipe");
+        let mut expected = vec![AccessEntry { sid: me.clone(), access: PipeAccess::Full }];
+        if me != Sid::local_system() {
+            expected.push(AccessEntry { sid: Sid::local_system(), access: PipeAccess::ReadWrite });
+        }
+        expected.push(AccessEntry { sid: user, access: PipeAccess::ReadWrite });
+        assert_eq!(listener.access_list().expect("read back"), expected);
+
+        let refused = std::thread::spawn(move || as_restricted(|| PipeClientEnd::connect(&name, WAIT).err().map(|e| e.kind())))
+            .join()
+            .expect("the restricted client ran");
+        assert_eq!(refused, Some(io::ErrorKind::PermissionDenied));
+    }
+
     #[test]
     fn a_pipe_that_lists_only_another_account_keeps_its_creator_but_no_one_else() {
         let name = unique_name("system-only");
