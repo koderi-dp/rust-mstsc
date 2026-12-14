@@ -22,7 +22,8 @@ use super::*;
 use crate::auth::{AccountChecker, AllowedAccount, validate_allowed_account};
 use crate::link::memory::{self, Cut};
 use crate::link::protocol::LinkError;
-use crate::link::tests::{RecordingSink, Session, inputs, wait_until};
+use crate::link::tests::{Clip, ClientEnd, FakeUserClipboard, FakeUserSound, RecordingSink, Session, ToClient, inputs, wait_until};
+use crate::link::{CLIPBOARD_CAPABILITIES, UserAgentServer};
 use crate::pattern::PatternScreen;
 use crate::input::InputSink as _;
 
@@ -64,6 +65,8 @@ impl SessionSource for FakeSessions {
 /// One agent the fake launcher started: the real agent loop on a thread.
 struct FakeAgent {
     session: u32,
+    /// Whose user agent it is; `None` for a screen agent.
+    user: Option<Sid>,
     cut: Cut,
     done: Arc<AtomicBool>,
     killed: Arc<AtomicBool>,
@@ -78,11 +81,30 @@ struct FakeLauncher {
     agents: Mutex<Vec<FakeAgent>>,
     /// Makes each agent's loop instead of the test pattern's.
     make: Option<Box<dyn Fn() -> AgentServer + Send + Sync>>,
+    /// The user agents: the real user agent loop over the fake user clipboard and sound.
+    user_agents: Mutex<Vec<FakeAgent>>,
+    user_clipboard: FakeUserClipboard,
+    user_sound: FakeUserSound,
+    /// When set, a user agent's end of its link (and its "has ended" flag) goes here instead of
+    /// to a user agent loop: the test speaks for the agent.
+    raw_user: Mutex<Option<RawUserAgents>>,
 }
+
+/// Where the user agents' ends of their links go when the test speaks for them.
+type RawUserAgents = std::sync::mpsc::Sender<(Streams, Arc<AtomicBool>)>;
 
 impl FakeLauncher {
     fn new() -> Arc<Self> {
-        Arc::new(Self { screen: Arc::new(PatternScreen::new(WIDTH, HEIGHT)), sink: Arc::default(), agents: Mutex::default(), make: None })
+        Arc::new(Self {
+            screen: Arc::new(PatternScreen::new(WIDTH, HEIGHT)),
+            sink: Arc::default(),
+            agents: Mutex::default(),
+            make: None,
+            user_agents: Mutex::default(),
+            user_clipboard: FakeUserClipboard::default(),
+            user_sound: FakeUserSound::default(),
+            raw_user: Mutex::default(),
+        })
     }
 
     /// Agents whose loops `make` makes.
@@ -92,7 +114,29 @@ impl FakeLauncher {
             sink: Arc::default(),
             agents: Mutex::default(),
             make: Some(Box::new(make)),
+            user_agents: Mutex::default(),
+            user_clipboard: FakeUserClipboard::default(),
+            user_sound: FakeUserSound::default(),
+            raw_user: Mutex::default(),
         })
+    }
+
+    /// The sessions and accounts user agents were started in and as, in order.
+    fn user_starts(&self) -> Vec<(u32, Sid)> {
+        self.user_agents.lock().unwrap().iter().map(|a| (a.session, a.user.clone().unwrap())).collect()
+    }
+
+    fn user_done(&self, n: usize) -> bool {
+        self.user_agents.lock().unwrap()[n].done.load(Ordering::SeqCst)
+    }
+
+    fn user_killed(&self, n: usize) -> bool {
+        self.user_agents.lock().unwrap()[n].killed.load(Ordering::SeqCst)
+    }
+
+    /// User agent `n`'s process dies (its pipe breaks).
+    fn user_crash(&self, n: usize) {
+        self.user_agents.lock().unwrap()[n].cut.cut();
     }
 
     /// The sessions agents were started in, in order.
@@ -168,7 +212,33 @@ impl AgentLauncher for FakeLauncher {
         };
         let mut agents = self.agents.lock().unwrap();
         let id = 1000 + u32::try_from(agents.len()).unwrap();
-        agents.push(FakeAgent { session, cut: cut.clone(), done: done.clone(), killed: killed.clone(), served: Some(served) });
+        agents.push(FakeAgent { session, user: None, cut: cut.clone(), done: done.clone(), killed: killed.clone(), served: Some(served) });
+        Ok(StartedAgent { streams: service, process: Box::new(FakeProcess { id, cut, done, killed }) })
+    }
+
+    fn start_user(&self, session: u32, user: &Sid) -> io::Result<StartedAgent> {
+        let (service, agent, cut) = memory::duplex();
+        let done = Arc::new(AtomicBool::new(false));
+        let killed = Arc::new(AtomicBool::new(false));
+        let raw = self.raw_user.lock().unwrap().clone();
+        let served = match raw {
+            Some(raw) => {
+                raw.send((agent, done.clone())).unwrap();
+                None
+            }
+            None => {
+                let server = UserAgentServer::new(Arc::new(self.user_clipboard.clone()), Arc::new(self.user_sound.clone()));
+                let done = done.clone();
+                Some(std::thread::spawn(move || {
+                    let result = server.serve(agent);
+                    done.store(true, Ordering::SeqCst);
+                    result
+                }))
+            }
+        };
+        let mut agents = self.user_agents.lock().unwrap();
+        let id = 2000 + u32::try_from(agents.len()).unwrap();
+        agents.push(FakeAgent { session, user: Some(user.clone()), cut: cut.clone(), done: done.clone(), killed: killed.clone(), served });
         Ok(StartedAgent { streams: service, process: Box::new(FakeProcess { id, cut, done, killed }) })
     }
 }
@@ -882,6 +952,54 @@ mod system_tests {
         print_agent_log(&dir);
     }
 
+    /// The real `agent --user` subcommand, started by the real launcher as the user logged on at
+    /// the console, over a pipe that admits SYSTEM and that user only: the pipe's ends check each
+    /// other, a clipboard share starts and stops on it (nothing is read from or put on the
+    /// user's clipboard: no session drives it), a sound capture opens and gives packets (or says
+    /// why not), and the agent ends with the link's goodbye.
+    #[test]
+    #[ignore = "needs SYSTEM in session 0, a user at the console and rmstsc-server.exe beside the test binary: run by `just system-test` on nuck10"]
+    fn the_user_agent_started_as_the_console_user_shares_the_clipboard_and_captures_the_sound() {
+        use crate::{ClipboardAccess as _, SoundAccess as _};
+        assert_eq!(current_session_id().expect("this session"), 0, "run as SYSTEM in session 0 (just system-test)");
+        assert_eq!(Sid::current_user().expect("this account"), Sid::local_system(), "run as SYSTEM");
+        let console = console_session_id().expect("asked").expect("a session at the console");
+        let user = rmstsc_platform::session::session_info(console).expect("the console session").user.expect("a user logged on at the console");
+        let dir = std::env::current_exe().expect("the test binary").parent().expect("a folder").to_path_buf();
+        let program = dir.join("rmstsc-server.exe");
+        assert!(program.is_file(), "{} is missing (just system-test copies it)", program.display());
+
+        let launcher = PipeLauncher::new(&program, None);
+        let started = launcher.start_user(console, &user.sid).expect("the user agent started as the console's user and linked");
+        let mut process = started.process;
+        println!("user agent {} started in session {console} as {} and linked", process.id(), user.name);
+        let link = crate::link::UserAgentLink::new();
+        link.attach(started.streams, user.sid.clone()).expect("the hello");
+        let client = crate::link::tests::ClientEnd::default();
+        let share = link.clipboard().share(Box::new(client.clone())).expect("a share");
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(link.is_linked(), "the agent kept its link while sharing the clipboard");
+        drop(share);
+        match link.sound().open() {
+            Ok(mut source) => {
+                println!("the user agent captures the sound: {:?}", source.format());
+                let (started, mut packets, mut nothing) = (Instant::now(), 0, 0);
+                while started.elapsed() < Duration::from_secs(1) {
+                    match source.next(Duration::from_millis(50)) {
+                        Ok(rmstsc_platform::sound::LoopbackEvent::Audio(_)) => packets += 1,
+                        Ok(_) => nothing += 1,
+                        Err(e) => panic!("the capture ended: {e}"),
+                    }
+                }
+                println!("in 1 s: {packets} packets, {nothing} waits without one (silence sends none)");
+            }
+            Err(e) => println!("SKIPPED (sound): the user agent cannot capture the sound: {e}"),
+        }
+        assert!(link.detach());
+        assert!(process.wait(Duration::from_secs(10)), "the user agent ended after the goodbye");
+        assert!(client.got().is_empty(), "nothing was offered to a client that never came up");
+    }
+
     /// Observes only (nothing locks the workstation, raises a prompt or sends Ctrl+Alt+Del): the
     /// real agent, as SYSTEM in the console session, reports the desktop that takes the input
     /// and says whether its capture opens there and how (its log names Desktop Duplication or
@@ -988,6 +1106,16 @@ fn spawn_service_server(service: &Arc<SessionService>, name: &str) -> ServiceSer
 /// Our client (the supervisor, which resumes with the cookie on its own after a drop), pinning
 /// the server's certificate.
 fn start_client(addr: std::net::SocketAddr, user: &str, pin: [u8; 32]) -> (tokio::sync::mpsc::Receiver<rmstsc_session::SessionEvent>, tokio_util::sync::CancellationToken) {
+    start_client_with(addr, user, pin, None)
+}
+
+/// As [`start_client`], with a sound handler that takes the server's audio.
+fn start_client_with(
+    addr: std::net::SocketAddr,
+    user: &str,
+    pin: [u8; 32],
+    sound: Option<rmstsc_session::SoundHandlerFactory>,
+) -> (tokio::sync::mpsc::Receiver<rmstsc_session::SessionEvent>, tokio_util::sync::CancellationToken) {
     let target = rmstsc_session::Target {
         host: addr.ip().to_string(),
         port: addr.port(),
@@ -1009,7 +1137,10 @@ fn start_client(addr: std::net::SocketAddr, user: &str, pin: [u8; 32]) -> (tokio
         decode: rmstsc_session::H264Decode::Cpu,
         graphics: None,
     };
-    let engine = rmstsc_session::IronRdpEngine::new(&target).unwrap();
+    let engine = match sound {
+        Some(handler) => rmstsc_session::IronRdpEngine::new_with_sound_handler(&target, handler).unwrap(),
+        None => rmstsc_session::IronRdpEngine::new(&target).unwrap(),
+    };
     let (tx, rx) = tokio::sync::mpsc::channel(256);
     let close = tokio_util::sync::CancellationToken::new();
     let controller = rmstsc_resilience::ReconnectController::new(rmstsc_resilience::Backoff::default(), rmstsc_resilience::Limits::default());
@@ -1112,4 +1243,365 @@ fn after_an_account_change_the_cookie_is_cleared_and_a_resumed_session_is_not_ke
     service.check_sessions();
     assert_eq!(*log.lock().unwrap(), ["cleared", "renewed"]);
     service.stop(AGENT_GRACE);
+}
+
+// ---- The user agent (plan 6 task 8) ---------------------------------------------------------------
+
+/// The client's connection, as the server's clipboard channel makes it: a share of the user
+/// agent's clipboard, its backend brought up as the channel does.
+fn client_share(service: &SessionService, client: &ClientEnd) -> (Box<dyn crate::ClipboardShare>, Box<dyn ironrdp_cliprdr::backend::CliprdrBackend>) {
+    use crate::ClipboardAccess as _;
+    let share = service.user_agent().clipboard().share(Box::new(client.clone())).unwrap();
+    let mut backend = share.backend();
+    backend.on_process_negotiated_capabilities(CLIPBOARD_CAPABILITIES);
+    backend.on_ready();
+    (share, backend)
+}
+
+/// Long enough for the service to have started a user agent if it were going to.
+const SETTLE: Duration = Duration::from_millis(1500);
+
+#[test]
+fn no_user_agent_runs_before_a_logon_or_without_a_client() {
+    use crate::SoundAccess as _;
+    // The logon screen: nobody is logged on in the served session.
+    let sessions = FakeSessions::serving(2, None);
+    let launcher = FakeLauncher::new();
+    let service = SessionService::new(sessions.clone(), launcher.clone());
+    service.set_session_ender(|| true);
+
+    // A client's connection at the logon screen: no user agent, so no clipboard and no sound.
+    let client = ClientEnd::default();
+    let (share, _backend) = client_share(&service, &client);
+    service.check_sessions();
+    std::thread::sleep(SETTLE);
+    assert!(launcher.user_starts().is_empty(), "no user agent before a logon");
+    assert!(service.user_agent().sound().open().is_err(), "no sound before a logon");
+    drop(share);
+
+    // Alice logs on at the console, but no client has logged on: none either.
+    sessions.set(2, Some(alice()));
+    service.check_sessions();
+    std::thread::sleep(SETTLE);
+    assert!(launcher.user_starts().is_empty(), "no user agent without a client");
+
+    // The client logs on as alice and its connection's channel comes: a user agent as alice, in
+    // her session.
+    service.accepted(&alice().sid);
+    std::thread::sleep(SETTLE);
+    assert!(launcher.user_starts().is_empty(), "a logon alone, without the connection's channel, starts none");
+    let (share, _backend) = client_share(&service, &client);
+    wait_until("a user agent starts as alice in session 2", Duration::from_secs(5), || {
+        launcher.user_starts() == vec![(2, alice().sid)] && service.user_agent_linked()
+    });
+    wait_until("the agent shares alice's clipboard", Duration::from_secs(5), || launcher.user_clipboard.told(0, &Clip::Ready));
+    assert!(service.user_agent().sound().open().is_ok(), "her sound can be captured");
+
+    // The client goes: the user agent ends with the link's goodbye (not by force).
+    drop(share);
+    wait_until("the user agent ends when the client goes", Duration::from_secs(5), || launcher.user_done(0) && !service.user_agent_linked());
+    assert!(!launcher.user_killed(0));
+    std::thread::sleep(SETTLE);
+    assert_eq!(launcher.user_starts().len(), 1, "none while no client is connected");
+
+    // The client comes back: a new one. Alice logs off: it ends, and none at the logon screen.
+    let (share, _backend) = client_share(&service, &client);
+    wait_until("a new user agent for the client's return", Duration::from_secs(5), || launcher.user_starts().len() == 2 && service.user_agent_linked());
+    sessions.set(2, None);
+    service.check_sessions();
+    wait_until("the user agent ends at logoff", Duration::from_secs(5), || launcher.user_done(1) && !service.user_agent_linked());
+    std::thread::sleep(SETTLE);
+    assert_eq!(launcher.user_starts().len(), 2, "none at the logon screen");
+    assert!(service.user_agent().sound().open().is_err());
+
+    // The served session changes while alice stays logged on: the agent moves with it.
+    sessions.set(2, Some(alice()));
+    service.check_sessions();
+    service.accepted(&alice().sid);
+    wait_until("a user agent for alice again", Duration::from_secs(5), || launcher.user_starts().len() == 3 && service.user_agent_linked());
+    sessions.set(4, Some(alice()));
+    service.check_sessions();
+    wait_until("the user agent moves to session 4", Duration::from_secs(5), || {
+        launcher.user_starts().last() == Some(&(4, alice().sid)) && launcher.user_done(2) && service.user_agent_linked()
+    });
+
+    // The service stops: the user agent ends, and no other starts.
+    service.stop(AGENT_GRACE);
+    assert!(!service.user_agent_linked());
+    let started = launcher.user_starts().len();
+    wait_until("the last user agent ended", Duration::from_secs(5), || launcher.user_done(started - 1));
+    std::thread::sleep(SETTLE);
+    assert_eq!(launcher.user_starts().len(), started, "none after the stop");
+    drop(share);
+}
+
+#[test]
+fn nothing_of_one_users_clipboard_reaches_the_next_user() {
+    use ironrdp_cliprdr::backend::ClipboardMessage;
+    use ironrdp_cliprdr::pdu::{ClipboardFormat, ClipboardFormatId, FileContentsFlags, FileContentsRequest, FileContentsResponse, FileDescriptor, FormatDataRequest, FormatDataResponse, LockDataId};
+    const TEXT: ClipboardFormatId = ClipboardFormatId::CF_UNICODETEXT;
+    const IMAGE: ClipboardFormatId = ClipboardFormatId::CF_DIB;
+    let request = |stream| FileContentsRequest { stream_id: stream, index: 0, flags: FileContentsFlags::RANGE, position: 0, requested_size: 64, data_id: Some(1) };
+
+    let sessions = FakeSessions::serving(2, Some(alice()));
+    let launcher = FakeLauncher::new();
+    let service = SessionService::new(sessions.clone(), launcher.clone());
+    service.set_session_ender(|| true);
+    let clipboard = &launcher.user_clipboard;
+
+    // One client connection for the whole test: its share stays while users log off and on.
+    let client = ClientEnd::default();
+    let (_share, mut backend) = client_share(&service, &client);
+    service.accepted(&alice().sid);
+    wait_until("alice's user agent shares her clipboard", Duration::from_secs(5), || clipboard.told(0, &Clip::Ready));
+
+    // Alice copies text and files; the client offers an image, which alice pastes (the client's
+    // answer is still to come); the client locks alice's files, asks for a file's contents and
+    // for her text (alice's answers are still to come).
+    clipboard.send(0, ClipboardMessage::SendInitiateCopy(vec![ClipboardFormat::new(TEXT)]));
+    wait_until("alice's offer reaches the client", Duration::from_secs(5), || client.has(&ToClient::Offer(vec![TEXT.0])));
+    backend.on_remote_copy(&[ClipboardFormat::new(IMAGE)]);
+    wait_until("the client's offer reaches alice", Duration::from_secs(5), || clipboard.told(0, &Clip::RemoteCopy(vec![IMAGE.0])));
+    clipboard.send(0, ClipboardMessage::SendInitiatePaste(IMAGE));
+    wait_until("alice's paste reaches the client", Duration::from_secs(5), || client.has(&ToClient::Paste(IMAGE.0)));
+    let files = vec![FileDescriptor::new("alice-secret.txt").with_file_size(6)];
+    clipboard.send(0, ClipboardMessage::SendInitiateFileCopy(files));
+    wait_until("alice's files are offered to the client", Duration::from_secs(5), || client.has(&ToClient::OfferFiles(vec!["alice-secret.txt".into()])));
+    backend.on_lock(LockDataId(1));
+    backend.on_file_contents_request(request(4));
+    backend.on_format_data_request(FormatDataRequest { format: TEXT });
+    wait_until("the client's requests reach alice", Duration::from_secs(5), || {
+        clipboard.told(0, &Clip::Lock(1)) && clipboard.told(0, &Clip::FileRequest { stream: 4, index: 0 }) && clipboard.told(0, &Clip::DataRequest(TEXT.0))
+    });
+
+    // Alice logs off (the logon screen comes).
+    let seen = client.got().len();
+    sessions.set(2, None);
+    service.check_sessions();
+    wait_until("alice's user agent ends at logoff", Duration::from_secs(5), || launcher.user_done(0) && !service.user_agent_linked());
+    // What the client held of alice's is withdrawn, and its requests to her fail.
+    let after: Vec<ToClient> = client.got()[seen..].to_vec();
+    assert!(after.contains(&ToClient::Offer(Vec::new())), "alice's offer is withdrawn: {after:?}");
+    assert!(after.contains(&ToClient::Data(None)), "the client's paste of her text fails: {after:?}");
+    assert!(after.contains(&ToClient::FileResponse { stream: 4, data: None }), "the pending file transfer fails: {after:?}");
+    // Her clipboard answering late (from her agent's process, still running) reaches nobody.
+    clipboard.send(0, ClipboardMessage::SendFormatData(FormatDataResponse::new_data(b"alice's text".to_vec())));
+    clipboard.send(0, ClipboardMessage::SendFileContentsResponse(FileContentsResponse::new_data_response(4, b"secret".to_vec())));
+    clipboard.send(0, ClipboardMessage::SendInitiateCopy(vec![ClipboardFormat::new(IMAGE)]));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(client.got().len(), seen + after.len(), "nothing more of alice's reaches the client: {:?}", client.got());
+
+    // Bob logs on, and his client logs on (the same connection's share).
+    sessions.set(2, Some(bob()));
+    service.check_sessions();
+    service.accepted(&bob().sid);
+    wait_until("bob's user agent shares his clipboard", Duration::from_secs(5), || {
+        launcher.user_starts() == vec![(2, alice().sid), (2, bob().sid)] && clipboard.started() == 2 && clipboard.told(1, &Clip::Ready)
+    });
+    // His share starts with an empty offer: the channel's state, not the client's offer to alice.
+    // The client's late answer to alice's paste, its unlock of her files and its requests about
+    // her offer do not reach bob; those requests fail.
+    let seen = client.got().len();
+    backend.on_format_data_response(FormatDataResponse::new_data(b"the client's image for alice".to_vec()));
+    backend.on_unlock(LockDataId(1));
+    backend.on_file_contents_request(request(6));
+    backend.on_format_data_request(FormatDataRequest { format: TEXT });
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(clipboard.calls(1), vec![Clip::Capabilities(CLIPBOARD_CAPABILITIES.bits()), Clip::Ready], "bob's share heard nothing from alice's time");
+    let after: Vec<ToClient> = client.got()[seen..].to_vec();
+    assert_eq!(after, vec![ToClient::FileResponse { stream: 6, data: None }, ToClient::Data(None)], "requests about alice's offer fail");
+
+    // Bob's own clipboard works both ways.
+    clipboard.send(1, ClipboardMessage::SendInitiateCopy(vec![ClipboardFormat::new(TEXT)]));
+    wait_until("bob's offer reaches the client", Duration::from_secs(5), || client.got()[seen..].contains(&ToClient::Offer(vec![TEXT.0])));
+    backend.on_format_data_request(FormatDataRequest { format: TEXT });
+    wait_until("the client's paste reaches bob", Duration::from_secs(5), || clipboard.told(1, &Clip::DataRequest(TEXT.0)));
+    clipboard.send(1, ClipboardMessage::SendFormatData(FormatDataResponse::new_data(b"bob's text".to_vec())));
+    wait_until("bob's text reaches the client", Duration::from_secs(5), || client.has(&ToClient::Data(Some(b"bob's text".to_vec()))));
+    backend.on_remote_copy(&[ClipboardFormat::new(IMAGE)]);
+    wait_until("the client's new offer reaches bob", Duration::from_secs(5), || clipboard.told(1, &Clip::RemoteCopy(vec![IMAGE.0])));
+    service.stop(AGENT_GRACE);
+}
+
+/// Our client's audio: records the waves (nothing is played).
+#[derive(Debug)]
+struct Hear {
+    formats: Vec<ironrdp_rdpsnd::pdu::AudioFormat>,
+    waves: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl ironrdp_rdpsnd::client::RdpsndClientHandler for Hear {
+    fn get_flags(&self) -> ironrdp_rdpsnd::pdu::AudioFormatFlags {
+        ironrdp_rdpsnd::pdu::AudioFormatFlags::ALIVE
+    }
+    fn get_formats(&self) -> &[ironrdp_rdpsnd::pdu::AudioFormat] {
+        &self.formats
+    }
+    fn wave(&mut self, _format: &ironrdp_rdpsnd::pdu::AudioFormat, _ts: u32, data: std::borrow::Cow<'_, [u8]>) {
+        self.waves.lock().unwrap().push(data.into_owned());
+    }
+    fn set_volume(&mut self, _volume: ironrdp_rdpsnd::pdu::VolumePdu) {}
+    fn set_pitch(&mut self, _pitch: ironrdp_rdpsnd::pdu::PitchPdu) {}
+    fn close(&mut self) {}
+}
+
+#[tokio::test]
+async fn sound_reaches_the_client_through_the_user_agent_and_stops_at_logoff() {
+    use rmstsc_session::SessionEvent;
+    tokio::time::timeout(Duration::from_secs(90), async {
+        let sessions = FakeSessions::serving(2, Some(alice()));
+        let launcher = FakeLauncher::new();
+        let service = SessionService::new(sessions.clone(), launcher.clone());
+        let server = spawn_service_server(&service, "sound");
+        let waves: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+        let handler: rmstsc_session::SoundHandlerFactory = {
+            let waves = waves.clone();
+            let pcm = ironrdp_rdpsnd::pdu::AudioFormat {
+                format: ironrdp_rdpsnd::pdu::WaveFormat::PCM,
+                n_channels: 2,
+                n_samples_per_sec: 48_000,
+                n_avg_bytes_per_sec: 48_000 * 4,
+                n_block_align: 4,
+                bits_per_sample: 16,
+                data: None,
+            };
+            Arc::new(move || Box::new(Hear { formats: vec![pcm.clone()], waves: waves.clone() }))
+        };
+        let heard_ms = || waves.lock().unwrap().iter().map(Vec::len).sum::<usize>() / (48 * 4);
+        let (mut rx, close) = start_client_with(server.addr, "alice", server.sha256, Some(handler));
+        wait_for_event(&mut rx, |e| matches!(e, SessionEvent::Connected)).await;
+        tokio::spawn(async move { while rx.recv().await.is_some() {} });
+
+        // What alice's session plays reaches the client, captured by her user agent.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while heard_ms() < 300 {
+            assert!(Instant::now() < deadline, "no sound reached the client");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(launcher.user_starts(), vec![(2, alice().sid)]);
+        let samples: Vec<i16> = waves.lock().unwrap().iter().flat_map(|w| w.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect::<Vec<_>>()).collect();
+        assert!(samples.iter().all(|s| *s == 8192), "the user's sound, converted to 16-bit PCM");
+        assert_eq!(launcher.user_sound.live.load(Ordering::SeqCst), 1, "one capture runs in the user agent");
+
+        // Alice logs off: the capture stops in her user agent, which ends, and nothing more is
+        // heard.
+        sessions.set(2, None);
+        let checked = service.clone();
+        tokio::task::spawn_blocking(move || checked.check_sessions()).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !(launcher.user_done(0) && launcher.user_sound.live.load(Ordering::SeqCst) == 0) {
+            assert!(Instant::now() < deadline, "the capture did not stop at logoff");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let heard = heard_ms();
+        let opened = launcher.user_sound.opened.load(Ordering::SeqCst);
+        tokio::time::sleep(SETTLE).await;
+        assert_eq!(heard_ms(), heard, "nothing is heard after the logoff");
+        assert_eq!(launcher.user_sound.opened.load(Ordering::SeqCst), opened, "no capture at the logon screen");
+        assert_eq!(launcher.user_starts().len(), 1, "no user agent at the logon screen");
+        close.cancel();
+        tokio::task::spawn_blocking(move || service.stop(AGENT_GRACE)).await.unwrap();
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[test]
+fn malformed_messages_from_the_user_agent_end_its_link_and_nothing_else() {
+    use crate::link::protocol::{self, ClipNotice, HEADER, Message, Request, SoundNotice, VERSION, kind};
+    let sessions = FakeSessions::serving(2, Some(alice()));
+    let launcher = FakeLauncher::new();
+    let (raw_tx, raw_rx) = std::sync::mpsc::channel();
+    *launcher.raw_user.lock().unwrap() = Some(raw_tx);
+    let service = SessionService::new(sessions, launcher.clone());
+    service.accepted(&alice().sid);
+    let mut session = Session::start(service.screen());
+    session.wait("5 frames", true, |s| s.frames() >= 5);
+    let client = ClientEnd::default();
+    let (_share, _backend) = client_share(&service, &client);
+
+    let header = |len: usize, kind: u8| {
+        let mut bytes = Vec::from(u32::try_from(len).unwrap().to_le_bytes());
+        bytes.push(kind);
+        bytes
+    };
+    let mut truncated = header(3, kind::CLIP_DATA);
+    truncated.extend_from_slice(b"abc");
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        ("truncated", truncated),
+        ("oversized", header(protocol::limit(kind::CLIP_PASTE).unwrap() + 1, kind::CLIP_PASTE)),
+        ("of an unknown kind", header(0, 77)),
+        ("for a share never started", protocol::encode(&Message::ClipToService { share: 99, notice: ClipNotice::InitiatePaste(13) })),
+        ("for a capture never opened", protocol::encode(&Message::Sound { stream: 42, notice: SoundNotice::DeviceChanged })),
+        ("a request to the service", protocol::encode(&Message::Request { id: 1, request: Request::SoundClose { stream: 1 } })),
+        ("a second hello", protocol::encode(&Message::Hello { version: VERSION })),
+    ];
+    assert!(cases[0].1.len() > HEADER);
+    for (n, (case, bytes)) in cases.into_iter().enumerate() {
+        // The service starts a user agent; the test speaks for it.
+        let (agent, ended) = raw_rx.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|_| panic!("{case}: no user agent was started"));
+        let Streams { mut reader, mut writer } = agent;
+        assert!(matches!(protocol::read_message(&mut *reader), Ok(Message::Hello { version: VERSION })), "{case}: the service's hello");
+        protocol::write_message(&mut *writer, &Message::Hello { version: VERSION }).unwrap();
+        wait_until(&format!("{case}: the user agent is linked"), Duration::from_secs(5), || service.user_agent_linked());
+        let frames = session.frames();
+
+        // The agent's process sends the message and ends.
+        ended.store(true, Ordering::SeqCst);
+        writer.write_all(&bytes).unwrap();
+        wait_until(&format!("{case}: the user agent's link ends"), Duration::from_secs(5), || !service.user_agent_linked());
+        assert_eq!(launcher.user_starts().len(), n + 1, "{case}");
+
+        // Nothing else: the client's session and its screen agent go on, its share stays.
+        session.wait(&format!("{case}: frames still flow"), true, |s| s.frames() >= frames + 3);
+        assert!(session.is_running(), "{case}: the client keeps its session");
+        assert_eq!(launcher.starts(), vec![2], "{case}: the screen agent was not replaced");
+        assert!(service.agent_linked(), "{case}: the screen agent's link stays");
+        assert_eq!(service.user_agent().clients(), 1, "{case}: the client's share stays");
+        drop((reader, writer));
+    }
+    // A new user agent is started for the next one, as after a crash.
+    let (agent, _) = raw_rx.recv_timeout(Duration::from_secs(10)).expect("a user agent after the last bad one");
+    drop(agent);
+    drop(session);
+    service.stop(AGENT_GRACE);
+}
+
+#[test]
+fn a_user_agent_that_dies_is_started_again_and_the_screen_agent_is_unaffected() {
+    let sessions = FakeSessions::serving(2, Some(alice()));
+    let launcher = FakeLauncher::new();
+    let service = SessionService::new(sessions, launcher.clone());
+    service.accepted(&alice().sid);
+    let mut session = Session::start(service.screen());
+    session.wait("5 frames", true, |s| s.frames() >= 5);
+    let client = ClientEnd::default();
+    let (_share, _backend) = client_share(&service, &client);
+    wait_until("a user agent", Duration::from_secs(5), || service.user_agent_linked() && launcher.user_clipboard.told(0, &Clip::Ready));
+
+    launcher.user_crash(0);
+    wait_until("a new user agent, its share told the channel's state", Duration::from_secs(5), || {
+        launcher.user_starts().len() == 2 && service.user_agent_linked() && launcher.user_clipboard.told(1, &Clip::Ready)
+    });
+    assert!(!launcher.user_killed(0), "the dead agent was not ended by the service");
+    let frames = session.frames();
+    session.wait("frames still flow", true, |s| s.frames() >= frames + 3);
+    assert_eq!(launcher.starts(), vec![2], "the screen agent was not replaced");
+    assert!(session.is_running());
+    drop(session);
+    service.stop(AGENT_GRACE);
+}
+
+#[test]
+fn the_user_agents_pipe_admits_system_and_its_user_and_the_service_checks_the_agents_end() {
+    assert_eq!(user_agent_pipe_clients(&alice().sid), vec![Sid::local_system(), alice().sid], "SYSTEM and the user, no one else");
+    let args: Vec<String> = PipeLauncher::user_agent_args("rmstsc-user-agent-1").iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    assert_eq!(args[..4], ["agent", "--user", "--pipe", "rmstsc-user-agent-1"]);
+    assert_eq!(args[4..], ["--service-pid".to_owned(), std::process::id().to_string()]);
+    assert!(!args.iter().any(|a| a == "--log-dir"), "the service's log directory is not the user's to write");
+    // The client of the pipe must be the process started, in its session.
+    assert!(check_agent_end(10, 2, 10, 2).is_ok());
+    assert_eq!(check_agent_end(10, 2, 11, 2).unwrap_err().kind(), io::ErrorKind::PermissionDenied, "another process");
+    assert_eq!(check_agent_end(10, 2, 10, 3).unwrap_err().kind(), io::ErrorKind::PermissionDenied, "another session");
 }

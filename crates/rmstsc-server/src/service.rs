@@ -29,6 +29,14 @@
 //!   whether the secure desktop is in front, for the user agent's clipboard and sound (task 8).
 //! - Ctrl+Alt+Del or Ctrl+Alt+End from the client asks Windows for the secure attention sequence
 //!   from the service itself, if the machine's policy allows services (see `crate::attention`).
+//! - The clipboard and the sound go through a **user agent** (plan 6 task 8), started through the
+//!   [`AgentLauncher`] as the user logged on in the served session ([`UserAgents`]). It runs only
+//!   while that user is the client's account and a client is connected (the server builds a
+//!   clipboard share for each connection that authenticated and drops it when the connection
+//!   ends, which is how the service learns of a client: `link::UserAgentLink::clients`). It ends
+//!   at logoff, when the client goes, and when the served session changes; one that dies is
+//!   started again about a second later, without touching the client's session or the screen
+//!   agent. At the logon screen there is no user agent, so no clipboard and no sound.
 //!
 //! Everything OS-specific (the service manager, sessions, starting a process in a session, pipes)
 //! is behind interfaces implemented in `rmstsc-platform`; this module names no OS types.
@@ -43,7 +51,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
@@ -56,9 +64,9 @@ use tracing::{debug, info, warn};
 use crate::attention::{AttentionSequence, SecureAttention};
 use crate::auth::AllowedAccount;
 use crate::input::SharedInput;
-use crate::link::{Agent, AgentConnector, AgentServer, Streams};
+use crate::link::{Agent, AgentConnector, AgentServer, Streams, UserAgentLink};
 use crate::screen::ScreenAccess;
-use crate::{AddressPolicy, AttentionHandle, Authentication, DisplaySource, InjectedInput, InjectedScreen, ServerConfig};
+use crate::{AddressPolicy, AttentionHandle, Authentication, DisplaySource, InjectedClipboard, InjectedInput, InjectedScreen, InjectedSound, ServerConfig};
 
 /// The service's name in the service manager (`sc query rmstsc-server`).
 pub const SERVICE_NAME: &str = "rmstsc-server";
@@ -73,6 +81,10 @@ pub const SESSION_POLL: Duration = Duration::from_secs(1);
 pub const AGENT_GRACE: Duration = Duration::from_secs(3);
 /// How long a started agent may take to connect to its pipe.
 pub const AGENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// A user agent that could not be started, or died, is tried again at most this often.
+pub const USER_AGENT_RETRY: Duration = Duration::from_secs(1);
+/// How often the user agent's keeper looks at its link by itself, besides being told of changes.
+const USER_AGENT_POLL: Duration = Duration::from_millis(250);
 /// The longest the service says a stop takes: the agents' grace, the server's end, and a margin.
 pub const STOP_WAIT: Duration = Duration::from_secs(15);
 
@@ -132,6 +144,14 @@ pub trait AgentLauncher: Send + Sync + 'static {
     /// Starts a screen agent in session `session` and returns its link once it connected and was
     /// found to be the process started, in that session.
     fn start(&self, session: u32) -> io::Result<StartedAgent>;
+
+    /// Starts a user agent in session `session`, as `user` (the user logged on there), and
+    /// returns its link once it connected and was found to be the process started, in that
+    /// session. By default there is none.
+    fn start_user(&self, session: u32, user: &Sid) -> io::Result<StartedAgent> {
+        let _ = (session, user);
+        Err(io::Error::new(io::ErrorKind::Unsupported, "this launcher starts no user agents"))
+    }
 }
 
 /// The real launcher: this program's hidden `agent` subcommand, started as SYSTEM in the session
@@ -140,6 +160,11 @@ pub trait AgentLauncher: Send + Sync + 'static {
 /// else made under the name is refused; the agent checks that the pipe's server is the process
 /// that started it (its id is on the agent's command line); the service checks that the client is
 /// the process it started, in the session it started it in.
+///
+/// The user agent (`agent --user`) is started the same way, but as the user logged on in the
+/// session (that user's token, an environment built for it, on the user's desktop), over a pipe
+/// that admits SYSTEM and that user only. It is given no log directory (the service's is not the
+/// user's to write); it logs into the user's own data directory.
 pub struct PipeLauncher {
     program: PathBuf,
     log_dir: Option<PathBuf>,
@@ -153,26 +178,21 @@ impl PipeLauncher {
         Self { program: program.into(), log_dir, next: AtomicU32::new(0), connect_timeout: AGENT_CONNECT_TIMEOUT }
     }
 
-    /// The agent's command line after the program: `agent --pipe <name> --service-pid <pid>`
-    /// [`--log-dir <dir>`].
-    fn agent_args(&self, pipe: &str) -> Vec<OsString> {
-        let mut args: Vec<OsString> =
-            ["agent", "--pipe", pipe, "--service-pid", &std::process::id().to_string()].map(OsString::from).to_vec();
-        if let Some(dir) = &self.log_dir {
-            args.push("--log-dir".into());
-            args.push(dir.as_os_str().to_owned());
-        }
-        args
+    /// The user agent's command line after the program: `agent --user --pipe <name>
+    /// --service-pid <pid>`.
+    fn user_agent_args(pipe: &str) -> Vec<OsString> {
+        ["agent", "--user", "--pipe", pipe, "--service-pid", &std::process::id().to_string()].map(OsString::from).to_vec()
     }
-}
 
-impl AgentLauncher for PipeLauncher {
-    fn start(&self, session: u32) -> io::Result<StartedAgent> {
+    /// Makes a single-instance pipe that admits `clients`, starts `run_as` in `session` with the
+    /// command line `args` gives for the pipe's name, and returns the link once the process
+    /// started connected to it and was checked: its process id and session.
+    fn start_linked(&self, session: u32, run_as: RunAs, clients: &[Sid], prefix: &str, args: impl FnOnce(&str) -> Vec<OsString>) -> io::Result<StartedAgent> {
         let n = self.next.fetch_add(1, Ordering::Relaxed);
         let random = getrandom::u32().map_err(|e| io::Error::other(format!("no random numbers for the pipe's name: {e}")))?;
-        let name = format!("rmstsc-agent-{}-{n}-{random:08x}", std::process::id());
-        let mut listener = PipeListener::create(&name, &[Sid::local_system()], Instances::Single)?;
-        let launched = Launch::new(&self.program, session, RunAs::System).args(self.agent_args(&name)).start()?;
+        let name = format!("{prefix}-{}-{n}-{random:08x}", std::process::id());
+        let mut listener = PipeListener::create(&name, clients, Instances::Single)?;
+        let launched = Launch::new(&self.program, session, run_as).args(args(&name)).start()?;
         let started = Instant::now();
         let end = loop {
             match listener.accept_timeout(Duration::from_millis(250)) {
@@ -189,16 +209,51 @@ impl AgentLauncher for PipeLauncher {
             }
         };
         let (client, client_session) = (end.client_process_id()?, end.client_session_id()?);
-        if client != launched.id() || client_session != session {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("the agent's pipe was opened by process {client} in session {client_session}, not by the agent started"),
-            ));
-        }
+        check_agent_end(launched.id(), session, client, client_session)?;
         let reader = end.try_clone()?;
         let id = launched.id();
         Ok(StartedAgent { streams: Streams::new(reader, end), process: Box::new(LaunchedAgent { id, process: Some(launched) }) })
     }
+
+    /// The agent's command line after the program: `agent --pipe <name> --service-pid <pid>`
+    /// [`--log-dir <dir>`].
+    fn agent_args(&self, pipe: &str) -> Vec<OsString> {
+        let mut args: Vec<OsString> =
+            ["agent", "--pipe", pipe, "--service-pid", &std::process::id().to_string()].map(OsString::from).to_vec();
+        if let Some(dir) = &self.log_dir {
+            args.push("--log-dir".into());
+            args.push(dir.as_os_str().to_owned());
+        }
+        args
+    }
+}
+
+/// The service's check of an agent's pipe: the client must be the process started (`started`),
+/// in the session it was started in.
+fn check_agent_end(started: u32, session: u32, client: u32, client_session: u32) -> io::Result<()> {
+    if client != started || client_session != session {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("the agent's pipe was opened by process {client} in session {client_session}, not by the agent started"),
+        ));
+    }
+    Ok(())
+}
+
+impl AgentLauncher for PipeLauncher {
+    fn start(&self, session: u32) -> io::Result<StartedAgent> {
+        self.start_linked(session, RunAs::System, &[Sid::local_system()], "rmstsc-agent", |pipe| self.agent_args(pipe))
+    }
+
+    /// As the session's user, over a pipe that admits SYSTEM and that user only.
+    fn start_user(&self, session: u32, user: &Sid) -> io::Result<StartedAgent> {
+        self.start_linked(session, RunAs::SessionUser, &user_agent_pipe_clients(user), "rmstsc-user-agent", Self::user_agent_args)
+    }
+}
+
+/// Who may open a user agent's pipe: SYSTEM and the user it runs as.
+fn user_agent_pipe_clients(user: &Sid) -> Vec<Sid> {
+    vec![Sid::local_system(), user.clone()]
 }
 
 /// A process started through `rmstsc_platform::session::launch`; `Launched` ends it when dropped
@@ -230,14 +285,200 @@ struct Running {
 }
 
 /// Ends `process`: it was told to end (its link's goodbye) or is gone; after `grace`, by force.
-fn end_agent_process(mut process: Box<dyn AgentProcess>, grace: Duration) {
+fn end_agent_process(process: Box<dyn AgentProcess>, grace: Duration) {
+    end_process("screen agent", process, grace);
+}
+
+/// Ends the `what` agent's `process`: it was told to end or is gone; after `grace`, by force.
+fn end_process(what: &str, mut process: Box<dyn AgentProcess>, grace: Duration) {
     let id = process.id();
     if process.wait(grace) {
-        info!(agent = id, "the screen agent ended");
+        info!(agent = id, "the {what} ended");
     } else {
-        warn!(agent = id, "the screen agent did not end within {grace:?}; ending it");
+        warn!(agent = id, "the {what} did not end within {grace:?}; ending it");
         process.kill();
     }
+}
+
+/// Where a user agent runs: the served session and the user logged on there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct UserSeat {
+    session: u32,
+    user: Sid,
+}
+
+/// The user agent that runs, and where.
+struct RunningUser {
+    seat: UserSeat,
+    process: Box<dyn AgentProcess>,
+}
+
+#[derive(Default)]
+struct UserAgentState {
+    /// Where a user agent may run: the served session while its user is the client's account.
+    seat: Option<UserSeat>,
+    running: Option<RunningUser>,
+    stopping: bool,
+    last_attempt: Option<Instant>,
+    /// The last reason no user agent could be started, so it is logged once.
+    failing: Option<String>,
+}
+
+/// Wakes the user agent's keeper.
+#[derive(Default)]
+struct Wake {
+    woken: Mutex<bool>,
+    signal: Condvar,
+}
+
+impl Wake {
+    fn wake(&self) {
+        *lock(&self.woken) = true;
+        self.signal.notify_all();
+    }
+
+    /// Waits until woken, at most `timeout`.
+    fn wait(&self, timeout: Duration) {
+        let woken = lock(&self.woken);
+        let (mut woken, _) = self.signal.wait_timeout_while(woken, timeout, |woken| !*woken).unwrap_or_else(std::sync::PoisonError::into_inner);
+        *woken = false;
+    }
+}
+
+/// The user agent of the served session: started, replaced and ended by a thread of its own (the
+/// keeper), so that neither the RDP server's thread nor the service's loop waits for a process to
+/// start. The keeper is woken when the seat changes or a client comes or goes, and looks at the
+/// link every [`USER_AGENT_POLL`] for an agent that died.
+struct UserAgents {
+    launcher: Arc<dyn AgentLauncher>,
+    link: UserAgentLink,
+    state: Mutex<UserAgentState>,
+    wake: Arc<Wake>,
+}
+
+impl UserAgents {
+    fn new(launcher: Arc<dyn AgentLauncher>, link: UserAgentLink) -> Arc<Self> {
+        let agents = Arc::new(Self { launcher, link, state: Mutex::default(), wake: Arc::default() });
+        {
+            let wake = agents.wake.clone();
+            agents.link.on_clients(move || wake.wake());
+        }
+        let (weak, wake) = (Arc::downgrade(&agents), agents.wake.clone());
+        let spawned = std::thread::Builder::new().name("rmstsc-user-agents".into()).spawn(move || {
+            loop {
+                let Some(agents) = weak.upgrade() else { return };
+                if !agents.step() {
+                    return;
+                }
+                drop(agents);
+                wake.wait(USER_AGENT_POLL);
+            }
+        });
+        if let Err(error) = spawned {
+            warn!(%error, "cannot start the user agent's keeper: no clipboard and no sound");
+        }
+        agents
+    }
+
+    /// Where a user agent may run now.
+    fn set_seat(&self, seat: Option<UserSeat>) {
+        let changed = {
+            let mut state = lock(&self.state);
+            let changed = state.seat != seat;
+            state.seat = seat;
+            changed
+        };
+        if changed {
+            self.wake.wake();
+        }
+    }
+
+    /// One look: ends a user agent that is not wanted any more (or whose link broke), starts one
+    /// that is wanted. `false` once the service stops.
+    fn step(&self) -> bool {
+        let (wanted, stale) = {
+            let mut state = lock(&self.state);
+            if state.stopping {
+                return false;
+            }
+            let wanted = if self.link.clients() > 0 { state.seat.clone() } else { None };
+            let stale = state.running.as_ref().is_some_and(|r| Some(&r.seat) != wanted.as_ref() || !self.link.is_linked());
+            (wanted, if stale { state.running.take() } else { None })
+        };
+        if let Some(running) = stale {
+            if self.link.is_linked() {
+                info!(session = running.seat.session, "the user agent is not wanted any more (a logoff, the client gone, or another session): ending it");
+            } else {
+                info!(session = running.seat.session, "the user agent's link ended");
+            }
+            self.link.detach();
+            end_process("user agent", running.process, AGENT_GRACE);
+        }
+        let Some(seat) = wanted else { return true };
+        {
+            let mut state = lock(&self.state);
+            let now = Instant::now();
+            if state.running.is_some() || state.last_attempt.is_some_and(|at| now.saturating_duration_since(at) < USER_AGENT_RETRY) {
+                return true;
+            }
+            state.last_attempt = Some(now);
+        }
+        let started = self.launcher.start_user(seat.session, &seat.user).and_then(|started| {
+            let StartedAgent { streams, mut process } = started;
+            match self.link.attach(streams, seat.user.clone()) {
+                Ok(()) => Ok(process),
+                Err(error) => {
+                    process.kill();
+                    Err(io::Error::other(format!("the user agent's link did not come up: {error}")))
+                }
+            }
+        });
+        let mut state = lock(&self.state);
+        match started {
+            Ok(mut process) => {
+                if state.stopping || state.seat.as_ref() != Some(&seat) {
+                    drop(state);
+                    self.link.detach();
+                    process.kill();
+                    self.wake.wake();
+                    return true;
+                }
+                info!(session = seat.session, agent = process.id(), "started a user agent (the clipboard and the sound)");
+                state.failing = None;
+                state.running = Some(RunningUser { seat, process });
+            }
+            Err(error) => {
+                let why = error.to_string();
+                if state.failing.as_ref() != Some(&why) {
+                    warn!(session = seat.session, %error, "no user agent (no clipboard and no sound); trying again every second");
+                    state.failing = Some(why);
+                }
+            }
+        }
+        true
+    }
+
+    /// The service stops: no user agent is started any more; the running one is told to end and,
+    /// after `grace`, ended.
+    fn stop(&self, grace: Duration) {
+        let running = {
+            let mut state = lock(&self.state);
+            state.stopping = true;
+            state.running.take()
+        };
+        self.wake.wake();
+        self.link.detach();
+        if let Some(running) = running {
+            end_process("user agent", running.process, grace);
+        }
+    }
+}
+
+/// Where the user agent may run: the served session, while its user is the client's account.
+fn user_seat(served: Option<&ServedSession>, client: Option<&Sid>) -> Option<UserSeat> {
+    let served = served?;
+    let user = served.user.as_ref()?;
+    (Some(&user.sid) == client).then(|| UserSeat { session: served.id, user: user.sid.clone() })
 }
 
 /// The agents of the served session; the link's connector.
@@ -313,6 +554,10 @@ pub struct SessionService {
     cookie_cleared: AtomicBool,
     /// What asks for Ctrl+Alt+Del; `None`: the client's Ctrl+Alt+Del and Ctrl+Alt+End are keys.
     attention: Mutex<Option<Arc<SecureAttention>>>,
+    /// The user agent's link: the clipboard and sound of the user logged on.
+    user_agent: UserAgentLink,
+    /// Starts and ends the user agent.
+    user_agents: Arc<UserAgents>,
     /// What was done to the cookie, for tests.
     #[cfg(test)]
     cookie_log: Mutex<Vec<&'static str>>,
@@ -335,6 +580,8 @@ impl SessionService {
         });
         let agent = Agent::unlinked(AgentsConnector(agents.clone()));
         let input: SharedInput = Arc::new(Mutex::new(agent.input()));
+        let user_agent = UserAgentLink::new();
+        let user_agents = UserAgents::new(agents.launcher.clone(), user_agent.clone());
         Arc::new(Self {
             sessions,
             agents,
@@ -345,6 +592,8 @@ impl SessionService {
             cookies: Mutex::new(None),
             cookie_cleared: AtomicBool::new(false),
             attention: Mutex::new(None),
+            user_agent,
+            user_agents,
             #[cfg(test)]
             cookie_log: Mutex::new(Vec::new()),
         })
@@ -365,6 +614,17 @@ impl SessionService {
         self.agent.is_linked()
     }
 
+    /// The user agent's link: the clipboard and the sound of the user logged on in the served
+    /// session, as the server uses them.
+    pub fn user_agent(&self) -> UserAgentLink {
+        self.user_agent.clone()
+    }
+
+    /// Whether a working link to a user agent exists.
+    pub fn user_agent_linked(&self) -> bool {
+        self.user_agent.is_linked()
+    }
+
     /// The desktop that takes the input in the served session, as its screen agent last reported
     /// it; `None` without an agent or before it reported.
     pub fn desktop_in_front(&self) -> Option<InputDesktop> {
@@ -373,7 +633,7 @@ impl SessionService {
 
     /// Whether the user agent's clipboard and sound are to be paused: while the secure desktop
     /// (the logon or lock screen, a UAC prompt, Ctrl+Alt+Del's screen) takes the input. The user
-    /// agent itself comes with task 8; this is the state it will follow.
+    /// agent (task 8) does not follow this state yet: its clipboard and sound go on meanwhile.
     pub fn user_agent_paused(&self) -> bool {
         self.desktop_in_front() == Some(InputDesktop::Secure)
     }
@@ -435,8 +695,8 @@ impl SessionService {
     }
 
     /// The server's configuration for this service: `options`' addresses and graphics, the
-    /// agent's screen and input, the served session's account; no clipboard and no sound (they
-    /// do not cross the agent link yet).
+    /// agent's screen and input, the user agent's clipboard and sound, the served session's
+    /// account.
     pub fn server_config(self: &Arc<Self>, options: &ServiceOptions) -> ServerConfig {
         let mut config = ServerConfig::new(options.port, options.data_dir.clone());
         if !options.addresses.is_empty() {
@@ -451,8 +711,10 @@ impl SessionService {
         config.h264 = options.h264;
         config.encoder = options.encoder;
         config.udp = options.udp;
-        config.clipboard = false;
-        config.sound = false;
+        config.clipboard = true;
+        config.injected_clipboard = Some(InjectedClipboard(Arc::new(self.user_agent.clipboard())));
+        config.sound = true;
+        config.injected_sound = Some(InjectedSound(Arc::new(self.user_agent.sound())));
         config.attention = lock(&self.attention).clone().map(AttentionHandle);
         config
     }
@@ -492,6 +754,7 @@ impl SessionService {
             }
         };
         if changed_account {
+            self.user_agents.set_seat(None);
             info!("the account logged on in the served session is not the client's any more: ending the client's session");
             // The cookie first, so the ended client cannot come back with it.
             self.clear_cookie();
@@ -502,6 +765,8 @@ impl SessionService {
             self.end_agent();
             return;
         }
+        let client = lock(&self.agents.client).clone();
+        self.user_agents.set_seat(user_seat(served.as_ref(), client.as_ref()));
         let stale = lock(&self.agents.running).as_ref().is_some_and(|running| {
             Some((running.session, Some(running.account.clone()))) != now
         });
@@ -524,6 +789,7 @@ impl SessionService {
     /// is told to end and, after `grace`, ended.
     pub fn stop(&self, grace: Duration) {
         self.agents.stopping.store(true, Ordering::SeqCst);
+        self.user_agents.stop(grace);
         crate::input::release_all(Some(&self.input));
         let running = self.agents.take();
         self.agent.disconnect();
@@ -555,6 +821,10 @@ impl AllowedAccount for SessionService {
     /// known when the session asks for it.
     fn accepted(&self, account: &Sid) {
         *lock(&self.agents.client) = Some(account.clone());
+        match self.sessions.served() {
+            Ok(served) => self.user_agents.set_seat(user_seat(served.as_ref(), Some(account))),
+            Err(error) => debug!(%error, "cannot read the served session"),
+        }
         self.renew_cookie_if_cleared();
         if let Err(error) = self.agent.link_now() {
             warn!(%error, "no screen agent yet; the client gets the picture once one runs");
@@ -728,6 +998,24 @@ pub fn run(options: &ServiceOptions, parts: ServiceParts, host: &dyn ServiceHost
         (None, Ok(result)) => result,
         (None, Err(_)) => Err(anyhow::anyhow!("the server's thread panicked")),
     }
+}
+
+/// The hidden `agent --user` subcommand: the user agent, run as the user logged on in the served
+/// session. Connects to the service's pipe `pipe`, checks that its server is the process
+/// `service_pid`, and serves the link from this user's clipboard (plan 5's machine clipboard) and
+/// what this session plays (loopback capture) until the service says goodbye (`Ok`) or the link
+/// ends.
+pub fn run_user_agent(pipe: &str, service_pid: u32) -> anyhow::Result<()> {
+    let client = PipeClientEnd::connect(pipe, Duration::from_secs(10)).with_context(|| format!("cannot open the service's pipe {pipe}"))?;
+    let server = client.server_process_id().context("cannot tell the pipe's server")?;
+    anyhow::ensure!(server == service_pid, "the pipe's server is process {server}, not the service {service_pid} that started this agent");
+    info!(service = service_pid, "the user agent is linked to the service");
+    let reader = client.try_clone()?;
+    crate::link::UserAgentServer::new(Arc::new(crate::clipboard::MachineClipboard), Arc::new(crate::sound::RealSound))
+        .serve(Streams::new(reader, client))
+        .map_err(|e| anyhow::anyhow!("the user agent's link ended: {e}"))?;
+    info!("the service ended the user agent's link");
+    Ok(())
 }
 
 /// The hidden `agent` subcommand: connects to the service's pipe `pipe`, checks that its server is

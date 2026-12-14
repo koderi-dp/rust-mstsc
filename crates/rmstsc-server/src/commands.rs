@@ -1,5 +1,5 @@
 //! The subcommands of plan 6: the service, its install and uninstall, the certificate's
-//! fingerprint, and the hidden screen agent.
+//! fingerprint, and the hidden agents (the screen agent, and with `--user` the user agent).
 
 use std::ffi::OsString;
 use std::net::IpAddr;
@@ -27,7 +27,8 @@ pub enum Command {
     /// Print the SHA-256 fingerprint of the service's certificate, for comparing with what a
     /// client shows.
     Fingerprint(FingerprintArgs),
-    /// The screen agent the service starts in a session; not for use by hand.
+    /// The screen agent the service starts in a session (with `--user`, the user agent); not for
+    /// use by hand.
     #[command(hide = true)]
     Agent(AgentArgs),
 }
@@ -157,9 +158,14 @@ pub struct AgentArgs {
     /// The process id of the service that started this agent; the pipe's server must be it.
     #[arg(long)]
     service_pid: u32,
-    /// Where to write the agent's log.
+    /// Where to write the agent's log. The user agent logs into the user's own data directory
+    /// (%LOCALAPPDATA%\rmstsc-server) when none is given.
     #[arg(long, value_name = "DIR")]
     log_dir: Option<PathBuf>,
+    /// Be the user agent (the clipboard and the sound, run as the user logged on), not the screen
+    /// agent.
+    #[arg(long)]
+    user: bool,
 }
 
 fn default_dir(dir: Option<PathBuf>) -> anyhow::Result<PathBuf> {
@@ -183,6 +189,17 @@ pub fn run(command: Command) -> anyhow::Result<()> {
                 }
                 None => anyhow::bail!("there is no certificate in {} yet: the service makes it when it first starts", dir.display()),
             }
+        }
+        Command::Agent(args) if args.user => {
+            // Without a log the agent still works.
+            if let Some(dir) = args.log_dir.clone().or_else(rmstsc_server::default_data_dir) {
+                let _ = service::log::init(&dir, "user-agent.log");
+            }
+            let result = service::run_user_agent(&args.pipe, args.service_pid);
+            if let Err(error) = &result {
+                error!(error = format_args!("{error:#}"), "the user agent stopped");
+            }
+            result
         }
         Command::Agent(args) => {
             if let Some(dir) = &args.log_dir {
@@ -337,6 +354,8 @@ mod tests {
         assert!(!service.contains("dev-console-session"), "{service}");
         // Hidden, not gone.
         let cli = Cli::try_parse_from(["rmstsc-server", "agent", "--pipe", "p", "--service-pid", "7"]).unwrap();
-        assert!(matches!(cli.command, Some(Command::Agent(AgentArgs { service_pid: 7, .. }))));
+        assert!(matches!(cli.command, Some(Command::Agent(AgentArgs { service_pid: 7, user: false, .. }))));
+        let cli = Cli::try_parse_from(["rmstsc-server", "agent", "--user", "--pipe", "p", "--service-pid", "7"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Agent(AgentArgs { service_pid: 7, user: true, log_dir: None, .. }))), "the user agent");
     }
 }
