@@ -135,6 +135,16 @@ pub fn format_bit_rate(bytes_per_second: Option<f64>) -> String {
     if kbits < 1000.0 { format!("{kbits} kbit/s") } else { format!("{:.1} Mbit/s", bits / 1e6) }
 }
 
+/// The Receiving and Sending rows: the rate and total over TCP and UDP together, and, while UDP
+/// carries part of the session (`udp`: its rate), UDP's share of the rate.
+/// "850 kbit/s (34.5 MB in total)", "12.4 Mbit/s (34.5 GB in total; UDP 11.9 Mbit/s)".
+pub fn format_traffic(bytes_per_second: Option<f64>, total: u64, udp: Option<Option<f64>>) -> String {
+    match udp {
+        None => format!("{} ({} in total)", format_bit_rate(bytes_per_second), format_bytes(total)),
+        Some(udp) => format!("{} ({} in total; UDP {})", format_bit_rate(bytes_per_second), format_bytes(total), format_bit_rate(udp)),
+    }
+}
+
 /// "512 B", "34 kB", "34.5 MB", "1.2 GB" (decimal units).
 pub fn format_bytes(bytes: u64) -> String {
     if bytes < 1000 {
@@ -162,9 +172,11 @@ pub struct SessionStats {
     pub updates: Rate,
     /// Frames drawn that carried new remote content.
     pub frames: Rate,
-    /// Bytes received and sent on the session socket.
+    /// Bytes received and sent over TCP and UDP together, and over UDP alone.
     pub received: ByteRate,
     pub sent: ByteRate,
+    pub received_udp: ByteRate,
+    pub sent_udp: ByteRate,
 }
 
 impl SessionStats {
@@ -178,6 +190,8 @@ impl SessionStats {
             frames: Rate::new(now),
             received: ByteRate::default(),
             sent: ByteRate::default(),
+            received_udp: ByteRate::default(),
+            sent_udp: ByteRate::default(),
         }
     }
 
@@ -384,6 +398,16 @@ mod tests {
         assert_eq!(format_bit_rate(Some(125_000.0)), "1.0 Mbit/s");
         assert_eq!(format_bit_rate(Some(1_550_000.0)), "12.4 Mbit/s");
         assert_eq!(format_bit_rate(Some(125_000_000.0)), "1000.0 Mbit/s");
+    }
+
+    #[test]
+    fn traffic_is_the_rate_and_total_over_both_transports_with_udps_share_named() {
+        // TCP alone, as before UDP carried anything.
+        assert_eq!(format_traffic(Some(106_250.0), 34_500_000, None), "850 kbit/s (34.5 MB in total)");
+        assert_eq!(format_traffic(None, 0, None), "… (0 B in total)");
+        // UDP carries the graphics: the share it has of the rate.
+        assert_eq!(format_traffic(Some(1_550_000.0), 34_500_000_000, Some(Some(1_487_500.0))), "12.4 Mbit/s (34.5 GB in total; UDP 11.9 Mbit/s)");
+        assert_eq!(format_traffic(Some(106_250.0), 2_000, Some(None)), "850 kbit/s (2 kB in total; UDP …)");
     }
 
     #[test]

@@ -7,6 +7,7 @@ use rmstsc_render::ScaleMode;
 
 use crate::certificate::{CertificatePrompt, PromptKind};
 use crate::dialog::{ConnectionForm, DisplayChoice};
+use crate::graph::{self, Graph};
 use crate::icons;
 use crate::scrollbar::{pan_after_drag, thumb};
 use crate::style;
@@ -63,10 +64,12 @@ pub enum Link {
     Reconnecting,
 }
 
-/// The connection-info panel: titled sections of label and value rows.
+/// The connection-info panel: titled sections of label and value rows, and small time graphs, each
+/// drawn under the row whose label it carries (a graph for a row not shown is not drawn).
 #[derive(Clone, Debug)]
 pub struct InfoPanel {
     pub sections: Vec<(&'static str, Vec<(&'static str, String)>)>,
+    pub graphs: Vec<(&'static str, Graph)>,
 }
 
 /// Native-mode scrollbars, in physical pixels.
@@ -499,6 +502,15 @@ fn info_panel(ctx: &Context, info: &InfoPanel, icons: bool, top: f32, actions: &
                             ui.label(RichText::new(*label).color(secondary));
                             ui.add(egui::Label::new(value.as_str()).wrap());
                             ui.end_row();
+                            if let Some((_, row_graph)) = info.graphs.iter().find(|(row, _)| row == label) {
+                                // The graph spans the value column, under its row's value.
+                                ui.label("");
+                                // As wide as the values: the room left beside the labels (less a
+                                // scroll bar's), never more than the value column.
+                                let width = ui.available_width().min(INFO_VALUE_WIDTH);
+                                graph::draw(ui, row_graph, width);
+                                ui.end_row();
+                            }
                         }
                     });
                 }
@@ -558,8 +570,9 @@ mod tests {
                         ("Transport", crate::media_rows::transport_row(rmstsc_session::UdpState::Failed("unsupported-protocol"))),
                         ("Round trip, UDP", "1250 ms (lowest 1250 ms, 18446744073709551615 samples)".to_owned()),
                         ("Round trip, TCP", "1250 ms lowest (smoothed 1250 ms)".to_owned()),
-                        ("Receiving", "1000.0 Mbit/s (34.5 GB in total)".to_owned()),
-                        ("Sending", "850 kbit/s (34.5 MB in total)".to_owned()),
+                        ("Receiving", "1000.0 Mbit/s (34.5 GB in total; UDP 999.9 Mbit/s)".to_owned()),
+                        ("Sending", "850 kbit/s (34.5 MB in total; UDP 849 kbit/s)".to_owned()),
+                        ("Retransmits, UDP", "1000 /s (18446744073709551615 in total)".to_owned()),
                     ],
                 ),
                 (
@@ -588,7 +601,64 @@ mod tests {
                     ],
                 ),
             ],
+            graphs: full_graphs(),
         }
+    }
+
+    /// A graph for every row that has one, each trace filled with a busy, gappy series.
+    fn full_graphs() -> Vec<(&'static str, Graph)> {
+        use crate::graph::{Mark, SAMPLES, Tone, Trace, Unit};
+        let series = |scale: f32| {
+            let mut s = [None; SAMPLES];
+            for (i, v) in s.iter_mut().enumerate() {
+                // Down for ten seconds in the middle.
+                if !(60..70).contains(&i) {
+                    *v = Some(scale * (1.0 + (i as f32 / 7.0).sin().abs()));
+                }
+            }
+            s
+        };
+        let mut down = [false; SAMPLES];
+        down[60..70].iter_mut().for_each(|d| *d = true);
+        let trace = |legend, tone, mark, scale| Some(Trace { legend, tone, mark, samples: series(scale) });
+        let graph = |unit, traces| Graph { unit, traces, down };
+        vec![
+            ("Round trip, TCP", graph(Unit::Millis, [trace("UDP", Tone::Accent, Mark::Line, 3.0), trace("TCP", Tone::Secondary, Mark::Line, 20.0), None])),
+            (
+                "Sending",
+                graph(
+                    Unit::BitsPerSecond,
+                    [trace("in", Tone::Accent, Mark::Line, 5e8), trace("out", Tone::Secondary, Mark::Line, 4e5), trace("UDP in", Tone::Accent, Mark::Area, 4.9e8)],
+                ),
+            ),
+            ("Retransmits, UDP", graph(Unit::PerSecond, [trace("", Tone::Accent, Mark::Bars, 4.0), None, None])),
+            ("Frame rate", graph(Unit::PerSecond, [trace("", Tone::Accent, Mark::Line, 30.0), None, None])),
+            ("Decode time", graph(Unit::Millis, [trace("", Tone::Accent, Mark::Line, 2.0), None, None])),
+        ]
+    }
+
+    #[test]
+    fn graphs_add_height_to_the_info_panel_but_never_width() {
+        let with = full_panel();
+        let without = InfoPanel { graphs: Vec::new(), ..full_panel() };
+        // Tall enough that neither panel scrolls.
+        let window = egui::vec2(1280.0, 2400.0);
+        let with_size = drawn_size_in(window, |ctx| info_panel(ctx, &with, false, 40.0, &mut Vec::new()));
+        let without_size = drawn_size_in(window, |ctx| info_panel(ctx, &without, false, 40.0, &mut Vec::new()));
+        assert_eq!(with_size.x, without_size.x, "graphs must fit the value column");
+        // Five graphs, each its own row of the grid.
+        let added = with_size.y - without_size.y;
+        assert!((5.0 * crate::graph::HEIGHT..=5.0 * (crate::graph::HEIGHT + 12.0)).contains(&added), "graphs added {added}");
+    }
+
+    #[test]
+    fn a_graph_for_a_row_the_panel_does_not_show_is_not_drawn() {
+        let mut panel = InfoPanel { graphs: Vec::new(), ..full_panel() };
+        let window = egui::vec2(1280.0, 2400.0);
+        let plain = drawn_size_in(window, |ctx| info_panel(ctx, &panel, false, 40.0, &mut Vec::new()));
+        panel.graphs = full_graphs().into_iter().map(|(_, graph)| ("No such row", graph)).collect();
+        let stray = drawn_size_in(window, |ctx| info_panel(ctx, &panel, false, 40.0, &mut Vec::new()));
+        assert_eq!(plain, stray);
     }
 
     #[test]
@@ -607,5 +677,172 @@ mod tests {
         let size = drawn_size_in(egui::vec2(1280.0, 480.0), |ctx| info_panel(ctx, &panel, false, 40.0, &mut Vec::new()));
         assert!(size.y <= 480.0 - 40.0, "panel height {}", size.y);
         assert!(size.x <= INFO_WIDTH + 30.0, "panel width {}", size.x);
+    }
+
+    /// Two minutes of a plausible session over UDP, fed through the real history: a 3 ms LAN, the
+    /// graphics over UDP, a few retransmits, a nine-second outage, 60 frames a second.
+    fn sample_panel() -> InfoPanel {
+        use crate::history::{History, Moment, Reading};
+        use rmstsc_session::UdpTraffic;
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let mut history = History::default();
+        let (mut tcp_in, mut tcp_out, mut udp_in, mut udp_out, mut retransmits, mut decode, mut pictures) = (0u64, 0u64, 0u64, 0u64, 0u64, Duration::ZERO, 0u64);
+        for s in 0..130u64 {
+            let now = start + Duration::from_secs(s);
+            if (70..79).contains(&s) {
+                history.record(now, Moment::Down);
+                // The new connection and tunnel count from zero.
+                (tcp_in, tcp_out, udp_in, udp_out, retransmits) = (0, 0, 0, 0, 0);
+                continue;
+            }
+            let wave = ((s as f32) / 9.0).sin().abs();
+            let busy = if (30..50).contains(&s) { 6.0 } else { 1.0 };
+            tcp_in += 20_000;
+            tcp_out += 4_000 + (wave * 3_000.0) as u64;
+            udp_in += (busy * (300_000.0 + wave * 900_000.0)) as u64;
+            udp_out += 15_000;
+            retransmits += [0, 0, 0, 2, 0, 0, 0, 0, 1, 0, 0, 5][(s % 12) as usize];
+            pictures += 60;
+            decode += Duration::from_micros(60 * (900 + (wave * 900.0) as u64));
+            let reading = Reading {
+                tcp: Some((Duration::from_micros(3_000 + (wave * 1_500.0) as u64), tcp_in, tcp_out)),
+                udp_round_trip: Some(Duration::from_micros(2_200 + (wave * 600.0) as u64)),
+                udp: Some(UdpTraffic { bytes_received: udp_in, bytes_sent: udp_out, retransmits }),
+                frame_rate: Some(if (30..50).contains(&s) { 60.0 } else { 20.0 + wave * 40.0 }),
+                decode: Some((decode, pictures)),
+            };
+            history.record(now, Moment::Connected(reading));
+        }
+        let h = &history;
+        let graphs = [
+            ("Round trip, TCP", h.round_trip_graph()),
+            ("Sending", h.traffic_graph()),
+            ("Retransmits, UDP", h.retransmit_graph()),
+            ("Frame rate", h.frame_rate_graph()),
+            ("Decode time", h.decode_time_graph()),
+        ]
+        .into_iter()
+        .filter_map(|(row, graph)| graph.map(|g| (row, g)))
+        .collect();
+        let row = |label, value: &str| (label, value.to_owned());
+        InfoPanel {
+            sections: vec![
+                (
+                    "NETWORK",
+                    vec![
+                        row("State", "Connected"),
+                        row("Transport", &crate::media_rows::transport_row(rmstsc_session::UdpState::InUse)),
+                        row("Round trip, UDP", "2.4 ms (lowest 1.9 ms, 2113 samples)"),
+                        row("Round trip, TCP", "3.1 ms lowest (smoothed 4.2 ms)"),
+                        row("Receiving", &crate::stats::format_traffic(Some(1_550_000.0), 412_000_000, Some(Some(1_530_000.0)))),
+                        row("Sending", &crate::stats::format_traffic(Some(21_000.0), 2_900_000, Some(Some(15_000.0)))),
+                        row("Retransmits, UDP", &crate::history::format_retransmits(Some(5.0), 214)),
+                    ],
+                ),
+                (
+                    "DISPLAY",
+                    vec![
+                        row("Frame rate", "60 /s"),
+                        row("Regions updated", "118 /s"),
+                        row("Resolution", "2560 × 1600 (the server's size)"),
+                        row("Scaling", "Smart sizing (fit)"),
+                        row("Codec", "H.264 (AVC420)"),
+                        row("Decode", "GPU"),
+                        row("Composition", "GPU"),
+                        row("Graphics adapter", "Qualcomm(R) Adreno(TM) X2-90 GPU, DirectX 12"),
+                        row("Decode time", "1.4 ms"),
+                        row("Frame size", "21 kB"),
+                    ],
+                ),
+                (
+                    "SESSION",
+                    vec![row("Connected for", "51 s"), row("Reconnects", "1 (last outage 9.0 s)"), row("Clipboard", "Shared"), row("Audio", "Played here"), row("Certificate", "Trusted by the system")],
+                ),
+            ],
+            graphs,
+        }
+    }
+
+    /// Draws the panel with `sample_panel`'s data, in the light and the dark palette, with the
+    /// system UI font, and writes each as a PNG to `RMSTSC_PANEL_PICTURES` (a directory; the
+    /// system's temporary directory without it). For looking at, not for checking: the panel is
+    /// shown only in a full-screen session. `cargo test -p rmstsc-gui -- --ignored picture_of`.
+    #[test]
+    #[ignore = "writes pictures of the info panel; needs a graphics adapter"]
+    fn picture_of_the_info_panel() {
+        let dir = std::env::var_os("RMSTSC_PANEL_PICTURES").map_or_else(|| std::env::temp_dir().join("rmstsc-info-panel"), std::path::PathBuf::from);
+        let panel = sample_panel();
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).expect("a graphics adapter");
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).expect("a device");
+        let ppp = 1.5;
+        let window = egui::vec2(420.0, 1180.0);
+        let size = [(window.x * ppp) as u32, (window.y * ppp) as u32];
+        for dark in [false, true] {
+            let ctx = Context::default();
+            crate::style::install(&ctx, rmstsc_platform::ui_font(), None, None, dark);
+            ctx.set_pixels_per_point(ppp);
+            // A second between passes, so the panel's fade-in has finished.
+            let input = |pass: u32| egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, window)),
+                time: Some(f64::from(pass)),
+                ..Default::default()
+            };
+            let mut textures = egui::TexturesDelta::default();
+            let mut output = None;
+            for pass in 0..4 {
+                let mut out = ctx.run_ui(input(pass), |root| {
+                    info_panel(root.ctx(), &panel, false, 8.0, &mut Vec::new());
+                });
+                textures.append(std::mem::take(&mut out.textures_delta));
+                output = Some(out);
+            }
+            let output = output.expect("drawn");
+            let jobs = ctx.tessellate(output.shapes, output.pixels_per_point);
+            let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("info panel picture"),
+                size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let mut renderer = egui_wgpu::Renderer::new(&device, format, egui_wgpu::RendererOptions::default());
+            for (id, deltas) in &textures.set {
+                for delta in deltas {
+                    renderer.update_texture(&device, &queue, *id, delta);
+                }
+            }
+            textures.clear();
+            let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: size, pixels_per_point: output.pixels_per_point };
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            let commands = renderer.update_buffers(&device, &queue, &mut encoder, &jobs, &screen);
+            {
+                // A dim desktop behind the panel, as in a session.
+                let behind = if dark { wgpu::Color { r: 0.02, g: 0.03, b: 0.05, a: 1.0 } } else { wgpu::Color { r: 0.25, g: 0.35, b: 0.45, a: 1.0 } };
+                let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("info panel picture"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(behind), store: wgpu::StoreOp::Store },
+                    })],
+                    ..Default::default()
+                });
+                let mut pass = pass.forget_lifetime();
+                renderer.render(&mut pass, &jobs, &screen);
+            }
+            queue.submit(commands.into_iter().chain([encoder.finish()]));
+            let image = crate::dump::read_rgb(&device, &queue, &texture).expect("read back");
+            let path = dir.join(if dark { "info-panel-dark.png" } else { "info-panel-light.png" });
+            crate::dump::write_png(&path, &image).expect("write the picture");
+            eprintln!("wrote {}", path.display());
+        }
     }
 }

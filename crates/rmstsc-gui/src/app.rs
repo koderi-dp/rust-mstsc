@@ -25,18 +25,20 @@ use crate::dialog::{ConnectRequest, ConnectionForm, DisplayChoice};
 use crate::display::{DisplayLadder, LossAction, Mode, REPEAT_LIMIT, StepDown};
 use crate::frame_log::{FrameLog, Redraw};
 use crate::gpu::{Gpu, UiFrame};
+use crate::history::{History, Moment, Reading, format_retransmits};
 use crate::media_rows::{self, Composer};
 use crate::path::{CpuDecode, Path};
 use crate::remember;
 use crate::resize::{clamp_size, scale_percent};
 use crate::session::{self, SessionHandle, UserEvent};
 use crate::stats::{
-    SessionStats, format_bit_rate, format_bytes, format_duration, format_rate, format_reconnects, format_resolution, format_tcp_round_trip,
-    format_udp_round_trip,
+    SessionStats, format_duration, format_rate, format_reconnects, format_resolution, format_tcp_round_trip, format_traffic, format_udp_round_trip,
 };
 use crate::status::{CARD_TICK, INFO_TICK, Status, maximise_to_fullscreen, next_wake, pin_bar_visible, stop_message};
 use crate::ui::{self, InfoPanel, Link, Overlay, PinBar, Scrollbars, UiAction};
 
+/// How often the info panel's graphs take a sample, while a session exists.
+const SAMPLE_EVERY: Duration = Duration::from_secs(1);
 /// How dark the frozen picture is drawn behind the reconnect card.
 const RECONNECT_DIM: f32 = 0.45;
 /// How long after asking the session to resume the connection (a lost device with GPU
@@ -225,6 +227,11 @@ pub struct App {
     info_open: bool,
     /// Counters for the connection-info panel, reset for each new session.
     stats: SessionStats,
+    /// The last two minutes of the session's numbers, for the info panel's graphs; reset for each
+    /// new session.
+    history: History,
+    /// When the history takes its next sample; `None` without a session.
+    next_sample: Option<Instant>,
     /// The once-a-second `rmstsc_frames` summary of redraws, uploads and presentation.
     frame_log: FrameLog,
     /// What the window took from the session's GPU-composed desktop, if it has one.
@@ -312,6 +319,8 @@ impl App {
             pin_bar_shown: false,
             info_open: false,
             stats: SessionStats::new(Instant::now()),
+            history: History::default(),
+            next_sample: None,
             frame_log: FrameLog::default(),
             composed_shown: crate::compose::Shown::default(),
             has_icons: false,
@@ -472,6 +481,8 @@ impl App {
             scale_factor,
         });
         self.stats = SessionStats::new(Instant::now());
+        self.history = History::default();
+        self.next_sample = Some(Instant::now() + SAMPLE_EVERY);
         self.info_open = false;
         if !request.remember && !from_store {
             // Unticked: remove any password saved earlier for this computer and user.
@@ -788,19 +799,81 @@ impl App {
         self.request_redraw();
     }
 
-    /// The connection-info panel's rows. The TCP round trip and the traffic come from the OS's
-    /// statistics of the session socket; while reconnecting, or where the OS has none, they read
-    /// "—". The UDP round trip is the UDP transport's own, shown while a tunnel is up. The picture
-    /// rows come from the session's recent graphics frames and the display path (`crate::media_rows`).
+    /// What composes the session's picture, for the picture rows and the decode-time graph.
+    fn composer(&self) -> Composer {
+        match &self.session {
+            None => Composer::None,
+            Some(session) if session.composed.is_some() => Composer::Sink { composing: self.composed_shown.composing },
+            Some(_) => Composer::Framebuffer,
+        }
+    }
+
+    /// Once a second while a session exists: one sample of every graph's series
+    /// (`crate::history`), whether or not the panel is open. Costs a wake-up a second, one query of
+    /// the OS's statistics of the session socket and a few short locks; it draws nothing (the open
+    /// panel redraws on its own tick).
+    fn sample_history(&mut self, now: Instant) {
+        let Some(due) = self.next_sample else { return };
+        let Some(session) = &self.session else {
+            self.next_sample = None;
+            return;
+        };
+        if now < due {
+            return;
+        }
+        // Whole seconds the window missed (the machine slept, the loop was held up) are gaps.
+        let missed = now.saturating_duration_since(due).as_secs().min(crate::graph::SAMPLES as u64);
+        for _ in 0..missed {
+            self.history.record(now, Moment::Waiting);
+        }
+        let moment = if matches!(self.status, Status::Reconnecting { .. }) || self.recovering.is_some() {
+            Moment::Down
+        } else if self.status != Status::Connected {
+            Moment::Waiting
+        } else {
+            let totals = session.media.totals();
+            // Averaged per H.264 frame with a graphics sink, per picture otherwise, as the Decode
+            // time row is.
+            let decode = match self.composer() {
+                Composer::None => None,
+                Composer::Sink { .. } => Some((totals.h264_frame_time, totals.h264_frames)),
+                Composer::Framebuffer => Some((totals.picture_time, totals.pictures)),
+            };
+            Moment::Connected(Reading {
+                tcp: session.link.stats().map(|s| (s.round_trip, s.bytes_in, s.bytes_out)),
+                udp_round_trip: session.udp.round_trip().and_then(|r| r.smoothed),
+                udp: session.udp.traffic(),
+                frame_rate: self.stats.frames.per_second(now),
+                decode,
+            })
+        };
+        self.history.record(now, moment);
+        self.next_sample = Some(if missed > 0 { now + SAMPLE_EVERY } else { due + SAMPLE_EVERY });
+    }
+
+    /// The connection-info panel's rows and graphs. The TCP round trip comes from the OS's
+    /// statistics of the session socket; the traffic adds the UDP transport's own counters to the
+    /// socket's, naming UDP's share once it carries part of the session. While reconnecting, or
+    /// where the OS has no statistics, they read "—". The UDP round trip and retransmits are the
+    /// UDP transport's own, shown while a tunnel is up. The picture rows come from the session's
+    /// recent graphics frames and the display path (`crate::media_rows`); the graphs from the
+    /// history (`crate::history`), each left out until its series had a value.
     fn info_panel(&mut self, link: Link, certificate: &str) -> InfoPanel {
         let now = Instant::now();
+        let udp_state = self.session.as_ref().map_or(rmstsc_session::UdpState::Unknown, |s| s.udp.get());
+        let udp_round_trip = self.session.as_ref().and_then(|s| s.udp.round_trip());
+        let udp_traffic = self.session.as_ref().and_then(|s| s.udp.traffic());
+        let udp_carries = udp_state == rmstsc_session::UdpState::InUse && udp_traffic.is_some();
         let (tcp_round_trip, receiving, sending) = match self.session.as_ref().and_then(|s| s.link.stats()) {
             Some(stats) => {
-                let traffic = |rate, total| format!("{} ({} in total)", format_bit_rate(rate), format_bytes(total));
+                let udp = udp_traffic.unwrap_or_default();
+                let (total_in, total_out) = (stats.bytes_in.saturating_add(udp.bytes_received), stats.bytes_out.saturating_add(udp.bytes_sent));
+                let udp_in = udp_carries.then(|| self.stats.received_udp.sample(now, udp.bytes_received));
+                let udp_out = udp_carries.then(|| self.stats.sent_udp.sample(now, udp.bytes_sent));
                 (
                     format_tcp_round_trip(stats.round_trip, stats.min_round_trip),
-                    traffic(self.stats.received.sample(now, stats.bytes_in), stats.bytes_in),
-                    traffic(self.stats.sent.sample(now, stats.bytes_out), stats.bytes_out),
+                    format_traffic(self.stats.received.sample(now, total_in), total_in, udp_in),
+                    format_traffic(self.stats.sent.sample(now, total_out), total_out, udp_out),
                 )
             }
             None => ("—".to_owned(), "—".to_owned(), "—".to_owned()),
@@ -823,24 +896,32 @@ impl App {
             ScaleMode::Stretch => "Stretched",
         };
         let up_for = self.stats.connected_for(now).map_or("—".to_owned(), format_duration);
-        let composer = match &self.session {
-            None => Composer::None,
-            Some(session) if session.composed.is_some() => Composer::Sink { composing: self.composed_shown.composing },
-            Some(_) => Composer::Framebuffer,
-        };
+        let composer = self.composer();
         let media = self.session.as_ref().map(|s| s.media.snapshot()).unwrap_or_default();
         let adapter = media_rows::adapter_row(self.gpu.as_ref().map(|g| {
             let (backend, name) = g.adapter();
             (backend, name, g.is_software())
         }));
-        let udp_state = self.session.as_ref().map_or(rmstsc_session::UdpState::Unknown, |s| s.udp.get());
-        let udp_round_trip = self.session.as_ref().and_then(|s| s.udp.round_trip());
         let mut network = vec![("State", state), ("Transport", media_rows::transport_row(udp_state))];
         // Only while a UDP tunnel is up; the graphics' path once they moved onto it.
         if udp_round_trip.is_some() {
             network.push(("Round trip, UDP", format_udp_round_trip(udp_round_trip)));
         }
         network.extend([("Round trip, TCP", tcp_round_trip), ("Receiving", receiving), ("Sending", sending)]);
+        if let Some(udp) = udp_traffic {
+            network.push(("Retransmits, UDP", format_retransmits(self.history.retransmits.latest(), udp.retransmits)));
+        }
+        let h = &self.history;
+        let graphs = [
+            ("Round trip, TCP", h.round_trip_graph()),
+            ("Sending", h.traffic_graph()),
+            ("Retransmits, UDP", h.retransmit_graph()),
+            ("Frame rate", h.frame_rate_graph()),
+            ("Decode time", h.decode_time_graph()),
+        ]
+        .into_iter()
+        .filter_map(|(row, graph)| graph.map(|g| (row, g)))
+        .collect();
         InfoPanel {
             sections: vec![
                 ("NETWORK", network),
@@ -871,6 +952,7 @@ impl App {
                     ],
                 ),
             ],
+            graphs,
         }
     }
 
@@ -1510,6 +1592,7 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.sample_history(Instant::now());
         self.lose_device_due();
         self.gpu_pictures_failed(Instant::now());
         self.resume_stale_connection(Instant::now());
@@ -1518,8 +1601,9 @@ impl ApplicationHandler<UserEvent> for App {
         // Still hidden: the first frames could not be finished yet; try again (or time out).
         self.draw_while_hidden(event_loop);
         let next_reveal = self.reveal.wake(Instant::now());
-        // Sleep until the next timed redraw (egui timers, the reconnect countdown), the next
-        // `--dump-frames` time, the next `--remote-keys` event, or the next event.
+        // Sleep until the next timed redraw (egui timers, the reconnect countdown), the history's
+        // next sample (no redraw), the next `--dump-frames` time, the next `--remote-keys` event,
+        // or the next event.
         if self.wake_at.is_some_and(|at| at <= Instant::now()) {
             self.wake_at = None;
             self.request_redraw();
@@ -1527,7 +1611,7 @@ impl ApplicationHandler<UserEvent> for App {
         let next_dump = self.dump.as_ref().and_then(crate::dump::DumpPlan::next_due);
         let next_key = self.remote_keys.as_ref().and_then(crate::remote_keys::RemoteKeys::next_due);
         let next_loss = self.lose_device.as_ref().and_then(crate::dump::Schedule::next_due);
-        match self.wake_at.into_iter().chain(next_dump).chain(next_key).chain(next_loss).chain(next_reveal).min() {
+        match self.wake_at.into_iter().chain(self.next_sample).chain(next_dump).chain(next_key).chain(next_loss).chain(next_reveal).min() {
             Some(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),
             None => event_loop.set_control_flow(ControlFlow::Wait),
         }
