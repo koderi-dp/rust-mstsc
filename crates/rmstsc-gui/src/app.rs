@@ -32,10 +32,11 @@ use crate::remember;
 use crate::resize::{clamp_size, scale_percent};
 use crate::session::{self, SessionHandle, UserEvent};
 use crate::stats::{
-    SessionStats, format_duration, format_rate, format_reconnects, format_resolution, format_tcp_round_trip, format_traffic, format_udp_round_trip,
+    SessionStats, format_bit_rate, format_duration, format_rate, format_reconnects, format_resolution, format_round_trip, format_tcp_round_trip, format_traffic,
+    format_udp_round_trip,
 };
 use crate::status::{CARD_TICK, INFO_TICK, Status, maximise_to_fullscreen, next_wake, pin_bar_visible, stop_message};
-use crate::ui::{self, InfoPanel, Link, Overlay, PinBar, Scrollbars, UiAction};
+use crate::ui::{self, Glance, InfoGraphs, InfoPanel, InfoTab, Link, Overlay, PinBar, Scrollbars, UiAction};
 
 /// How often the info panel's graphs take a sample, while a session exists.
 const SAMPLE_EVERY: Duration = Duration::from_secs(1);
@@ -225,6 +226,8 @@ pub struct App {
     pin_bar_shown: bool,
     /// The toolbar's connection-info panel is open (it keeps the toolbar shown).
     info_open: bool,
+    /// The info panel's tab, kept while the session lasts (the panel reopens on it).
+    info_tab: InfoTab,
     /// Counters for the connection-info panel, reset for each new session.
     stats: SessionStats,
     /// The last two minutes of the session's numbers, for the info panel's graphs; reset for each
@@ -318,6 +321,7 @@ impl App {
             pin_bar_pinned: false,
             pin_bar_shown: false,
             info_open: false,
+            info_tab: InfoTab::Overview,
             stats: SessionStats::new(Instant::now()),
             history: History::default(),
             next_sample: None,
@@ -484,6 +488,7 @@ impl App {
         self.history = History::default();
         self.next_sample = Some(Instant::now() + SAMPLE_EVERY);
         self.info_open = false;
+        self.info_tab = InfoTab::Overview;
         if !request.remember && !from_store {
             // Unticked: remove any password saved earlier for this computer and user.
             if let Some(current) = &self.current {
@@ -788,6 +793,7 @@ impl App {
             UiAction::LeaveFullscreen => self.set_fullscreen(false),
             UiAction::TogglePin => self.pin_bar_pinned = !self.pin_bar_pinned,
             UiAction::ToggleInfo => self.info_open = !self.info_open,
+            UiAction::ShowInfoTab(tab) => self.info_tab = tab,
             UiAction::SetPan { horizontal, pan } => {
                 if horizontal {
                     self.pan.0 = pan;
@@ -857,22 +863,33 @@ impl App {
     /// where the OS has no statistics, they read "—". The UDP round trip and retransmits are the
     /// UDP transport's own, shown while a tunnel is up. The picture rows come from the session's
     /// recent graphics frames and the display path (`crate::media_rows`); the graphs from the
-    /// history (`crate::history`), each left out until its series had a value.
+    /// history (`crate::history`), each left out until its series had a value. The tiles and the
+    /// overview take short forms of the same numbers.
     fn info_panel(&mut self, link: Link, certificate: &str) -> InfoPanel {
         let now = Instant::now();
         let udp_state = self.session.as_ref().map_or(rmstsc_session::UdpState::Unknown, |s| s.udp.get());
         let udp_round_trip = self.session.as_ref().and_then(|s| s.udp.round_trip());
         let udp_traffic = self.session.as_ref().and_then(|s| s.udp.traffic());
         let udp_carries = udp_state == rmstsc_session::UdpState::InUse && udp_traffic.is_some();
+        let mut glance = Glance {
+            round_trip_udp: udp_round_trip.and_then(|r| r.smoothed).map(format_round_trip),
+            round_trip_tcp: None,
+            receiving: "—".to_owned(),
+            receiving_udp: None,
+        };
         let (tcp_round_trip, receiving, sending) = match self.session.as_ref().and_then(|s| s.link.stats()) {
             Some(stats) => {
                 let udp = udp_traffic.unwrap_or_default();
                 let (total_in, total_out) = (stats.bytes_in.saturating_add(udp.bytes_received), stats.bytes_out.saturating_add(udp.bytes_sent));
                 let udp_in = udp_carries.then(|| self.stats.received_udp.sample(now, udp.bytes_received));
                 let udp_out = udp_carries.then(|| self.stats.sent_udp.sample(now, udp.bytes_sent));
+                let received = self.stats.received.sample(now, total_in);
+                glance.round_trip_tcp = Some(format_round_trip(stats.min_round_trip.unwrap_or(stats.round_trip)));
+                glance.receiving = format_bit_rate(received);
+                glance.receiving_udp = udp_in.map(format_bit_rate);
                 (
                     format_tcp_round_trip(stats.round_trip, stats.min_round_trip),
-                    format_traffic(self.stats.received.sample(now, total_in), total_in, udp_in),
+                    format_traffic(received, total_in, udp_in),
                     format_traffic(self.stats.sent.sample(now, total_out), total_out, udp_out),
                 )
             }
@@ -912,17 +929,15 @@ impl App {
             network.push(("Retransmits, UDP", format_retransmits(self.history.retransmits.latest(), udp.retransmits)));
         }
         let h = &self.history;
-        let graphs = [
-            ("Round trip, TCP", h.round_trip_graph()),
-            ("Sending", h.traffic_graph()),
-            ("Retransmits, UDP", h.retransmit_graph()),
-            ("Frame rate", h.frame_rate_graph()),
-            ("Decode time", h.decode_time_graph()),
-        ]
-        .into_iter()
-        .filter_map(|(row, graph)| graph.map(|g| (row, g)))
-        .collect();
+        let graphs = InfoGraphs {
+            round_trip: h.round_trip_graph(),
+            traffic: h.traffic_graph(),
+            retransmits: h.retransmit_graph(),
+            frame_rate: h.frame_rate_graph(),
+            decode_time: h.decode_time_graph(),
+        };
         InfoPanel {
+            tab: self.info_tab,
             sections: vec![
                 ("NETWORK", network),
                 (
@@ -952,6 +967,7 @@ impl App {
                     ],
                 ),
             ],
+            glance,
             graphs,
         }
     }

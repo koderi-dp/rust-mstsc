@@ -140,11 +140,19 @@ pub fn gap_starts(down: &[bool; SAMPLES]) -> impl Iterator<Item = usize> + '_ {
     (1..SAMPLES).filter(|&i| down[i] && !down[i - 1])
 }
 
-/// Size of a graph in the panel's value column: the strip for its labels, then the plot.
-pub const HEIGHT: f32 = LABELS + 28.0;
+/// Height of a full-width graph's plot, and of the smaller ones the overview shows two abreast.
+pub const PLOT: f32 = 52.0;
+pub const SMALL_PLOT: f32 = 40.0;
 /// The strip above the plot that holds the highest value and the legend, so no label covers a
 /// line: a trace at the window's highest value runs along the plot's top edge.
 const LABELS: f32 = 12.0;
+/// Height of the time axis under a graph.
+pub const AXIS: f32 = 12.0;
+
+/// Size of a graph with a plot `plot` points high: the strip for its labels, then the plot.
+pub fn height(plot: f32) -> f32 {
+    LABELS + plot
+}
 /// How much of its colour an area keeps, mixed with the panel's.
 const AREA_SHARE: f32 = 0.3;
 
@@ -161,10 +169,10 @@ pub fn plot_rect(rect: Rect) -> Rect {
     Rect::from_min_max(Pos2::new(rect.left(), rect.top() + LABELS + 1.0), Pos2::new(rect.right(), rect.bottom() - 1.0))
 }
 
-/// Draws `graph` in a new `width` × `HEIGHT` rectangle of `ui`.
-pub fn draw(ui: &mut egui::Ui, graph: &Graph, width: f32) {
+/// Draws `graph` in a new rectangle of `ui`, `width` wide, with a plot `plot` points high.
+pub fn draw(ui: &mut egui::Ui, graph: &Graph, width: f32, plot: f32) {
     let p = style::current(ui.ctx());
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, HEIGHT), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height(plot)), Sense::hover());
     let painter = ui.painter_at(rect.expand(1.0));
     // Below the labels' strip, with one point of air at the top and the bottom, so the line's
     // stroke is not cut.
@@ -249,13 +257,26 @@ pub fn draw(ui: &mut egui::Ui, graph: &Graph, width: f32) {
     }
 }
 
+/// The time axis under a full-width graph, `width` wide: where two minutes ago, one minute ago
+/// and now fall on the plot above it.
+pub fn time_axis(ui: &mut egui::Ui, width: f32) {
+    let p = style::current(ui.ctx());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, AXIS), Sense::hover());
+    let painter = ui.painter_at(rect);
+    let small = FontId::proportional(10.0);
+    for (text, align) in [("2 min ago", egui::Align2::LEFT_TOP), ("1 min", egui::Align2::CENTER_TOP), ("now", egui::Align2::RIGHT_TOP)] {
+        let at = Pos2::new(rect.left() + rect.width() * align.x().to_factor(), rect.top());
+        painter.text(at, align, text, small.clone(), p.text_secondary);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn the_plot_lies_below_the_strip_of_the_labels() {
-        let whole = Rect::from_min_size(Pos2::new(10.0, 100.0), Vec2::new(200.0, HEIGHT));
+        let whole = Rect::from_min_size(Pos2::new(10.0, 100.0), Vec2::new(200.0, height(PLOT)));
         let plot = plot_rect(whole);
         // A trace at the window's highest value is drawn at the plot's top: under the labels.
         assert_eq!(y_of(60.0, plot, 60.0), plot.top());
