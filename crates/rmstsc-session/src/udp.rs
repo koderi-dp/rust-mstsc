@@ -1,11 +1,12 @@
 //! The UDP side channel as IronRDP reports it (`RdpOutputEvent::UdpTransport`, and its round trip
-//! through `RdpOutputEvent::UdpTransportStats`), shared with the window's connection-info panel.
+//! and traffic through `RdpOutputEvent::UdpTransportStats`), shared with the window's
+//! connection-info panel.
 
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use ironrdp_client::rdp::{RttStats, UdpTransportState, UdpTransportStats};
+use ironrdp_client::rdp::{RttStats, UdpTrafficStats, UdpTransportState, UdpTransportStats};
 
 /// Where the UDP side channel of the current connection stands.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -64,6 +65,22 @@ impl From<RttStats> for UdpRoundTrip {
     }
 }
 
+/// The UDP transport's traffic since its handshake: the bytes of the datagrams its socket received
+/// and sent (the UDP payload, RDP-UDP's own headers, acknowledgements and handshake included) and
+/// the data packets it sent again. Counts only grow for one tunnel; a new tunnel starts at zero.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UdpTraffic {
+    pub bytes_received: u64,
+    pub bytes_sent: u64,
+    pub retransmits: u64,
+}
+
+impl From<UdpTrafficStats> for UdpTraffic {
+    fn from(stats: UdpTrafficStats) -> Self {
+        Self { bytes_received: stats.bytes_received, bytes_sent: stats.bytes_sent, retransmits: stats.retransmits }
+    }
+}
+
 #[derive(Default)]
 struct Udp {
     state: UdpState,
@@ -92,6 +109,13 @@ impl SharedUdp {
     pub fn round_trip(&self) -> Option<UdpRoundTrip> {
         let udp = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         udp.stats.as_ref()?.round_trip().map(UdpRoundTrip::from)
+    }
+
+    /// The UDP transport's traffic while one is up; `None` without a tunnel, once it closed, or
+    /// between connections.
+    pub fn traffic(&self) -> Option<UdpTraffic> {
+        let udp = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        udp.stats.as_ref()?.traffic().map(UdpTraffic::from)
     }
 
     /// The state; [`UdpState::Unknown`] (between connections) also forgets the tunnel.
@@ -136,6 +160,13 @@ mod tests {
         shared.set(UdpState::InUse);
         assert_eq!(window.get(), UdpState::InUse);
         assert_eq!(window.round_trip(), None, "no tunnel's statistics were given");
+    }
+
+    #[test]
+    fn traffic_keeps_what_the_window_shows() {
+        let stats = UdpTrafficStats { bytes_received: 1_000_000, bytes_sent: 20_000, retransmits: 7 };
+        assert_eq!(UdpTraffic::from(stats), UdpTraffic { bytes_received: 1_000_000, bytes_sent: 20_000, retransmits: 7 });
+        assert_eq!(SharedUdp::default().traffic(), None, "no tunnel's statistics were given");
     }
 
     #[test]

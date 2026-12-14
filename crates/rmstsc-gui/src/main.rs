@@ -14,6 +14,8 @@ mod frame_log;
 mod compose;
 mod display;
 mod gpu;
+mod graph;
+mod history;
 mod icon;
 mod icons;
 mod media_rows;

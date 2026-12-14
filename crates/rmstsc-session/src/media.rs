@@ -143,12 +143,27 @@ pub struct MediaSnapshot {
     pub pictures: Vec<PictureRecord>,
 }
 
+/// Running totals of the decoder's work since the session started, kept across reconnects and
+/// never trimmed, so a reader can take the difference over any span (the window's history takes
+/// one per second).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DecodeTotals {
+    /// H.264 pictures the decoder was given, and the time in those calls.
+    pub pictures: u64,
+    pub picture_time: Duration,
+    /// Completed graphics frames that carried H.264 (with a graphics sink), and the decoder time
+    /// each was given (as [`FrameRecord::decode`]).
+    pub h264_frames: u64,
+    pub h264_frame_time: Duration,
+}
+
 #[derive(Debug, Default)]
 struct Inner {
     frames: VecDeque<FrameRecord>,
     pictures: VecDeque<PictureRecord>,
     /// Decoded since the last completed frame.
     pending: (u32, u64, Duration),
+    totals: DecodeTotals,
 }
 
 fn push<T>(ring: &mut VecDeque<T>, item: T) {
@@ -178,6 +193,8 @@ impl SharedMedia {
         let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
         let mut inner = self.inner();
         push(&mut inner.pictures, PictureRecord { bytes, decode: spent });
+        inner.totals.pictures = inner.totals.pictures.saturating_add(1);
+        inner.totals.picture_time = inner.totals.picture_time.saturating_add(spent);
         let (count, total, time) = &mut inner.pending;
         *count = count.saturating_add(1);
         *total = total.saturating_add(bytes);
@@ -197,7 +214,16 @@ impl SharedMedia {
         frame.decoded = decoded;
         frame.h264_bytes = bytes;
         frame.decode = decode;
+        if frame.has_h264() {
+            inner.totals.h264_frames = inner.totals.h264_frames.saturating_add(1);
+            inner.totals.h264_frame_time = inner.totals.h264_frame_time.saturating_add(decode);
+        }
         push(&mut inner.frames, frame);
+    }
+
+    /// The running totals (see [`DecodeTotals`]).
+    pub fn totals(&self) -> DecodeTotals {
+        self.inner().totals
     }
 
     pub fn snapshot(&self) -> MediaSnapshot {
@@ -330,6 +356,35 @@ mod tests {
             PictureRecord { bytes: 1_000, decode: Duration::from_micros(300) },
             PictureRecord { bytes: 500, decode: Duration::from_micros(200) },
         ]);
+    }
+
+    #[test]
+    fn the_totals_grow_with_every_picture_and_h264_frame_and_are_never_trimmed() {
+        let media = SharedMedia::default();
+        assert_eq!(media.totals(), DecodeTotals::default());
+        media.decoded(1_000, Duration::from_micros(300));
+        media.decoded(500, Duration::from_micros(200));
+        media.spent(Duration::from_micros(50));
+        media.frame_done(FrameRecord { codecs: [Codec::Avc444v2].into_iter().collect(), gpu_pictures: 2, ..FrameRecord::default() });
+        // Not H.264: not an H.264 frame.
+        media.frame_done(FrameRecord { codecs: [Codec::ClearCodec].into_iter().collect(), ..FrameRecord::default() });
+        assert_eq!(
+            media.totals(),
+            DecodeTotals {
+                pictures: 2,
+                picture_time: Duration::from_micros(500),
+                h264_frames: 1,
+                h264_frame_time: Duration::from_micros(550),
+            }
+        );
+        // Unlike the recent frames, the totals keep everything.
+        for _ in 0..(RECENT + 5) {
+            media.decoded(10, Duration::from_micros(100));
+            media.frame_done(FrameRecord::default());
+        }
+        let totals = media.totals();
+        assert_eq!((totals.pictures, totals.h264_frames), (RECENT as u64 + 7, RECENT as u64 + 6));
+        assert_eq!(totals.picture_time, Duration::from_micros(500 + 100 * (RECENT as u64 + 5)));
     }
 
     #[test]
