@@ -1,7 +1,7 @@
 //! Sessions of the OS for the server's service (plan 6): which session is on the console, who is
 //! logged on in a session and whether it is locked, the changes of sessions, whether this process
 //! is a service in session 0, and locking a session. Starting a program in a session is in
-//! [`launch`], the desktop that takes the input in [`desktop`]. Windows: Remote Desktop Services
+//! [`launch`], the desktop that takes the input in [`desktop`], Ctrl+Alt+Del in [`sas`]. Windows: Remote Desktop Services
 //! (`WTS*`). Every other OS: `Unsupported` errors.
 //!
 //! A session is named by its number, as Windows numbers them: 0 is the services' session, which
@@ -9,6 +9,7 @@
 
 pub mod desktop;
 pub mod launch;
+pub mod sas;
 
 use std::fmt;
 use std::io;

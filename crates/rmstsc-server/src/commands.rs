@@ -120,6 +120,11 @@ pub struct InstallArgs {
     /// Also add inbound firewall rules for the service's port (TCP, and UDP unless --no-udp).
     #[arg(long)]
     firewall: bool,
+    /// Let services simulate Ctrl+Alt+Del, so that Ctrl+Alt+End from a client shows Windows'
+    /// security screen: sets the machine's policy "software secure attention sequence"
+    /// (SoftwareSASGeneration) and records its previous value; uninstall restores it.
+    #[arg(long)]
+    allow_ctrl_alt_del: bool,
 }
 
 #[derive(clap::Args, Debug)]
@@ -223,6 +228,7 @@ fn run_service(args: ServiceArgs) -> anyhow::Result<()> {
         let parts = ServiceParts {
             sessions: options.console_session.then(|| Arc::new(ConsoleSession) as Arc<dyn service::SessionSource>),
             launcher: Arc::new(PipeLauncher::new(program, Some(data_dir.clone()))),
+            attention: Some(Arc::new(rmstsc_server::attention::PlatformAttention)),
         };
         let result = service::run(&options, parts, &PlatformHost(context));
         if let Err(error) = &result {
@@ -250,6 +256,7 @@ fn install(args: InstallArgs) -> anyhow::Result<()> {
         udp: !args.service.no_udp,
         firewall: args.firewall,
         any_network: args.service.allow_any_address,
+        allow_ctrl_alt_del: args.allow_ctrl_alt_del,
     };
     for line in service::install::install(&mut ThisMachine, &options)? {
         println!("Installed: {line}");
@@ -259,6 +266,9 @@ fn install(args: InstallArgs) -> anyhow::Result<()> {
     println!("Start it with `sc start {SERVICE_NAME}`. Its certificate is made on its first start; `rmstsc-server fingerprint` prints the fingerprint.");
     if !args.firewall {
         println!("No firewall rule was added (--firewall adds them).");
+    }
+    if !args.allow_ctrl_alt_del {
+        println!("Ctrl+Alt+Del through a client stays off unless the machine's policy allows services (--allow-ctrl-alt-del sets it).");
     }
     Ok(())
 }
@@ -308,6 +318,11 @@ mod tests {
         .unwrap();
         let Some(Command::Install(args)) = cli.command else { panic!("the install subcommand") };
         assert!(args.firewall);
+        assert!(!args.allow_ctrl_alt_del, "the policy is left alone unless asked");
+        let cli = Cli::try_parse_from(["rmstsc-server", "install", "--allow-ctrl-alt-del"]).unwrap();
+        let Some(Command::Install(with_sas)) = cli.command else { panic!("the install subcommand") };
+        assert!(with_sas.allow_ctrl_alt_del);
+        assert!(!with_sas.service.to_args().iter().any(|a| a == "--allow-ctrl-alt-del"), "not a service option");
         let line: Vec<String> = args.service.to_args().iter().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(line, ["--address", "10.0.0.5", "--port", "4001", "--no-udp", "--dev-console-session"]);
     }

@@ -79,6 +79,9 @@ windows = { workspace = true, features = [
     "Win32_System_Shutdown",
     # The server's service (`service`, `install`): the service control dispatcher and manager.
     "Win32_System_Services",
+    # Ctrl+Alt+Del from the service (`session::sas`): `SendSAS` and the policy that allows it.
+    "Win32_Security_Authentication_Identity",
+    "Win32_System_Registry",
 ] }
 
 [target.'cfg(windows)'.dev-dependencies]

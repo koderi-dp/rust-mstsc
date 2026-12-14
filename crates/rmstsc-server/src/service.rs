@@ -24,6 +24,11 @@
 //!   the next logon is checked against the new account.
 //! - A stop request releases held keys, ends the agents (a goodbye on the link, then, after a
 //!   grace period, by force) and the server, within the time the service manager allows.
+//! - The screen agent follows the desktop that takes the input (the lock screen, UAC, Ctrl+Alt+Del's
+//!   screen are on the secure desktop) and reports it; [`SessionService::user_agent_paused`] says
+//!   whether the secure desktop is in front, for the user agent's clipboard and sound (task 8).
+//! - Ctrl+Alt+Del or Ctrl+Alt+End from the client asks Windows for the secure attention sequence
+//!   from the service itself, if the machine's policy allows services (see `crate::attention`).
 //!
 //! Everything OS-specific (the service manager, sessions, starting a process in a session, pipes)
 //! is behind interfaces implemented in `rmstsc-platform`; this module names no OS types.
@@ -44,14 +49,16 @@ use std::time::{Duration, Instant};
 use anyhow::Context as _;
 use rmstsc_platform::pipe::{Instances, PipeClientEnd, PipeListener};
 use rmstsc_platform::session::launch::{Launch, Launched, RunAs};
+use rmstsc_platform::session::desktop::InputDesktop;
 use rmstsc_platform::session::{SessionUser, Sid};
 use tracing::{debug, info, warn};
 
+use crate::attention::{AttentionSequence, SecureAttention};
 use crate::auth::AllowedAccount;
 use crate::input::SharedInput;
 use crate::link::{Agent, AgentConnector, AgentServer, Streams};
 use crate::screen::ScreenAccess;
-use crate::{AddressPolicy, Authentication, DisplaySource, InjectedInput, InjectedScreen, ServerConfig};
+use crate::{AddressPolicy, AttentionHandle, Authentication, DisplaySource, InjectedInput, InjectedScreen, ServerConfig};
 
 /// The service's name in the service manager (`sc query rmstsc-server`).
 pub const SERVICE_NAME: &str = "rmstsc-server";
@@ -304,6 +311,8 @@ pub struct SessionService {
     cookies: Mutex<Option<CookieSwitch>>,
     /// The cookie was cleared and no logon has been let in since.
     cookie_cleared: AtomicBool,
+    /// What asks for Ctrl+Alt+Del; `None`: the client's Ctrl+Alt+Del and Ctrl+Alt+End are keys.
+    attention: Mutex<Option<Arc<SecureAttention>>>,
     /// What was done to the cookie, for tests.
     #[cfg(test)]
     cookie_log: Mutex<Vec<&'static str>>,
@@ -335,6 +344,7 @@ impl SessionService {
             ender: Mutex::new(None),
             cookies: Mutex::new(None),
             cookie_cleared: AtomicBool::new(false),
+            attention: Mutex::new(None),
             #[cfg(test)]
             cookie_log: Mutex::new(Vec::new()),
         })
@@ -353,6 +363,25 @@ impl SessionService {
     /// Whether a working link to an agent exists.
     pub fn agent_linked(&self) -> bool {
         self.agent.is_linked()
+    }
+
+    /// The desktop that takes the input in the served session, as its screen agent last reported
+    /// it; `None` without an agent or before it reported.
+    pub fn desktop_in_front(&self) -> Option<InputDesktop> {
+        self.agent.desktop_in_front()
+    }
+
+    /// Whether the user agent's clipboard and sound are to be paused: while the secure desktop
+    /// (the logon or lock screen, a UAC prompt, Ctrl+Alt+Del's screen) takes the input. The user
+    /// agent itself comes with task 8; this is the state it will follow.
+    pub fn user_agent_paused(&self) -> bool {
+        self.desktop_in_front() == Some(InputDesktop::Secure)
+    }
+
+    /// Ctrl+Alt+Del and Ctrl+Alt+End from the client ask `sequence` for the secure attention
+    /// sequence (in the server configured afterwards with [`SessionService::server_config`]).
+    pub fn set_attention(&self, sequence: Arc<dyn AttentionSequence>) {
+        *lock(&self.attention) = Some(Arc::new(SecureAttention::new(sequence)));
     }
 
     /// How the server checks logons: the OS checks the password, and only the account logged on
@@ -424,6 +453,7 @@ impl SessionService {
         config.udp = options.udp;
         config.clipboard = false;
         config.sound = false;
+        config.attention = lock(&self.attention).clone().map(AttentionHandle);
         config
     }
 
@@ -585,6 +615,8 @@ pub trait ServiceHost {
 pub struct ServiceParts {
     pub sessions: Option<Arc<dyn SessionSource>>,
     pub launcher: Arc<dyn AgentLauncher>,
+    /// What asks for Ctrl+Alt+Del (`crate::attention::PlatformAttention`); `None`: not at all.
+    pub attention: Option<Arc<dyn AttentionSequence>>,
 }
 
 /// The certificate in the service's data directory: made on the first start and kept.
@@ -630,6 +662,9 @@ pub fn run(options: &ServiceOptions, parts: ServiceParts, host: &dyn ServiceHost
     }
 
     let service = SessionService::new(sessions, parts.launcher);
+    if let Some(attention) = parts.attention {
+        service.set_attention(attention);
+    }
     let config = service.server_config(options);
     let (ready_tx, ready_rx) = mpsc::channel();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
@@ -698,7 +733,9 @@ pub fn run(options: &ServiceOptions, parts: ServiceParts, host: &dyn ServiceHost
 /// The hidden `agent` subcommand: connects to the service's pipe `pipe`, checks that its server is
 /// the process `service_pid` (the service that started this agent), and serves the link from this
 /// session's screen, the encoder `h264::open_encoder` picks, and this session's input, until the
-/// service says goodbye (`Ok`) or the link ends.
+/// service says goodbye (`Ok`) or the link ends. It follows the desktop that takes the input
+/// (which it may, running as SYSTEM), with GDI copies of the secure desktop where Desktop
+/// Duplication is refused there.
 pub fn run_agent(pipe: &str, service_pid: u32) -> anyhow::Result<()> {
     let client = PipeClientEnd::connect(pipe, Duration::from_secs(10)).with_context(|| format!("cannot open the service's pipe {pipe}"))?;
     let server = client.server_process_id().context("cannot tell the pipe's server")?;
@@ -708,7 +745,11 @@ pub fn run_agent(pipe: &str, service_pid: u32) -> anyhow::Result<()> {
     let screen = Arc::new(crate::screen::RealScreen { nudge: true });
     let map = screen.primary_output().map_or_else(|_| rmstsc_platform::inject::ScreenMap::single(1024, 768), |o| rmstsc_platform::inject::ScreenMap::from_output(&o));
     let input = crate::input::platform_input_mapped(map).context("cannot inject input")?;
-    AgentServer::new(screen).with_input(input).serve(Streams::new(reader, client)).map_err(|e| anyhow::anyhow!("the agent link ended: {e}"))?;
+    AgentServer::new(screen)
+        .with_input(input)
+        .following(Arc::new(crate::link::agent_side::PlatformDesktops))
+        .with_secure_fallback(Box::new(|| Ok(Box::new(crate::screen_copy::CopySource::open()?) as Box<dyn crate::screen::ScreenSource>)))
+        .serve(Streams::new(reader, client)).map_err(|e| anyhow::anyhow!("the agent link ended: {e}"))?;
     info!("the service ended the link");
     Ok(())
 }

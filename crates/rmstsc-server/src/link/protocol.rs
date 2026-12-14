@@ -16,6 +16,9 @@
 //!   and an answer that comes late is recognised.
 //! - **Input** (service to agent) is one way and never answered.
 //! - [`Message::Goodbye`] (service to agent) ends the link in order.
+//! - [`Message::Desktop`] (agent to service, never answered) says which desktop takes the input
+//!   whenever the agent's threads follow it there (plan 6 task 7): the user's, the secure one, or
+//!   another. Only an agent that follows the input desktop sends it.
 //!
 //! Kinds 60 to 79 are kept for the clipboard and the sound (plan 6 task 8).
 //!
@@ -33,6 +36,7 @@ use rmstsc_platform::capture::{
 };
 use rmstsc_platform::inject::{Button, Input, LockKey, ScreenMap};
 use rmstsc_platform::power::DisplayState;
+use rmstsc_platform::session::desktop::InputDesktop;
 
 use crate::h264::{EncoderDescription, EncoderPreference, Encoded};
 use crate::refine::Quality;
@@ -41,7 +45,7 @@ use crate::screen::SourceEvent;
 /// The first bytes of every hello: this is the agent link, not some other protocol on the pipe.
 pub const MAGIC: [u8; 4] = *b"RMSL";
 /// The protocol's version. Both ends must speak the same.
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 
 /// The header: the body's length (`u32`) and the kind (`u8`).
 pub const HEADER: usize = 5;
@@ -96,6 +100,9 @@ pub mod kind {
     pub const RELEASE_ALL: u8 = 51;
     pub const SCREEN_MAP: u8 = 52;
 
+    // Events, agent to service, never answered.
+    pub const DESKTOP: u8 = 45;
+
     // 60..=79: kept for the clipboard and the sound (plan 6 task 8).
 }
 
@@ -122,6 +129,7 @@ pub fn limit(kind: u8) -> Option<usize> {
         CAPTURE_FAILED | ENCODE_FAILED | IO_FAILED => ID + 16 + 2 * MAX_TEXT,
         INPUT => 16,
         SCREEN_MAP => 32,
+        DESKTOP => 1 + 4 + MAX_TEXT,
         _ => return None,
     })
 }
@@ -191,6 +199,8 @@ pub enum Message {
     Request { id: u32, request: Request },
     Answer { id: u32, answer: Answer },
     Input(InputEvent),
+    /// The desktop that takes the input, after the agent's threads followed it there.
+    Desktop(InputDesktop),
 }
 
 impl Request {
@@ -245,6 +255,7 @@ impl Message {
             Self::Input(InputEvent::Input(_)) => kind::INPUT,
             Self::Input(InputEvent::ReleaseAll) => kind::RELEASE_ALL,
             Self::Input(InputEvent::ScreenMap(_)) => kind::SCREEN_MAP,
+            Self::Desktop(_) => kind::DESKTOP,
         }
     }
 }
@@ -649,6 +660,14 @@ pub fn encode(message: &Message) -> Vec<u8> {
             }
         }
         Message::Input(InputEvent::Input(input)) => out.input(input),
+        Message::Desktop(desktop) => match desktop {
+            InputDesktop::User => out.u8(0),
+            InputDesktop::Secure => out.u8(1),
+            InputDesktop::Other(name) => {
+                out.u8(2);
+                out.text(name);
+            }
+        },
         Message::Input(InputEvent::ScreenMap(map)) => {
             out.i32(map.output.0);
             out.i32(map.output.1);
@@ -981,6 +1000,12 @@ pub fn decode(kind: u8, body: &[u8]) -> Result<Message, LinkError> {
         }
         INPUT => Message::Input(InputEvent::Input(input.input()?)),
         RELEASE_ALL => Message::Input(InputEvent::ReleaseAll),
+        DESKTOP => Message::Desktop(match input.u8()? {
+            0 => InputDesktop::User,
+            1 => InputDesktop::Secure,
+            2 => InputDesktop::Other(input.text()?),
+            _ => return Err(input.malformed("an unknown desktop")),
+        }),
         SCREEN_MAP => Message::Input(InputEvent::ScreenMap(ScreenMap {
             output: (input.i32()?, input.i32()?, input.u32()?, input.u32()?),
             desktop: (input.i32()?, input.i32()?, input.u32()?, input.u32()?),
@@ -1080,6 +1105,9 @@ mod tests {
             answer(29, Answer::IoFailed { kind: io::ErrorKind::PermissionDenied, message: "refused".into() }),
             Message::Input(InputEvent::ReleaseAll),
             Message::Input(InputEvent::ScreenMap(ScreenMap { output: (-1920, 0, 1920, 1080), desktop: (-1920, 0, 4480, 1600) })),
+            Message::Desktop(InputDesktop::User),
+            Message::Desktop(InputDesktop::Secure),
+            Message::Desktop(InputDesktop::Other("Screen-saver".into())),
         ];
         for error in [
             CaptureError::NotSupported,
@@ -1198,6 +1226,16 @@ mod tests {
             let bytes = [0, 0, 0, 0, kind];
             assert!(matches!(read_message(&mut &bytes[..]), Err(LinkError::UnknownKind(k)) if k == kind), "kind {kind}");
         }
+    }
+
+    #[test]
+    fn the_desktop_in_front_keeps_its_name_and_an_unknown_one_is_refused() {
+        let bytes = encode(&Message::Desktop(InputDesktop::Other("Screen-saver".into())));
+        let Message::Desktop(InputDesktop::Other(name)) = read_message(&mut &bytes[..]).unwrap() else { panic!("another desktop") };
+        assert_eq!(name, "Screen-saver");
+        let mut bytes = encode(&Message::Desktop(InputDesktop::Secure));
+        bytes[HEADER] = 3;
+        assert!(matches!(read_message(&mut &bytes[..]), Err(LinkError::Malformed { kind: kind::DESKTOP, .. })));
     }
 
     #[test]

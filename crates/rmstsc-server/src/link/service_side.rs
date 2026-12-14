@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 use rmstsc_platform::capture::{CaptureError, CursorState, OutputInfo, Rect};
 use rmstsc_platform::inject::{Held, Input, ScreenMap};
 use rmstsc_platform::power::DisplayState;
+use rmstsc_platform::session::desktop::InputDesktop;
 use tracing::{debug, info, warn};
 
 use super::protocol::{self, Answer, InputEvent, LinkError, Message, Request};
@@ -67,6 +68,9 @@ struct Shared {
     /// Requests waiting for their answers, by number.
     pending: Mutex<HashMap<u32, SyncSender<Answer>>>,
     broken: AtomicBool,
+    /// The desktop that takes the input, as the agent last reported it; `None` until it does (an
+    /// agent that does not follow the input desktop never does).
+    desktop: Mutex<Option<InputDesktop>>,
 }
 
 impl Shared {
@@ -139,6 +143,13 @@ impl AgentLink {
                                     let _ = waiting.try_send(answer);
                                 }
                             }
+                            Ok(Message::Desktop(desktop)) => {
+                                let mut known = lock(&shared.desktop);
+                                if known.as_ref() != Some(&desktop) {
+                                    info!(?desktop, "the agent reports the desktop that takes the input");
+                                    *known = Some(desktop);
+                                }
+                            }
                             Ok(other) => {
                                 shared.fail(&LinkError::Unexpected { kind: other.kind() });
                                 break;
@@ -165,6 +176,11 @@ impl AgentLink {
 
     pub(crate) fn is_alive(&self) -> bool {
         !self.shared.broken.load(Ordering::SeqCst)
+    }
+
+    /// The desktop that takes the input, as the agent last reported it.
+    pub(crate) fn desktop(&self) -> Option<InputDesktop> {
+        lock(&self.shared.desktop).clone()
     }
 
     fn fail(&self, why: &LinkError) {
@@ -401,6 +417,12 @@ impl Agent {
     /// Whether the current link works.
     pub fn is_linked(&self) -> bool {
         self.slot.alive().is_some()
+    }
+
+    /// The desktop that takes the input in the agent's session, as the current agent last
+    /// reported it; `None` without a working link or before the agent reported one.
+    pub fn desktop_in_front(&self) -> Option<InputDesktop> {
+        self.slot.alive().and_then(|(link, _)| link.desktop())
     }
 }
 

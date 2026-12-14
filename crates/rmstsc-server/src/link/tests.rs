@@ -744,3 +744,292 @@ fn one_frame_request_over_a_named_pipe() {
     assert!(agent_thread.join().unwrap().is_ok(), "the agent ended with the service's goodbye");
     assert!(median < 500, "the median is under 0.5 ms: {median} µs");
 }
+
+/// A session with two desktops for the tests of following the input desktop: which desktop takes
+/// the input, which desktop each thread is attached to, and what the capture sees from there.
+#[derive(Default)]
+pub(crate) struct Desktops {
+    input: Mutex<Option<rmstsc_platform::session::desktop::InputDesktop>>,
+    /// Every attach, as (thread name, desktop).
+    attaches: Mutex<Vec<(String, rmstsc_platform::session::desktop::InputDesktop)>>,
+    /// Desktop Duplication is refused on the secure desktop even from a thread on it.
+    pub(crate) duplication_refused_on_secure: AtomicBool,
+    /// The display is asleep: capture is refused on whatever desktop.
+    pub(crate) asleep: AtomicBool,
+    /// Captures opened (Desktop Duplication), and fallback captures opened.
+    pub(crate) opens: AtomicU64,
+    pub(crate) fallbacks: AtomicU64,
+}
+
+std::thread_local! {
+    /// The desktop the calling thread is attached to.
+    static ON: std::cell::RefCell<Option<rmstsc_platform::session::desktop::InputDesktop>> = const { std::cell::RefCell::new(None) };
+}
+
+impl Desktops {
+    pub(crate) fn new() -> Arc<Self> {
+        let desktops = Self::default();
+        *desktops.input.lock().unwrap() = Some(rmstsc_platform::session::desktop::InputDesktop::User);
+        Arc::new(desktops)
+    }
+
+    pub(crate) fn switch_to(&self, desktop: rmstsc_platform::session::desktop::InputDesktop) {
+        *self.input.lock().unwrap() = Some(desktop);
+    }
+
+    fn input(&self) -> Option<rmstsc_platform::session::desktop::InputDesktop> {
+        self.input.lock().unwrap().clone()
+    }
+
+    /// The attaches of threads named `thread`.
+    pub(crate) fn attaches_of(&self, thread: &str) -> Vec<rmstsc_platform::session::desktop::InputDesktop> {
+        self.attaches.lock().unwrap().iter().filter(|(t, _)| t == thread).map(|(_, d)| d.clone()).collect()
+    }
+
+    /// Why the calling thread cannot capture now, as the platform would say it: another desktop
+    /// than the thread's takes the input, the display is asleep, or duplication is refused on the
+    /// secure desktop.
+    fn refusal(&self) -> Option<CaptureError> {
+        use rmstsc_platform::capture::Refusal;
+        use rmstsc_platform::session::desktop::InputDesktop;
+        let on = ON.with(|on| on.borrow().clone());
+        let input = self.input();
+        let elsewhere = on != input;
+        if elsewhere || self.asleep.load(Ordering::SeqCst) {
+            let display_off = Some(self.asleep.load(Ordering::SeqCst));
+            return Some(CaptureError::Refused(Refusal { display_off, secure_desktop: Some(elsewhere) }));
+        }
+        if input == Some(InputDesktop::Secure) && self.duplication_refused_on_secure.load(Ordering::SeqCst) {
+            return Some(CaptureError::Refused(Refusal { display_off: Some(false), secure_desktop: Some(false) }));
+        }
+        None
+    }
+
+    /// A fallback capture: reports the same refusal as the platform's copies do when another
+    /// desktop takes the input.
+    pub(crate) fn fallback(self: &Arc<Self>) -> super::agent_side::SecureFallback {
+        let desktops = self.clone();
+        Box::new(move || {
+            desktops.fallbacks.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(DesktopSource { desktops: desktops.clone(), copies: true }) as Box<dyn ScreenSource>)
+        })
+    }
+}
+
+impl super::agent_side::InputDesktops for Desktops {
+    fn attach(&self) -> io::Result<rmstsc_platform::session::desktop::InputDesktop> {
+        let desktop = self.input().ok_or_else(|| io::Error::other("no input desktop"))?;
+        ON.with(|on| *on.borrow_mut() = Some(desktop.clone()));
+        let thread = std::thread::current().name().unwrap_or("").to_owned();
+        self.attaches.lock().unwrap().push((thread, desktop.clone()));
+        Ok(desktop)
+    }
+}
+
+/// The screen as seen through [`Desktops`].
+pub(crate) struct DesktopScreen(pub(crate) Arc<Desktops>);
+
+struct DesktopSource {
+    desktops: Arc<Desktops>,
+    /// GDI copies: refused only while another desktop takes the input.
+    copies: bool,
+}
+
+impl ScreenAccess for DesktopScreen {
+    fn primary_output(&self) -> Result<OutputInfo, CaptureError> {
+        Ok(slow_output())
+    }
+
+    fn open(&self) -> Result<Box<dyn ScreenSource>, CaptureError> {
+        if let Some(refusal) = self.0.refusal() {
+            return Err(refusal);
+        }
+        self.0.opens.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(DesktopSource { desktops: self.0.clone(), copies: false }))
+    }
+
+    fn display_state(&self) -> Option<DisplayState> {
+        Some(DisplayState::On)
+    }
+
+    fn wake_display(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn keep_display_on(&self) -> io::Result<Box<dyn std::any::Any>> {
+        Ok(Box::new(()))
+    }
+}
+
+impl ScreenSource for DesktopSource {
+    fn output(&self) -> OutputInfo {
+        slow_output()
+    }
+
+    fn next_event(&mut self, timeout: Duration) -> Result<SourceEvent, CaptureError> {
+        let refusal = self.desktops.refusal().filter(|r| !self.copies || matches!(r, CaptureError::Refused(x) if x.secure_desktop == Some(true)));
+        if let Some(refusal) = refusal {
+            // Like the platform's capture: it keeps retrying by itself, about once a second.
+            std::thread::sleep(timeout.min(Duration::from_millis(5)));
+            return Ok(SourceEvent::Unavailable(refusal));
+        }
+        std::thread::sleep(timeout.min(Duration::from_millis(1)));
+        Ok(SourceEvent::Frame(rmstsc_platform::capture::FrameInfo { desktop_updated: true, dirty: vec![Rect::new(0, 0, 8, 8)], ..Default::default() }))
+    }
+
+    fn has_image(&self) -> bool {
+        true
+    }
+
+    fn copy_to_memory(&mut self, rects: &[Rect]) -> Result<Vec<Vec<u8>>, CaptureError> {
+        Ok(rects.iter().map(|r| vec![0; (r.width * r.height * 4) as usize]).collect())
+    }
+}
+
+fn following_agent(desktops: &Arc<Desktops>, sink: Option<Arc<Mutex<RecordingSink>>>, fallback: bool) -> AgentServer {
+    let mut server = AgentServer::new(Arc::new(DesktopScreen(desktops.clone()))).following(desktops.clone());
+    if let Some(sink) = sink {
+        server = server.with_input(sink);
+    }
+    if fallback {
+        server = server.with_secure_fallback(desktops.fallback());
+    }
+    server
+}
+
+#[test]
+fn the_agent_reattaches_when_another_desktop_takes_the_input() {
+    use rmstsc_platform::session::desktop::InputDesktop;
+    let desktops = Desktops::new();
+    let sink = Arc::new(Mutex::new(RecordingSink::default()));
+    let agents = {
+        let (desktops, sink) = (desktops.clone(), sink.clone());
+        TestAgents::new(move || following_agent(&desktops, Some(sink.clone()), false))
+    };
+    let agent = Agent::connect(agents.connector()).unwrap();
+    // The agent attached at its start and said where it is.
+    wait_until("the agent reports the user's desktop", Duration::from_secs(2), || agent.desktop_in_front() == Some(InputDesktop::User));
+    let screen = agent.screen();
+    let mut source = screen.open().unwrap();
+    assert!(matches!(source.next_event(Duration::from_millis(50)), Ok(SourceEvent::Frame(_))));
+    let serving = || desktops.attaches_of("").len() + desktops.attaches_of("main").len();
+    let opens = || desktops.opens.load(Ordering::SeqCst);
+    let (attached, opened) = (serving(), opens());
+    assert_eq!((attached, opened), (1, 1), "attached once at the start, opened once");
+
+    // The lock screen comes: the capture is refused, the agent attaches to the secure desktop,
+    // reports it, and opens the capture again, once; the service sees the capture restarted.
+    desktops.switch_to(InputDesktop::Secure);
+    let restarted = source.next_event(Duration::from_millis(50));
+    assert!(matches!(restarted, Ok(SourceEvent::Restarted { size_changed: false, .. })), "{restarted:?}");
+    assert_eq!((serving(), opens()), (2, 2), "one attach, one open");
+    wait_until("the agent reports the secure desktop", Duration::from_secs(2), || agent.desktop_in_front() == Some(InputDesktop::Secure));
+    for _ in 0..20 {
+        assert!(matches!(source.next_event(Duration::from_millis(5)), Ok(SourceEvent::Frame(_))));
+    }
+    assert_eq!((serving(), opens()), (2, 2), "no further attach or open while frames flow");
+
+    // Input after the switch: the input thread attaches to the secure desktop first.
+    let mut input = agent.input();
+    let key = Input::Key { scancode: 0x1E, extended: false, down: true };
+    input.send(key).unwrap();
+    wait_until("the key reaches the agent", Duration::from_secs(2), || inputs(&sink) == vec![key]);
+    assert_eq!(desktops.attaches_of("rmstsc-agent-reader"), vec![InputDesktop::Secure], "the input thread followed before injecting");
+
+    // A refusal with another cause (the display asleep): no attach, no open, however often.
+    desktops.asleep.store(true, Ordering::SeqCst);
+    for _ in 0..20 {
+        let event = source.next_event(Duration::from_millis(5));
+        assert!(matches!(event, Ok(SourceEvent::Unavailable(CaptureError::Refused(_)))), "{event:?}");
+    }
+    assert_eq!((serving(), opens()), (2, 2), "not followed: the desktop did not change");
+    desktops.asleep.store(false, Ordering::SeqCst);
+
+    // Back to the user's desktop: followed once more.
+    desktops.switch_to(InputDesktop::User);
+    let restarted = source.next_event(Duration::from_millis(50));
+    assert!(matches!(restarted, Ok(SourceEvent::Restarted { .. })), "{restarted:?}");
+    assert_eq!((serving(), opens()), (3, 3));
+    wait_until("the agent reports the user's desktop again", Duration::from_secs(2), || agent.desktop_in_front() == Some(InputDesktop::User));
+    input.send(Input::Key { scancode: 0x1E, extended: false, down: false }).unwrap();
+    wait_until("the release reaches the agent", Duration::from_secs(2), || inputs(&sink).len() == 2);
+    assert_eq!(desktops.attaches_of("rmstsc-agent-reader"), vec![InputDesktop::Secure, InputDesktop::User]);
+    drop(source);
+}
+
+#[test]
+fn a_capture_opened_while_another_desktop_takes_the_input_follows_it_first() {
+    use rmstsc_platform::session::desktop::InputDesktop;
+    let desktops = Desktops::new();
+    let agents = {
+        let desktops = desktops.clone();
+        TestAgents::new(move || following_agent(&desktops, None, false))
+    };
+    let agent = Agent::connect(agents.connector()).unwrap();
+    wait_until("the agent reports the user's desktop", Duration::from_secs(2), || agent.desktop_in_front() == Some(InputDesktop::User));
+    // The lock screen comes before the client's session opens the capture.
+    desktops.switch_to(InputDesktop::Secure);
+    let mut source = agent.screen().open().expect("opened on the secure desktop");
+    assert!(matches!(source.next_event(Duration::from_millis(50)), Ok(SourceEvent::Frame(_))));
+    assert_eq!(desktops.opens.load(Ordering::SeqCst), 1);
+    wait_until("the agent reports the secure desktop", Duration::from_secs(2), || agent.desktop_in_front() == Some(InputDesktop::Secure));
+}
+
+#[test]
+fn the_secure_desktop_falls_back_to_copies_where_duplication_is_refused() {
+    use rmstsc_platform::session::desktop::InputDesktop;
+    let desktops = Desktops::new();
+    desktops.duplication_refused_on_secure.store(true, Ordering::SeqCst);
+    let agents = {
+        let desktops = desktops.clone();
+        TestAgents::new(move || following_agent(&desktops, None, true))
+    };
+    let agent = Agent::connect(agents.connector()).unwrap();
+    let mut source = agent.screen().open().unwrap();
+    assert!(matches!(source.next_event(Duration::from_millis(50)), Ok(SourceEvent::Frame(_))));
+    assert_eq!(desktops.fallbacks.load(Ordering::SeqCst), 0, "Desktop Duplication on the user's desktop");
+
+    desktops.switch_to(InputDesktop::Secure);
+    let restarted = source.next_event(Duration::from_millis(50));
+    assert!(matches!(restarted, Ok(SourceEvent::Restarted { .. })), "{restarted:?}");
+    assert_eq!(desktops.fallbacks.load(Ordering::SeqCst), 1, "copies, after duplication was refused there");
+    for _ in 0..5 {
+        assert!(matches!(source.next_event(Duration::from_millis(5)), Ok(SourceEvent::Frame(_))));
+    }
+    // The pixels come over the link for the copies' bitmaps (or the agent's encoder).
+    assert_eq!(source.copy_to_memory(&[Rect::new(0, 0, 4, 4)]).unwrap()[0].len(), 64);
+
+    // The user's desktop returns: the copies report it, and Desktop Duplication takes over again.
+    desktops.switch_to(InputDesktop::User);
+    let back = source.next_event(Duration::from_millis(50));
+    assert!(matches!(back, Ok(SourceEvent::Restarted { .. })), "{back:?}");
+    assert_eq!((desktops.opens.load(Ordering::SeqCst), desktops.fallbacks.load(Ordering::SeqCst)), (2, 1));
+
+    // Without a fallback, a refused secure desktop stays unavailable, tried again about once a
+    // second, never in a loop of attaches.
+    let desktops = Desktops::new();
+    desktops.duplication_refused_on_secure.store(true, Ordering::SeqCst);
+    let agents = {
+        let desktops = desktops.clone();
+        TestAgents::new(move || following_agent(&desktops, None, false))
+    };
+    let agent = Agent::connect(agents.connector()).unwrap();
+    let mut source = agent.screen().open().unwrap();
+    desktops.switch_to(InputDesktop::Secure);
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_millis(1500) {
+        let event = source.next_event(Duration::from_millis(20));
+        assert!(matches!(event, Ok(SourceEvent::Unavailable(_) | SourceEvent::NoChange)), "{event:?}");
+    }
+    let serving = desktops.attaches_of("").len() + desktops.attaches_of("main").len();
+    assert_eq!(serving, 2, "attached at the start and once for the switch");
+    // The desktop returns: the next try opens there (after attaching once more).
+    desktops.switch_to(InputDesktop::User);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        assert!(Instant::now() < deadline, "the capture did not come back");
+        if let Ok(SourceEvent::Restarted { .. }) = source.next_event(Duration::from_millis(50)) {
+            break;
+        }
+    }
+}

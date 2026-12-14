@@ -15,6 +15,7 @@
 //! every OS-specific part (Windows only so far).
 
 pub mod address;
+pub mod attention;
 pub mod audio;
 mod auth;
 mod certificate;
@@ -32,6 +33,7 @@ pub mod probe;
 pub mod rate;
 pub mod refine;
 pub mod screen;
+pub mod screen_copy;
 pub mod service;
 pub mod sound;
 mod stats;
@@ -128,6 +130,16 @@ impl std::fmt::Debug for InjectedSound {
     }
 }
 
+/// The service's Ctrl+Alt+Del (see `attention`), for [`ServerConfig::attention`].
+#[derive(Clone)]
+pub struct AttentionHandle(pub Arc<attention::SecureAttention>);
+
+impl std::fmt::Debug for AttentionHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AttentionHandle(..)")
+    }
+}
+
 /// Everything the server is started with.
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
@@ -167,6 +179,10 @@ pub struct ServerConfig {
     /// listening port; the graphics then go over UDP. A client without UDP, or whose UDP does not
     /// get through, stays on TCP.
     pub udp: bool,
+    /// Ctrl+Alt+Del and Ctrl+Alt+End from the client ask for the secure attention sequence here
+    /// instead of reaching the machine as keys (the service, plan 6 task 7). `None` (plan 5's
+    /// server): every key goes to the machine.
+    pub attention: Option<AttentionHandle>,
 }
 
 impl ServerConfig {
@@ -192,6 +208,7 @@ impl ServerConfig {
             sound: true,
             injected_sound: None,
             udp: true,
+            attention: None,
         }
     }
 }
@@ -456,7 +473,13 @@ impl Server {
         let builder = RdpServer::builder()
             .with_addr(local_addrs[0])
             .with_hybrid(identity.acceptor, identity.public_key)
-            .with_input_handler(input::InputHandler { stats: stats.clone(), injector: injector.clone(), echo, failing: false })
+            .with_input_handler(input::InputHandler {
+                stats: stats.clone(),
+                injector: injector.clone(),
+                echo,
+                failing: false,
+                attention: config.attention.as_ref().map(|a| input::AttentionFilter::new(a.0.clone())),
+            })
             .with_display_handler(display)
             // Built for each authenticated connection; see `clipboard` and `sound`.
             .with_cliprdr_factory(cliprdr_factory)

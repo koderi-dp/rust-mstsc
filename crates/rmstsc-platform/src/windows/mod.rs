@@ -17,6 +17,8 @@ pub mod lock_keys;
 pub mod logon;
 pub mod pipe;
 pub mod power;
+pub mod sas;
+pub mod screen_copy;
 pub mod service;
 pub mod session;
 pub mod sound;

@@ -76,11 +76,23 @@ struct FakeLauncher {
     screen: Arc<PatternScreen>,
     sink: Arc<Mutex<RecordingSink>>,
     agents: Mutex<Vec<FakeAgent>>,
+    /// Makes each agent's loop instead of the test pattern's.
+    make: Option<Box<dyn Fn() -> AgentServer + Send + Sync>>,
 }
 
 impl FakeLauncher {
     fn new() -> Arc<Self> {
-        Arc::new(Self { screen: Arc::new(PatternScreen::new(WIDTH, HEIGHT)), sink: Arc::default(), agents: Mutex::default() })
+        Arc::new(Self { screen: Arc::new(PatternScreen::new(WIDTH, HEIGHT)), sink: Arc::default(), agents: Mutex::default(), make: None })
+    }
+
+    /// Agents whose loops `make` makes.
+    fn with_agents(make: impl Fn() -> AgentServer + Send + Sync + 'static) -> Arc<Self> {
+        Arc::new(Self {
+            screen: Arc::new(PatternScreen::new(WIDTH, HEIGHT)),
+            sink: Arc::default(),
+            agents: Mutex::default(),
+            make: Some(Box::new(make)),
+        })
     }
 
     /// The sessions agents were started in, in order.
@@ -142,7 +154,10 @@ impl AgentLauncher for FakeLauncher {
         let (service, agent, cut) = memory::duplex();
         let done = Arc::new(AtomicBool::new(false));
         let killed = Arc::new(AtomicBool::new(false));
-        let server = AgentServer::new(self.screen.clone()).with_input(self.sink.clone());
+        let server = match &self.make {
+            Some(make) => make(),
+            None => AgentServer::new(self.screen.clone()).with_input(self.sink.clone()),
+        };
         let served = {
             let done = done.clone();
             std::thread::spawn(move || {
@@ -346,6 +361,73 @@ fn an_agent_that_exits_is_started_again_and_the_client_keeps_its_session() {
 }
 
 #[test]
+fn the_user_agent_is_paused_while_the_secure_desktop_is_in_front() {
+    use rmstsc_platform::session::desktop::InputDesktop;
+    use crate::link::tests::{DesktopScreen, Desktops};
+    let desktops = Desktops::new();
+    let launcher = {
+        let desktops = desktops.clone();
+        FakeLauncher::with_agents(move || AgentServer::new(Arc::new(DesktopScreen(desktops.clone()))).following(desktops.clone()))
+    };
+    let sessions = FakeSessions::serving(2, Some(alice()));
+    let service = SessionService::new(sessions, launcher.clone());
+    assert_eq!(service.desktop_in_front(), None, "no agent yet: nothing known");
+    assert!(!service.user_agent_paused());
+
+    service.accepted(&alice().sid);
+    wait_until("the agent reports the user's desktop", Duration::from_secs(2), || service.desktop_in_front() == Some(InputDesktop::User));
+    assert!(!service.user_agent_paused());
+
+    // The capture, as the client's session drives it, notices the lock screen.
+    let screen = service.screen();
+    let mut source = screen.open().unwrap();
+    desktops.switch_to(InputDesktop::Secure);
+    let restarted = source.next_event(Duration::from_millis(50));
+    assert!(matches!(restarted, Ok(crate::screen::SourceEvent::Restarted { .. })), "{restarted:?}");
+    wait_until("paused while the secure desktop is in front", Duration::from_secs(2), || service.user_agent_paused());
+    assert_eq!(service.desktop_in_front(), Some(InputDesktop::Secure));
+
+    // A screen saver's desktop is not the secure one.
+    desktops.switch_to(InputDesktop::Other("Screen-saver".into()));
+    let _ = source.next_event(Duration::from_millis(50));
+    wait_until("not paused for a screen saver", Duration::from_secs(2), || service.desktop_in_front() == Some(InputDesktop::Other("Screen-saver".into())));
+    assert!(!service.user_agent_paused());
+
+    desktops.switch_to(InputDesktop::Secure);
+    let _ = source.next_event(Duration::from_millis(50));
+    wait_until("paused again", Duration::from_secs(2), || service.user_agent_paused());
+    desktops.switch_to(InputDesktop::User);
+    let _ = source.next_event(Duration::from_millis(50));
+    wait_until("resumed on the user's desktop", Duration::from_secs(2), || !service.user_agent_paused());
+    assert_eq!(service.desktop_in_front(), Some(InputDesktop::User));
+
+    // The agent ends: nothing is known until a new one reports.
+    drop(source);
+    service.stop(AGENT_GRACE);
+    assert_eq!(service.desktop_in_front(), None);
+    assert!(!service.user_agent_paused());
+}
+
+#[test]
+fn the_service_gives_its_server_the_attention_sequence_only_when_it_has_one() {
+    struct Never;
+    impl crate::attention::AttentionSequence for Never {
+        fn policy(&self) -> io::Result<Option<u32>> {
+            Ok(None)
+        }
+        fn send(&self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let service = SessionService::new(FakeSessions::serving(2, Some(alice())), FakeLauncher::new());
+    let options = ServiceOptions::new(std::env::temp_dir());
+    assert!(service.server_config(&options).attention.is_none());
+    service.set_attention(Arc::new(Never));
+    assert!(service.server_config(&options).attention.is_some());
+    service.stop(AGENT_GRACE);
+}
+
+#[test]
 fn the_certificate_is_made_once_in_the_data_directory_and_kept() {
     let dir = std::env::temp_dir().join(format!("rmstsc-service-cert-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -374,6 +456,14 @@ struct FakeMachine {
     rules: BTreeMap<String, FirewallRule>,
     /// A rule the firewall refuses.
     refuse_rule: Option<String>,
+    /// The secure attention sequence policy's value.
+    sas_policy: Option<u32>,
+    /// How often the policy was written.
+    sas_writes: usize,
+    /// Writing the policy is refused.
+    refuse_sas: bool,
+    /// What the text files written hold.
+    contents: BTreeMap<PathBuf, String>,
 }
 
 impl InstallTarget for FakeMachine {
@@ -400,6 +490,7 @@ impl InstallTarget for FakeMachine {
     }
 
     fn remove_file(&mut self, path: &Path) -> io::Result<bool> {
+        self.contents.remove(path);
         Ok(self.files.remove(path))
     }
 
@@ -422,6 +513,29 @@ impl InstallTarget for FakeMachine {
 
     fn remove_firewall_rule(&mut self, name: &str) -> io::Result<bool> {
         Ok(self.rules.remove(name).is_some())
+    }
+
+    fn sas_policy(&self) -> io::Result<Option<u32>> {
+        Ok(self.sas_policy)
+    }
+
+    fn set_sas_policy(&mut self, value: Option<u32>) -> io::Result<()> {
+        if self.refuse_sas {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "refused"));
+        }
+        self.sas_writes += 1;
+        self.sas_policy = value;
+        Ok(())
+    }
+
+    fn read_file(&self, path: &Path) -> io::Result<Option<String>> {
+        Ok(self.contents.get(path).cloned())
+    }
+
+    fn write_file(&mut self, path: &Path, contents: &str) -> io::Result<()> {
+        self.files.insert(path.to_owned());
+        self.contents.insert(path.to_owned(), contents.to_owned());
+        Ok(())
     }
 }
 
@@ -448,6 +562,7 @@ fn install_and_uninstall_write_and_remove_exactly_their_own_entries() {
         udp: true,
         firewall: false,
         any_network: false,
+        allow_ctrl_alt_del: false,
     };
 
     // Without --firewall: the data directory and the service, nothing else.
@@ -518,6 +633,81 @@ fn install_and_uninstall_write_and_remove_exactly_their_own_entries() {
     assert!(machine.rules.contains_key(FIREWALL_TCP_RULE) && !machine.rules.contains_key(FIREWALL_UDP_RULE));
 }
 
+fn sas_install_options(data: &Path, allow_ctrl_alt_del: bool) -> InstallOptions {
+    InstallOptions {
+        program: PathBuf::from(r"C:\Program Files\rmstsc\rmstsc-server.exe"),
+        data_dir: data.to_owned(),
+        service_args: Vec::new(),
+        port: 3391,
+        udp: true,
+        firewall: false,
+        any_network: false,
+        allow_ctrl_alt_del,
+    }
+}
+
+#[test]
+fn install_sets_the_ctrl_alt_del_policy_only_when_asked_and_uninstall_restores_it_exactly() {
+    let data = PathBuf::from(r"C:\ProgramData\rmstsc-server");
+    let record = data.join(install::SAS_POLICY_RECORD);
+    let uninstall = UninstallOptions { data_dir: data.clone(), firewall: false, remove_data: false };
+
+    // Without the flag: the policy is neither written nor recorded, by install or uninstall.
+    for before in [None, Some(0), Some(2)] {
+        let mut machine = FakeMachine { sas_policy: before, ..FakeMachine::default() };
+        install::install(&mut machine, &sas_install_options(&data, false)).unwrap();
+        assert_eq!((machine.sas_policy, machine.sas_writes), (before, 0), "untouched without --allow-ctrl-alt-del");
+        assert!(!machine.files.contains(&record), "nothing recorded");
+        install::uninstall(&mut machine, &uninstall).unwrap();
+        assert_eq!((machine.sas_policy, machine.sas_writes), (before, 0), "uninstall leaves it alone too");
+    }
+
+    // With the flag: the previous value is recorded first, then services are allowed (keeping
+    // ease of access programs where they were allowed); uninstall puts back exactly the value,
+    // or no value, and removes the record.
+    for (before, set, recorded) in [(None, 1, "absent\n"), (Some(0), 1, "value 0\n"), (Some(2), 3, "value 2\n")] {
+        let mut machine = FakeMachine { sas_policy: before, ..FakeMachine::default() };
+        let done = install::install(&mut machine, &sas_install_options(&data, true)).unwrap();
+        assert_eq!(machine.sas_policy, Some(set), "{before:?}: services allowed");
+        assert_eq!(machine.contents.get(&record).map(String::as_str), Some(recorded), "{before:?}: the previous value is recorded");
+        assert!(done.iter().any(|l| l.contains("SoftwareSASGeneration")), "{done:?}");
+        install::uninstall(&mut machine, &uninstall).unwrap();
+        assert_eq!(machine.sas_policy, before, "{before:?}: restored exactly");
+        assert_eq!(machine.sas_writes, 2, "one write each way");
+        assert!(!machine.files.contains(&record) && machine.contents.is_empty(), "the record is removed");
+    }
+
+    // Already allowing services: recorded, not written; uninstall writes the same value back.
+    let mut machine = FakeMachine { sas_policy: Some(3), ..FakeMachine::default() };
+    install::install(&mut machine, &sas_install_options(&data, true)).unwrap();
+    assert_eq!((machine.sas_policy, machine.sas_writes), (Some(3), 0));
+    assert_eq!(machine.contents.get(&record).map(String::as_str), Some("value 3\n"));
+    install::uninstall(&mut machine, &uninstall).unwrap();
+    assert_eq!(machine.sas_policy, Some(3));
+
+    // A record from an earlier install that was never uninstalled is kept: it holds the value
+    // from before rmstsc touched the policy.
+    let mut machine = FakeMachine { sas_policy: Some(1), ..FakeMachine::default() };
+    machine.write_file(&record, "absent\n").unwrap();
+    install::install(&mut machine, &sas_install_options(&data, true)).unwrap();
+    assert_eq!(machine.contents.get(&record).map(String::as_str), Some("absent\n"));
+    install::uninstall(&mut machine, &uninstall).unwrap();
+    assert_eq!(machine.sas_policy, None, "back to absent");
+
+    // A policy that cannot be written: the install is undone, record and service included.
+    let mut machine = FakeMachine { sas_policy: None, refuse_sas: true, ..FakeMachine::default() };
+    assert!(install::install(&mut machine, &sas_install_options(&data, true)).is_err());
+    assert!(machine.services.is_empty(), "no service left behind");
+    assert!(!machine.files.contains(&record), "no record left behind");
+    assert_eq!(machine.sas_policy, None);
+
+    // A record that is not one: uninstall refuses to guess and leaves the policy alone.
+    let mut machine = FakeMachine { sas_policy: Some(1), ..FakeMachine::default() };
+    machine.write_file(&record, "something else").unwrap();
+    assert!(install::uninstall(&mut machine, &uninstall).is_err());
+    assert_eq!((machine.sas_policy, machine.sas_writes), (Some(1), 0));
+}
+
 /// The service manager as the loop sees it: controls the test sends, and what was reported.
 struct FakeHost {
     controls: Mutex<std::sync::mpsc::Receiver<Control>>,
@@ -551,7 +741,7 @@ fn without_a_session_source_the_service_serves_nothing_and_stops_when_asked() {
     let options = ServiceOptions::new(dir.clone());
     let running = {
         let (host, launcher) = (host.clone(), launcher.clone());
-        std::thread::spawn(move || run(&options, ServiceParts { sessions: None, launcher }, &*host))
+        std::thread::spawn(move || run(&options, ServiceParts { sessions: None, launcher, attention: None }, &*host))
     };
     wait_until("running is reported", Duration::from_secs(5), || host.reports.lock().unwrap().contains(&"running"));
     controls.send(Control::Stop).unwrap();
@@ -577,7 +767,7 @@ fn the_service_loop_starts_the_server_follows_sessions_and_stops() {
     options.addresses = vec![std::net::IpAddr::from([127, 0, 0, 1])];
     let running = {
         let (host, launcher, sessions) = (host.clone(), launcher.clone(), sessions.clone());
-        std::thread::spawn(move || run(&options, ServiceParts { sessions: Some(sessions), launcher }, &*host))
+        std::thread::spawn(move || run(&options, ServiceParts { sessions: Some(sessions), launcher, attention: None }, &*host))
     };
     wait_until("running is reported", Duration::from_secs(20), || host.reports.lock().unwrap().contains(&"running"));
     assert!(fingerprint(&dir).unwrap().is_some(), "the certificate was made in the data directory");
@@ -690,6 +880,58 @@ mod system_tests {
         drop(agent);
         assert!(process.wait(Duration::from_secs(10)), "the agent ended after the goodbye");
         print_agent_log(&dir);
+    }
+
+    /// Observes only (nothing locks the workstation, raises a prompt or sends Ctrl+Alt+Del): the
+    /// real agent, as SYSTEM in the console session, reports the desktop that takes the input
+    /// and says whether its capture opens there and how (its log names Desktop Duplication or
+    /// GDI copies). Run it once with the user's desktop in front and once with the lock screen in
+    /// front (locked by hand beforehand) to see the secure desktop's path.
+    #[test]
+    #[ignore = "needs SYSTEM in session 0, a user at the console and rmstsc-server.exe beside the test binary: run by `just system-test` on nuck10"]
+    fn the_agent_reports_the_desktop_in_front_and_whether_capture_opens_there() {
+        assert_eq!(current_session_id().expect("this session"), 0, "run as SYSTEM in session 0 (just system-test)");
+        let console = console_session_id().expect("asked").expect("a session at the console");
+        let dir = std::env::current_exe().expect("the test binary").parent().expect("a folder").to_path_buf();
+        let program = dir.join("rmstsc-server.exe");
+        assert!(program.is_file(), "{} is missing (just system-test copies it)", program.display());
+        let _ = std::fs::remove_file(dir.join("agent.log"));
+        let launcher = PipeLauncher::new(&program, Some(dir.clone()));
+        let started = launcher.start(console).expect("the agent started and linked");
+        let mut process = started.process;
+        let streams = Mutex::new(Some(started.streams));
+        let agent = Agent::connect(move || streams.lock().unwrap().take().ok_or_else(|| std::io::Error::other("one agent only")))
+            .expect("the hello and the display's description");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while agent.desktop_in_front().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let desktop = agent.desktop_in_front();
+        println!("the desktop that takes the input in session {console}: {desktop:?}");
+        let screen = agent.screen();
+        match screen.open() {
+            Ok(mut source) => {
+                let output = source.output();
+                println!("the capture opened: {} at {}x{}", output.name, output.width, output.height);
+                let started = Instant::now();
+                let (mut frames, mut other) = (0, Vec::new());
+                while started.elapsed() < Duration::from_secs(3) {
+                    match source.next_event(Duration::from_millis(200)) {
+                        Ok(SourceEvent::Frame(_)) => frames += 1,
+                        Ok(SourceEvent::NoChange) => {}
+                        Ok(event) => other.push(format!("{event:?}")),
+                        Err(e) => other.push(format!("error: {e}")),
+                    }
+                }
+                println!("in 3 s: {frames} frames, has a picture {}, other events {other:?}", source.has_image());
+            }
+            Err(e) => println!("the capture did not open: {e}"),
+        }
+        drop(screen);
+        drop(agent);
+        assert!(process.wait(Duration::from_secs(10)), "the agent ended after the goodbye");
+        print_agent_log(&dir);
+        assert!(desktop.is_some(), "the agent reported no desktop");
     }
 }
 

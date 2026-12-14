@@ -471,6 +471,24 @@ Not checked: frames per second and input through the service; a restart of the m
 the service installed; the service's restart after a crash; another account at the console;
 the lock screen and UAC (the secure desktop is the next piece of work).
 
+## Plan 6: the lock screen and Ctrl+Alt+Del through the service (2026-12-14)
+
+The service installed on `nuck10` with `--dev-console-session --allow-ctrl-alt-del`; our headless
+client connected on port 3391 as `test`. The headless client sends no keys, so everything that
+needs typing is still open.
+
+| Check | Result |
+|---|---|
+| `install --allow-ctrl-alt-del` | `SoftwareSASGeneration` set to 1 (it was absent); `sas-policy-before.txt` in the data directory holds `absent` |
+| The session locked while the client is connected (`LockWorkStation` started in the session) | The agent followed the input desktop to the secure desktop within 25 ms of losing the capture and opened Desktop Duplication there (no GDI copies needed), with a new key frame; 0.4 s later Windows gave the input back to the user's desktop, where the lock screen's picture is shown, and the agent followed again. The client stayed connected, 14 frames in 70 s |
+| A UAC prompt while the client is connected | Not a test of the secure desktop on this machine: `nuck10` has `PromptOnSecureDesktop` 0, so the prompt is an ordinary window. The agent did not switch, the client stayed connected |
+| `uninstall --firewall --remove-data` | The policy is absent again: the whole `Policies\System` key, the list of services and the list of firewall rules are the same as before |
+
+Not checked (needs a client that types: our window, by hand): Ctrl+Alt+End and Ctrl+Alt+Del
+bringing up the security screen, the password typed on the lock screen, a UAC prompt on the
+secure desktop accepted from the client (on a machine that shows it there), no stuck Ctrl or
+Alt afterwards, the GDI copies (never used here), frames per second on the secure desktop.
+
 ## Hardware inventory
 
 For plans 2, 3, 5 and 8. Reported only; no code uses it yet.
