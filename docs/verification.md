@@ -448,6 +448,29 @@ median 48 µs, 99th percentile 126 µs, largest 259 µs. The limit was 500 µs a
 Not checked: the link between two processes in different sessions (it comes with the service);
 Linux (CI).
 
+## Plan 6: the service on `nuck10` (2026-12-14)
+
+`rmstsc-server` as a Windows service with its hidden development switch
+(`--dev-console-session`: it serves the console session, to that session's account only). x64
+release build copied to `C:\Program Files\rmstsc-server`; `test` logged on at the console.
+
+| Check | Result |
+|---|---|
+| `just system-test` (as SYSTEM in session 0) | Pass, 6 tests: a temporary service is installed, runs, stops and is removed; a program started as SYSTEM or as the user lands where it should; capture and Quick Sync as SYSTEM; the real `agent` started through the real pipe sends an encoded key frame (29 834 bytes) and exits after the service's goodbye |
+| `rmstsc-server install --firewall --dev-console-session` | Service `rmstsc-server`, automatic start, LocalSystem, command line `... service --port 3391 --dev-console-session`; `C:\ProgramData\rmstsc-server` with SYSTEM and Administrators only; rules `rmstsc-server-TCP-In` and `-UDP-In` for port 3391, profiles Domain and Private |
+| `sc start` | Running within 4 s; the log names the certificate's fingerprint and "serving this session; only its account may log on session=2 account=nuck10\test"; `fingerprint` prints the same value |
+| Our headless client, `--port 3391 --h264`, as `test`, 30 s | Connected, UDP in use. The service (SYSTEM, session 0) started the agent (SYSTEM, session 2); the agent captured `\\.\DISPLAY1` 2560 x 1600 and encoded on Intel Quick Sync. One frame (nothing moved) |
+| `sc stop` | Stopped in 0.1 s; "releasing held keys and ending the screen agent"; no process of the service left |
+| `uninstall --firewall --remove-data` | The list of services and the list of firewall rules are the same as before the install; no data directory, no registry key |
+
+Seen and not yet dealt with: before the first agent is linked the service logs "cannot read the
+display's size; using the last one seen", and the client's session starts at 1024 x 768 before
+it is told the real size.
+
+Not checked: frames per second and input through the service; a restart of the machine with
+the service installed; the service's restart after a crash; another account at the console;
+the lock screen and UAC (the secure desktop is the next piece of work).
+
 ## Hardware inventory
 
 For plans 2, 3, 5 and 8. Reported only; no code uses it yet.
