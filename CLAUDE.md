@@ -71,13 +71,13 @@ just e2e     # end-to-end client and server tests (host architecture only)
   connection crates is not audited for secrets. `--log-graphics` raises only
   `ironrdp_egfx` to debug.
 - IronRDP comes from our fork `koderi-dp/Iron-rdp`, pinned to commit
-  `58d5f6ef5417346308951816b6d35cff4ffad1dc` (branch `rmstsc/tcp-stream-hook`:
+  `fe366f9af1309e6c82de2d5c8416b40d7f6a510a` (branch `rmstsc/tcp-stream-hook`:
   upstream `5f0c63d7db4e93ec759afaef003a968358e7eec2` plus our changes, since
   2026-12-10: the TCP stream hook, the disconnect code, per-frame timing
   in the graphics client, embedder-chosen graphics capability sets, and
   H.264 decode on a D3D11 device with pictures in shared textures, external composition of the graphics pipeline, and a UDP setup that runs
   alongside the connection, the server's bitmap scan width in bytes, which
-  mstsc requires, a Media Foundation H.264 encoder that takes Direct3D 11 textures, auto-detect only for clients that support it, the bandwidth of a single write, the UDP side channel's state and round trip reported to the embedder, clipboards created on several threads at once, no file names in the clipboard's log lines, the UDP transport's traffic and retransmits reported to the embedder, and a hardened session protocol provider: no panic across COM, credentials fetched once and wiped, only a control pipe made with administrative rights is asked, a protocol version in its messages). Never depend on a branch; moving the pin or the upstream base
+  mstsc requires, a Media Foundation H.264 encoder that takes Direct3D 11 textures, auto-detect only for clients that support it, the bandwidth of a single write, the UDP side channel's state and round trip reported to the embedder, clipboards created on several threads at once, no file names in the clipboard's log lines, the UDP transport's traffic and retransmits reported to the embedder, and a hardened session protocol provider: no panic across COM, credentials fetched once and wiped, only a control pipe made with administrative rights is asked, a protocol version in its messages; and it names Windows' remote audio component, so its sessions have a sound device). Never depend on a branch; moving the pin or the upstream base
   is a deliberate task. A change to IronRDP is made in a clone of the fork,
   tested there, pushed, and then pinned here. Keep each change small enough
   to propose upstream.

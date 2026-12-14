@@ -593,6 +593,33 @@ Seen and not yet dealt with:
 Not checked: another account while a client is connected; a logon Windows refuses; a client
 that is killed; the picture's content across a rejoin (the same windows); typing; mstsc.
 
+## Plan 6: sound in a Windows session made through our service (2026-12-14)
+
+Cause of the missing sound: Windows asks the provider which component supplies the session's
+sound device (`WTS_QUERY_AUDIOENUM_DLL`; 90 times in the earlier trials' provider log) and the
+provider answered with an empty name, so the session had no device and our user agent nothing
+to capture. Windows' own listener on `nuck10` names `rdpendp.dll` (its `AudioEnumeratorDll`
+registry value). The fork's provider now answers with that name (fork commit `fe366f9a`).
+
+Tried on `nuck10` with the same set-up as the two sections above, the window client on the
+laptop, logon as `test`:
+
+| Check | Result |
+|---|---|
+| The session's sound devices | "Remote Audio" is listed (absent before the change) |
+| Our capture | The user agent opens the loopback capture on it, 44.1 kHz stereo, about 6 s after the logon |
+| A sound played in the session (`tada.wav`, started as the session's user at 22:11:33) | The client logs that it starts playing audio at 22:11:35; heard on the laptop by the user |
+| Windows' own sound channel (`RDPSND`) | Never asked for; sound goes through our user agent, as on the console |
+| Undo | Registry, services, firewall rules and drivers the same as before; `test`'s session back at the console |
+
+Seen, not fixed: the user agent is started two or three times within about 4 s at each logon
+before one stays; until it is up the service logs once a second that the sound cannot be
+captured; one "the screen cannot be captured for now" right after the logon, while the lock
+screen hands over to the desktop.
+
+Not checked: the sound's delay and quality by measurement, a second logon into the same session
+after a logoff, another account, the microphone ("Remote Audio" for recording).
+
 ## Hardware inventory
 
 For plans 2, 3, 5 and 8. Reported only; no code uses it yet.
