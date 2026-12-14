@@ -12,7 +12,7 @@ use ironrdp_server::{KeyboardEvent, MouseButton, MouseEvent, RdpServerInputHandl
 use rmstsc_platform::LockKeyState;
 use rmstsc_platform::capture::OutputInfo;
 use rmstsc_platform::inject::{Button, Injector, Input, ScreenMap};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::attention::{AttentionKeys, KeyAction, SecureAttention};
 use crate::stats::ServerStats;
@@ -192,6 +192,10 @@ impl InputHandler {
                     info!("input is accepted again");
                 }
                 Ok(()) => {}
+                // No agent yet (the service waits for the session): nothing refused anything.
+                Err(error) if error.kind() == std::io::ErrorKind::NotConnected => {
+                    debug!(%error, "input dropped: nothing takes it yet");
+                }
                 Err(error) if !self.failing => {
                     self.failing = true;
                     // The error names the number of events, never their content.
@@ -362,6 +366,42 @@ mod tests {
             Ok(())
         }
         fn set_screen_map(&mut self, _map: ScreenMap) {}
+    }
+
+    /// Fails every event with the error kind it is given.
+    struct Failing(io::ErrorKind);
+
+    impl InputSink for Failing {
+        fn send(&mut self, _input: Input) -> io::Result<()> {
+            Err(io::Error::new(self.0, "test"))
+        }
+        fn holds_any(&self) -> bool {
+            false
+        }
+        fn release_all(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+        fn set_screen_map(&mut self, _map: ScreenMap) {}
+    }
+
+    /// Input while nothing takes it yet (the service's agent before the session is there) is not
+    /// a refusal by the system, which is logged once as a warning.
+    #[test]
+    fn input_without_an_agent_is_not_taken_for_a_refusal() {
+        let handler = |kind| InputHandler {
+            stats: Arc::default(),
+            injector: Some(Arc::new(Mutex::new(Failing(kind)))),
+            echo: Arc::default(),
+            failing: false,
+            attention: None,
+        };
+        let key = || KeyboardEvent::Pressed { code: 0x1E, extended: false };
+        let mut waiting = handler(io::ErrorKind::NotConnected);
+        waiting.keyboard(key());
+        assert!(!waiting.failing, "no agent yet: not a refusal");
+        let mut refused = handler(io::ErrorKind::PermissionDenied);
+        refused.keyboard(key());
+        assert!(refused.failing, "the system refused it");
     }
 
     #[test]

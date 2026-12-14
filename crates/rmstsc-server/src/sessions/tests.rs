@@ -1198,6 +1198,58 @@ async fn no_agent_outlives_its_session() {
     .await;
 }
 
+/// The lines the hand check on the test machine showed as warnings or errors during the normal
+/// wait for Windows' session, and at the end of a session the client left.
+fn trouble_in(log: &str) -> Vec<String> {
+    let lines = ["display's size", "keep the display on", "refused injected input", "H.264 encoder", "cannot capture the screen yet"];
+    log.lines().filter(|l| (l.contains(" WARN ") || l.contains(" ERROR ")) && lines.iter().any(|what| l.contains(what))).map(str::to_owned).collect()
+}
+
+/// Waiting for Windows to name the client's session (no agent yet), and the end of an H.264 session
+/// whose agent ended because only the client left, are not logged as trouble.
+#[tokio::test(flavor = "multi_thread")]
+async fn waiting_for_the_session_and_its_end_are_not_logged_as_trouble() {
+    let start = captured_log().lock().unwrap().len();
+    limit(async {
+        let fixture = Fixture::new("quiet", CREDENTIALS_BOUND);
+        let server = fixture.server("quiet", vec![creds("alice")]);
+        let (mut rx, close) = start_client_as(server.addr, "alice", "right", server.sha256, None);
+        wait_for_event(&mut rx, |e| matches!(e, SessionEvent::Connected)).await;
+        // Windows has not taken the logon yet: no session, no agent.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let termservice = PlayedTermService::start(fixture.stand_in(), Script { temporary: None, session: 2 });
+        wait_for_event(&mut rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+        close.cancel();
+        drop(termservice);
+    })
+    .await;
+
+    // H.264 encoded by the agent; Windows closes the connection (the client left) and the agent
+    // ends while the capture goes on.
+    blocking(h264_session_whose_agent_ends).await;
+
+    let log = String::from_utf8_lossy(&captured_log().lock().unwrap()[start..]).into_owned();
+    let trouble = trouble_in(&log);
+    assert!(trouble.is_empty(), "logged as trouble: {trouble:#?}");
+}
+
+fn h264_session_whose_agent_ends() {
+    let fixture = Fixture::new("quiet-h264", CREDENTIALS_BOUND);
+    let stand_in = fixture.stand_in();
+    assert_eq!(fixture.logon("alice", None, "right"), CredentialDecision::Accept);
+    let connection = stand_in.take_incoming();
+    stand_in.credentials(connection);
+    fixture.sessions.client_data(ClientData { desktop_width: WIDTH, desktop_height: HEIGHT, ..ClientData::default() });
+    stand_in.bind(connection, 2);
+    let mut session = Session::start(fixture.service.screen());
+    session.wait("frames from the agent", true, |s| s.frames() >= 5);
+    assert_eq!(stand_in.ask(&ProviderCommand::CloseConnection { connection_id: connection }), ServiceEvent::Ack);
+    wait_until("the agent ended", Duration::from_secs(5), || fixture.launcher.done(0));
+    session.wait("the capture goes on without an agent", true, |_| true);
+    std::thread::sleep(Duration::from_millis(1500));
+    drop(session);
+}
+
 /// The real named pipe and the real "who is calling": this test's process is not TermService's
 /// (whether TermService runs here or not), so its command is refused and nothing is taken.
 #[cfg(windows)]

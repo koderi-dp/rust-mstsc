@@ -501,11 +501,18 @@ impl ScreenAccess for LinkedScreen {
         done(link.request(Request::WakeDisplay))
     }
 
+    /// Fails with [`io::ErrorKind::NotConnected`] while there is no agent.
     fn keep_display_on(&self) -> io::Result<Box<dyn Any>> {
-        let (link, _) = self.slot.alive_or_new().map_err(|e| io_error(&e))?;
+        let (link, _) = self.slot.alive_or_new().map_err(|_| not_linked())?;
         done(link.request(Request::KeepDisplayOn))?;
         Ok(Box::new(DisplayHold { link }))
     }
+}
+
+/// No agent is linked (yet, or any more): [`io::ErrorKind::NotConnected`], which callers tell
+/// apart from a refusal by the agent's system.
+fn not_linked() -> io::Error {
+    io::Error::new(io::ErrorKind::NotConnected, "no agent is linked")
 }
 
 /// An answer that says only "done" or why not.
@@ -630,6 +637,10 @@ impl ScreenSource for LinkedSource {
     fn source_encoder(&self, width: u32, height: u32, preference: EncoderPreference) -> Option<Result<Box<dyn ScreenEncoder>, EncodeError>> {
         Some(LinkedEncoder::open(self.link.clone(), width, height, preference).map(|e| Box::new(e) as Box<dyn ScreenEncoder>))
     }
+
+    fn agent_gone(&self) -> bool {
+        !self.link.is_alive()
+    }
 }
 
 impl Drop for LinkedSource {
@@ -724,8 +735,9 @@ pub struct LinkedInput {
 }
 
 impl InputSink for LinkedInput {
+    /// Fails with [`io::ErrorKind::NotConnected`] while there is no agent.
     fn send(&mut self, input: Input) -> io::Result<()> {
-        let (link, generation) = self.slot.alive().ok_or_else(|| io_error(&LinkError::Lost))?;
+        let (link, generation) = self.slot.alive().ok_or_else(not_linked)?;
         if generation != self.generation {
             self.held = Held::default();
             self.generation = generation;
