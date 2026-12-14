@@ -33,7 +33,10 @@ ironrdp-server = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "58d5f6e
 # The CredSSP provider choice for the server (`rmstsc-platform`'s `logon`, feature `credssp`); the
 # server's `ironrdp-server` re-exports the same type.
 ironrdp-acceptor = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "58d5f6ef5417346308951816b6d35cff4ffad1dc" }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
+# The control pipe between the service and IronRDP's TermService protocol provider (plan 6): its
+# messages, its protocol version and the display-size file the display driver reads.
+ironrdp-wtsprotocol-ipc = { git = "https://github.com/koderi-dp/Iron-rdp", rev = "58d5f6ef5417346308951816b6d35cff4ffad1dc" }
+tokio ={ version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
 tokio-util = "0.7"
 tracing = "0.1"
 # Windowed client (plan 2). Exact versions: egui 0.38 (needs Rust 1.95+) brings wgpu 30.0.2 and

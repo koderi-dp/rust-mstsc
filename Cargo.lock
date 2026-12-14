@@ -2994,6 +2994,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironrdp-wtsprotocol-ipc"
+version = "0.1.0"
+source = "git+https://github.com/koderi-dp/Iron-rdp?rev=58d5f6ef5417346308951816b6d35cff4ffad1dc#58d5f6ef5417346308951816b6d35cff4ffad1dc"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "is_terminal_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5206,6 +5217,7 @@ dependencies = [
  "ironrdp-rdpsnd",
  "ironrdp-server",
  "ironrdp-svc",
+ "ironrdp-wtsprotocol-ipc",
  "openh264",
  "rcgen",
  "rmstsc-chaos",
@@ -5220,6 +5232,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]
