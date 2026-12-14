@@ -779,9 +779,9 @@ fn install_sets_the_ctrl_alt_del_policy_only_when_asked_and_uninstall_restores_i
 }
 
 /// The service manager as the loop sees it: controls the test sends, and what was reported.
-struct FakeHost {
+pub(crate) struct FakeHost {
     controls: Mutex<std::sync::mpsc::Receiver<Control>>,
-    reports: Mutex<Vec<&'static str>>,
+    pub(crate) reports: Mutex<Vec<&'static str>>,
 }
 
 impl ServiceHost for FakeHost {
@@ -798,7 +798,7 @@ impl ServiceHost for FakeHost {
     }
 }
 
-fn fake_host() -> (Arc<FakeHost>, std::sync::mpsc::Sender<Control>) {
+pub(crate) fn fake_host() -> (Arc<FakeHost>, std::sync::mpsc::Sender<Control>) {
     let (tx, rx) = std::sync::mpsc::channel();
     (Arc::new(FakeHost { controls: Mutex::new(rx), reports: Mutex::default() }), tx)
 }

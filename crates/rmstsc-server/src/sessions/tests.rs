@@ -765,3 +765,67 @@ fn over_the_real_pipe_a_process_that_is_not_termservice_is_refused() {
     stop.store(true, Ordering::SeqCst);
     served.join().unwrap();
 }
+
+/// The control pipe as in-memory pipes: the test hands the service each connection.
+#[cfg(windows)]
+struct MemoryPipe(Mutex<std::sync::mpsc::Receiver<(crate::link::Streams, io::Result<u32>)>>);
+
+#[cfg(windows)]
+impl ControlPipe for MemoryPipe {
+    fn accept(&self, timeout: Duration) -> io::Result<Option<(crate::link::Streams, io::Result<u32>)>> {
+        match self.0.lock().unwrap().recv_timeout(timeout) {
+            Ok(connection) => Ok(Some(connection)),
+            Err(_) => Ok(None),
+        }
+    }
+}
+
+/// The service's loop in Windows sessions (on Windows, where the OS's CredSSP provider this mode
+/// requires exists): it serves the control pipe on its own threads while it runs, answers
+/// TermService and refuses another process, and ends the pipe's thread with its stop.
+#[cfg(windows)]
+#[test]
+fn the_service_loop_serves_the_control_pipe_in_windows_sessions_and_stops() {
+    use crate::service::{Control, Serve, ServiceOptions, ServiceParts, WindowsSessionsParts, run};
+    let (host, controls) = crate::service::tests::fake_host();
+    let dir = std::env::temp_dir().join(format!("rmstsc-service-windows-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut options = ServiceOptions::new(dir.clone());
+    options.port = 0;
+    options.addresses = vec![std::net::IpAddr::from([127, 0, 0, 1])];
+    let (connect, connections) = std::sync::mpsc::channel();
+    let config = WindowsSessionsConfig {
+        termservice: Arc::new(FakeTermService(Mutex::new(Some(TERMSERVICE_PID)))),
+        accounts: FakeAccounts::new(),
+        users: Arc::new(FakeUsers::default()),
+        display_dir: None,
+        port: None,
+        credentials_bound: CREDENTIALS_BOUND,
+    };
+    let parts = ServiceParts {
+        serve: Serve::WindowsSessions(WindowsSessionsParts { config, pipe: Arc::new(MemoryPipe(Mutex::new(connections))) }),
+        launcher: FakeLauncher::new(),
+        attention: None,
+    };
+    let running = {
+        let host = host.clone();
+        std::thread::spawn(move || run(&options, parts, &*host))
+    };
+    wait_until("running is reported", Duration::from_secs(20), || host.reports.lock().unwrap().contains(&"running"));
+    let ask = |caller: io::Result<u32>, command: &ProviderCommand| {
+        let (ours, theirs, _cut) = memory::duplex();
+        connect.send((theirs, caller)).unwrap();
+        let crate::link::Streams { mut reader, mut writer } = ours;
+        ironrdp_wtsprotocol_ipc::write_control_message(&mut writer, command).unwrap();
+        ironrdp_wtsprotocol_ipc::read_control_message::<ServiceEvent>(&mut reader, DEFAULT_MAX_FRAME_SIZE).unwrap()
+    };
+    let listen = ProviderCommand::StartListen { listener_name: LISTENER.into(), port: Some(3391) };
+    assert_eq!(ask(Ok(TERMSERVICE_PID), &listen), ServiceEvent::ListenerStarted { listener_name: LISTENER.into() });
+    let poll = ProviderCommand::WaitForIncoming { listener_name: LISTENER.into(), timeout_ms: 250, port: None };
+    assert_eq!(ask(Ok(TERMSERVICE_PID), &poll), ServiceEvent::NoIncoming);
+    assert!(matches!(ask(Ok(TERMSERVICE_PID + 1), &poll), ServiceEvent::Error { .. }), "another process is refused");
+    controls.send(Control::Stop).unwrap();
+    running.join().unwrap().unwrap();
+    assert_eq!(*host.reports.lock().unwrap(), ["running", "stopping"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
