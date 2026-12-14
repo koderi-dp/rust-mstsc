@@ -620,6 +620,53 @@ screen hands over to the desktop.
 Not checked: the sound's delay and quality by measurement, a second logon into the same session
 after a logoff, another account, the microphone ("Remote Audio" for recording).
 
+## Plan 6: a logon takes over the account's session at the console (2026-12-15)
+
+A logon through our service joins the account's session that is at the console, and the
+console is left at Windows' sign-in screen. Windows does this itself with the pinned provider
+(`fe366f9a`), which leaves the choice of session to Windows; no code changed.
+
+Tried on `nuck10` with the same set-up as the sections above, the window client on the laptop,
+logon as `test`. `test`'s standing session (2, made through Windows' own Remote Desktop) was
+disconnected first.
+
+| Step | Result |
+|---|---|
+| A logon through our service | A new session (15) for `test` |
+| That session moved to the console (`tscon 15 /dest:console`) | Windows' log: reconnection succeeded, source LOCAL |
+| A second logon through our service | Windows' log: session 15 disconnected from the console (reason 5), "Session reconnection succeeded" for session 15; the client shows its desktop; no further session for `test` |
+| The console afterwards | A fresh session (17) with no user, state "Conn": the sign-in screen. Read from the session list; nobody looked at the monitor |
+| Undo | Registry, services, firewall rules and drivers the same as before; `test`'s session 2 back at the console |
+
+The rule behind it, read from the disassembly of `lsm.dll` and `termsrv.dll` 10.0.26100.10248
+(no symbols): Windows marks a session with the protocol of the first remote connection that
+joins it and afterwards lets only that protocol join again
+(`IsTerminalCompatibleToSession`: "Terminal protocol is different from the one the session was
+tainted with"). The mark is the listener's protocol class; Windows' own two classes count as
+one, "RDP". The console carries no mark and may always take a session back.
+
+Limits that follow:
+
+- A session that Windows' own Remote Desktop has joined cannot be joined through our service,
+  and the other way round, until it is logged off. Seen with session 2: with a provider that
+  names it, the client shows "The target session is incompatible with the current session."
+  With the pinned provider Windows passes it over; while it is active at the console the logon
+  screen asks "Another user is signed in. If you continue, they'll be disconnected."
+- This is why earlier trials never joined session 2: `nuck10` has no keyboard, so that session
+  was made through Windows' own Remote Desktop.
+
+Tried and dropped (two local fork commits, not pushed, not pinned): a provider that names the
+account's sessions itself. Windows asks for them with a null array first and expects
+`ERROR_INSUFFICIENT_BUFFER` with the count; answering success made TermService read a null
+array and crash once on `nuck10` (it restarted by itself). With the right answer Windows gets
+the list but still applies the rule above, so it gains nothing over Windows' own choice. A
+provider that asks for the "RDP Hybrid Terminal" type is not asked for sessions at all and
+gets a second session for the account.
+
+Not checked: a session started at a physical keyboard (from the code it carries no mark and
+should be joined; `nuck10` has no keyboard), the monitor itself during a takeover, the console
+taking the session back by a local sign-in, another account at the console.
+
 ## Hardware inventory
 
 For plans 2, 3, 5 and 8. Reported only; no code uses it yet.
