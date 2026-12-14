@@ -557,6 +557,42 @@ mode; the control pipe's owner read by the SYSTEM test; frames per second; mstsc
 
 Left on `nuck10`: `C:\rmstsc-t11` (the lists from before, the logs, the builds and scripts).
 
+## Plan 6: the lifecycle of a Windows session's connection (2026-12-14)
+
+The same set-up as the section above, with the service's build of commit `1e06ed9`. `test`'s
+console session was disconnected first (`tsdiscon 2`), so no logon met the "sign in anyway"
+prompt. Our window as `test`, started and ended by a script. A dropped link was made by
+disabling the service's two firewall rules on `nuck10` for a while: packets stop both ways and
+no socket is closed. Everything was removed again afterwards.
+
+| Check | Result |
+|---|---|
+| The client is closed | Windows is told at once and closes the connection; both agents end; the session stays, disconnected |
+| The next logon of the same account | Windows names a temporary session, then 0.4 to 0.5 s later the account's existing session made through our listener; the screen agent follows. The session of the same account that came from the console stays apart, disconnected |
+| A link cut for 26 s | The server noticed after 16 s and kept the session and agents, Windows not told. The client noticed after 24 s; 2.4 s after the port was back it had rejoined with its cookie ("Reconnects: 1 (last outage 4.1 s)"); the same session, no new logon in Windows |
+| A link cut for 96 s | 60 s after the server noticed, Windows was told the connection broke and the agents ended. The client was connected again 4.3 s after the port was back (outage 89.4 s), with a new logon that Windows joined to the same session |
+| A second client as the same account while the first is connected | Windows is told the first connection broke, then the new one; the first window stops with `DisconnectedByOtherconnection` and does not reconnect |
+| `logoff` of the session while the client is connected | The client's session ends with `LogoffByUser` 2.4 s later and the window stops without reconnecting; no agent process is left |
+| TermService restarted while the client is connected | The client's session ends with `RpcInitiatedDisconnect` and the window stops; the service keeps running; the next logon works |
+| Undo | As above: registry export byte-identical, services, firewall rules and drivers as before, `test`'s session 2 back at the console, not locked |
+
+Seen and not yet dealt with:
+
+- The first start of the service fails again with "cannot listen on 0.0.0.0:3391" and the
+  second, after TermService's restart, works. The likely cause, not confirmed: TermService
+  sees the new listener key the moment it is copied from `RDP-Tcp` and binds the port itself
+  until it is restarted. The install has to write the key so that this cannot happen.
+- A client closed by the script after it had reconnected was once taken for a dropped link
+  (the session then waited out part of the grace period).
+- During a logoff the service starts new agents in the session that is ending and logs "no
+  H.264 encoder for the new capture" as an error and "no user agent" as a warning.
+- At a rejoin the screen agent's first capture attempt fails with "no display is attached to
+  the desktop" and succeeds a second later.
+- The window shows the same text for every server-side end; "logged off" is only in its log.
+
+Not checked: another account while a client is connected; a logon Windows refuses; a client
+that is killed; the picture's content across a rejoin (the same windows); typing; mstsc.
+
 ## Hardware inventory
 
 For plans 2, 3, 5 and 8. Reported only; no code uses it yet.
