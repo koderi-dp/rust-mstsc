@@ -26,7 +26,7 @@ pub use rmstsc_platform::LinkStats;
 pub use input::{InputHandle, InputSource, SessionInput, input_channel};
 pub use pointer::{PointerEvent, PointerShape};
 pub use supervisor::{DisplayReset, RetryNow, SessionEvent, Supervisor};
-pub use udp::{SharedUdp, UdpRoundTrip, UdpState};
+pub use udp::{SharedUdp, UdpRoundTrip, UdpState, UdpTraffic};
 mod ironrdp_engine;
 mod pinning;
 
