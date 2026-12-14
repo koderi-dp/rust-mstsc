@@ -140,8 +140,11 @@ pub fn gap_starts(down: &[bool; SAMPLES]) -> impl Iterator<Item = usize> + '_ {
     (1..SAMPLES).filter(|&i| down[i] && !down[i - 1])
 }
 
-/// Size of a graph in the panel's value column.
-pub const HEIGHT: f32 = 28.0;
+/// Size of a graph in the panel's value column: the strip for its labels, then the plot.
+pub const HEIGHT: f32 = LABELS + 28.0;
+/// The strip above the plot that holds the highest value and the legend, so no label covers a
+/// line: a trace at the window's highest value runs along the plot's top edge.
+const LABELS: f32 = 12.0;
 /// How much of its colour an area keeps, mixed with the panel's.
 const AREA_SHARE: f32 = 0.3;
 
@@ -152,13 +155,20 @@ fn colour(tone: Tone, p: &style::Palette) -> Color32 {
     }
 }
 
+/// Where the traces are drawn in a graph's rectangle: everything below the labels' strip, less a
+/// point at the top and the bottom.
+pub fn plot_rect(rect: Rect) -> Rect {
+    Rect::from_min_max(Pos2::new(rect.left(), rect.top() + LABELS + 1.0), Pos2::new(rect.right(), rect.bottom() - 1.0))
+}
+
 /// Draws `graph` in a new `width` × `HEIGHT` rectangle of `ui`.
 pub fn draw(ui: &mut egui::Ui, graph: &Graph, width: f32) {
     let p = style::current(ui.ctx());
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, HEIGHT), Sense::hover());
     let painter = ui.painter_at(rect.expand(1.0));
-    // One point of air at the top and the bottom, so the line's stroke is not cut.
-    let plot = rect.shrink2(Vec2::new(0.0, 1.0));
+    // Below the labels' strip, with one point of air at the top and the bottom, so the line's
+    // stroke is not cut.
+    let plot = plot_rect(rect);
     let ceiling = graph.ceiling();
     // Faint colours are mixed with the panel's own, opaque, so they look the same on every
     // target and in both palettes.
@@ -202,15 +212,13 @@ pub fn draw(ui: &mut egui::Ui, graph: &Graph, width: f32) {
     }
     for i in gap_starts(&graph.down) {
         let x = x_of(i, plot);
-        painter.line_segment([Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())], Stroke::new(1.0, p.danger));
+        painter.line_segment([Pos2::new(x, plot.top()), Pos2::new(x, rect.bottom())], Stroke::new(1.0, p.danger));
     }
-    // The labels on a backing of the panel's colour, so a line passing behind them stays readable.
+    // The labels, in their strip above the plot.
     let small = FontId::proportional(10.0);
-    let backing = p.card;
     if let Some(label) = graph.peak_label() {
         let galley = painter.layout_no_wrap(label, small.clone(), p.text_secondary);
         let at = rect.left_top() + Vec2::new(1.0, 0.0);
-        painter.rect_filled(Rect::from_min_size(at, galley.size()).expand(1.0), CornerRadius::same(2), backing);
         painter.galley(at, galley, p.text_secondary);
     }
     // The legend, right-aligned: a swatch in the trace's colour, then its name.
@@ -223,7 +231,6 @@ pub fn draw(ui: &mut egui::Ui, graph: &Graph, width: f32) {
             let swatch_width = 8.0;
             let swatch_left = text_at.x - 2.0 - swatch_width;
             let row = Rect::from_min_max(Pos2::new(swatch_left, rect.top()), Pos2::new(right, rect.top() + galley.size().y));
-            painter.rect_filled(row.expand(1.0), CornerRadius::same(2), backing);
             let mid = row.center().y;
             let tone = colour(trace.tone, &p);
             match trace.mark {
@@ -245,6 +252,17 @@ pub fn draw(ui: &mut egui::Ui, graph: &Graph, width: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_plot_lies_below_the_strip_of_the_labels() {
+        let whole = Rect::from_min_size(Pos2::new(10.0, 100.0), Vec2::new(200.0, HEIGHT));
+        let plot = plot_rect(whole);
+        // A trace at the window's highest value is drawn at the plot's top: under the labels.
+        assert_eq!(y_of(60.0, plot, 60.0), plot.top());
+        assert!(plot.top() >= whole.top() + LABELS, "{plot:?}");
+        assert_eq!((plot.left(), plot.right()), (whole.left(), whole.right()));
+        assert!(plot.bottom() < whole.bottom());
+    }
 
     fn rect() -> Rect {
         // 119 wide, so sample i sits at x = 10 + i; 50 high from y = 100 to 150.
