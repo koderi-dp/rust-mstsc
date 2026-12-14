@@ -58,8 +58,10 @@ pub enum Authentication {
     /// Real Windows sessions (plan 6, stage 2): the OS checks the password inside CredSSP, as
     /// under [`Authentication::SessionUser`], and every logon it lets in is handed to Windows
     /// (`crate::sessions::LogonHandoff`), which decides whether the account may log on and in
-    /// which session. A refused password never reaches Windows' logon. The server issues no
-    /// reconnect cookie in this mode (a cookie would skip the logon Windows needs).
+    /// which session. A refused password never reaches Windows' logon. While a client is
+    /// connected, only its own account is let in (it replaces that connection). The reconnect
+    /// cookie lets the same account rejoin the session of a dropped link, inside its grace period,
+    /// without a new logon in Windows (see `crate::sessions`).
     WindowsSessions(Arc<dyn crate::sessions::LogonHandoff>),
     /// For tests only: as [`Authentication::WindowsSessions`], but CredSSP checks the client
     /// against `accounts` itself (no OS involved). Never built from a command line.

@@ -9,7 +9,9 @@
 //!   CredSSP lets in is handed to Windows' Remote Desktop service through IronRDP's protocol
 //!   provider, over the control pipe this service serves, and the session served is the one
 //!   Windows names for the client. The screen agent runs there from before the logon completes;
-//!   Windows decides who logs on. The server issues no reconnect cookie in this mode (task 14).
+//!   Windows decides who logs on. The session's lifecycle (task 14: a dropped link's grace period,
+//!   the reconnect cookie per logon and account, takeovers, logoff, a refused logon, a provider
+//!   that goes away) is `crate::sessions`'.
 //! - With the hidden development switch (`--dev-console-session`): [`ConsoleSession`], the
 //!   session attached to the console, and only the account logged on there may log on
 //!   ([`crate::Authentication::SessionAccount`], plan 5's rule applied to that session's user
@@ -368,11 +370,13 @@ struct UserAgents {
     link: UserAgentLink,
     state: Mutex<UserAgentState>,
     wake: Arc<Wake>,
+    /// Kept without a client: a dropped link's grace period (Windows sessions).
+    held: AtomicBool,
 }
 
 impl UserAgents {
     fn new(launcher: Arc<dyn AgentLauncher>, link: UserAgentLink) -> Arc<Self> {
-        let agents = Arc::new(Self { launcher, link, state: Mutex::default(), wake: Arc::default() });
+        let agents = Arc::new(Self { launcher, link, state: Mutex::default(), wake: Arc::default(), held: AtomicBool::new(false) });
         {
             let wake = agents.wake.clone();
             agents.link.on_clients(move || wake.wake());
@@ -407,6 +411,13 @@ impl UserAgents {
         }
     }
 
+    /// Whether the user agent is kept while no client is connected.
+    fn set_held(&self, held: bool) {
+        if self.held.swap(held, Ordering::SeqCst) != held {
+            self.wake.wake();
+        }
+    }
+
     /// One look: ends a user agent that is not wanted any more (or whose link broke), starts one
     /// that is wanted. `false` once the service stops.
     fn step(&self) -> bool {
@@ -415,7 +426,7 @@ impl UserAgents {
             if state.stopping {
                 return false;
             }
-            let wanted = if self.link.clients() > 0 { state.seat.clone() } else { None };
+            let wanted = if self.link.clients() > 0 || self.held.load(Ordering::SeqCst) { state.seat.clone() } else { None };
             let stale = state.running.as_ref().is_some_and(|r| Some(&r.seat) != wanted.as_ref() || !self.link.is_linked());
             (wanted, if stale { state.running.take() } else { None })
         };
@@ -570,6 +581,8 @@ pub struct SessionService {
     seen: Mutex<Option<(u32, Option<Sid>)>>,
     /// Ends the current client's session (the server's [`crate::SessionEnder`]).
     ender: Mutex<Option<Box<dyn Fn() -> bool + Send + Sync>>>,
+    /// Ends it telling the client why (the server's [`crate::SessionEnder::end_current_with`]).
+    ender_with: Mutex<Option<ReasonEnder>>,
     /// Clears and renews the server's reconnect cookie (the server's [`crate::CookieControl`]).
     cookies: Mutex<Option<CookieSwitch>>,
     /// The cookie was cleared and no logon has been let in since.
@@ -587,6 +600,9 @@ pub struct SessionService {
     #[cfg(test)]
     cookie_log: Mutex<Vec<&'static str>>,
 }
+
+/// Ends the current client's session telling it why; whether there was one.
+type ReasonEnder = Box<dyn Fn(crate::EndReason) -> bool + Send + Sync>;
 
 /// Clears and renews the server's reconnect cookie.
 struct CookieSwitch {
@@ -629,6 +645,7 @@ impl SessionService {
             input,
             seen: Mutex::new(None),
             ender: Mutex::new(None),
+            ender_with: Mutex::new(None),
             cookies: Mutex::new(None),
             cookie_cleared: AtomicBool::new(false),
             attention: Mutex::new(None),
@@ -701,14 +718,17 @@ impl SessionService {
     }
 
     /// Hooks this service up to the server it feeds: what ends the client's session when the
-    /// served account changes (in Windows sessions: when Windows closes the connection), and the
-    /// reconnect cookie (not in Windows sessions, where the server issues none).
+    /// served account changes (in Windows sessions: when Windows closes the connection, with the
+    /// reason), and the reconnect cookie (in Windows sessions, the sessions' own).
     pub fn attach(&self, server: &crate::Server) {
         let ender = server.session_ender();
+        let ender_with = server.session_ender();
         self.set_session_ender(move || ender.end_current());
-        if self.windows.is_none() {
-            let (clear, renew) = (server.cookie_control(), server.cookie_control());
-            self.set_cookie_control(move || clear.clear(), move || renew.renew());
+        *lock(&self.ender_with) = Some(Box::new(move |reason| ender_with.end_current_with(reason)));
+        let (clear, renew) = (server.cookie_control(), server.cookie_control());
+        match &self.windows {
+            Some(windows) => windows.set_cookie_control(move || clear.clear(), move || renew.renew()),
+            None => self.set_cookie_control(move || clear.clear(), move || renew.renew()),
         }
     }
 
@@ -718,6 +738,29 @@ impl SessionService {
         if let Some(end) = lock(&self.ender).as_ref() {
             end();
         }
+    }
+
+    /// As [`SessionService::end_client`], telling the client why.
+    pub(crate) fn end_client_with(&self, reason: crate::EndReason) {
+        crate::input::release_all(Some(&self.input));
+        let ender_with = lock(&self.ender_with);
+        match ender_with.as_ref() {
+            Some(end) => {
+                end(reason);
+            }
+            None => {
+                drop(ender_with);
+                if let Some(end) = lock(&self.ender).as_ref() {
+                    end();
+                }
+            }
+        }
+    }
+
+    /// In Windows sessions: the user agent is kept while no client is connected (a dropped link's
+    /// grace period), or no longer.
+    pub(crate) fn hold_user_agent(&self, held: bool) {
+        self.user_agents.set_held(held);
     }
 
     /// In Windows sessions: a logon as `account` was handed to Windows. The account is
@@ -867,6 +910,11 @@ impl SessionService {
                 }
                 *seen = now;
             }
+        }
+        if served.is_some_and(|s| s.user.is_some())
+            && let Some(windows) = &self.windows
+        {
+            windows.note_logged_on();
         }
         let client = lock(&self.agents.client).clone();
         self.user_agents.set_seat(user_seat(served, client.as_ref()));
@@ -1033,7 +1081,8 @@ pub fn fingerprint(dir: &Path) -> anyhow::Result<Option<[u8; 32]>> {
 /// that it serves nothing, and waits for the stop. Otherwise it makes or reads the certificate
 /// (its fingerprint goes to the log), starts the server on a thread of its own, and looks at the
 /// sessions on each notice and every [`SESSION_POLL`]. In Windows sessions it also serves the
-/// control pipe on threads of its own and wipes credentials the provider did not fetch in time.
+/// control pipe on threads of its own, wipes credentials the provider did not fetch in time, ends
+/// a dropped link's grace period when it is over and notices a provider that went away.
 /// An error (the server could not start, or stopped by itself) ends the service with that error,
 /// which the service manager counts as a failure.
 pub fn run(options: &ServiceOptions, parts: ServiceParts, host: &dyn ServiceHost) -> anyhow::Result<()> {
@@ -1123,7 +1172,7 @@ pub fn run(options: &ServiceOptions, parts: ServiceParts, host: &dyn ServiceHost
             Some(Control::SessionChanged) | None => service.check_sessions(),
         }
         if let Some(windows) = service.windows_sessions() {
-            windows.expire_unfetched();
+            windows.tick();
         }
         if rdp.is_finished() {
             failed = Some(anyhow::anyhow!("the server stopped by itself"));

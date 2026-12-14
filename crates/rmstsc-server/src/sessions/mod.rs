@@ -24,6 +24,31 @@
 //!    when the client's connection ends, the provider hears of it on its next poll; when the
 //!    provider closes the client's connection, the client's session ends.
 //!
+//! The session's lifecycle (plan 6 task 14; the decisions are [`Handoff`]'s, the reactions
+//! [`WindowsSessions`]'):
+//!
+//! - **The client leaves on purpose** (its disconnect, or its socket closed in order): Windows is
+//!   told the connection broke at once; it disconnects the session and keeps it.
+//! - **The link drops** (the OS gave up on it, a reset, the stall watch): for the grace period
+//!   ([`GRACE_PERIOD`], from when the server noticed) Windows is told nothing and the session's
+//!   screen and user agents stay. The same account coming back with its reconnect cookie rejoins
+//!   the same connection, session and agents; held keys were let go at the drop and the new
+//!   connection's capture starts with the whole picture. After the grace period Windows is told
+//!   the connection broke, the cookie is cleared, the agents end, and the client's next logon (with
+//!   its password) is a new one.
+//! - **The cookie** is the server's (`ironrdp-server`, sent only when vouched for): a new one for
+//!   each logon's session, tied to its account here; cleared when the grace period ends, when the
+//!   session ends, and when another account logs on. A cookie that verifies on a connection whose
+//!   logon was not checked (plain HYBRID skips the check for it) ends that connection.
+//! - **Takeover**: while a client is connected only its own account is let in (another is refused
+//!   in CredSSP's validator, before Windows hears of it); the same account replaces the
+//!   connection: Windows hears of the old one ending, then of the new one.
+//! - **Windows closes the client's connection**: the client is told why (`crate::EndReason`):
+//!   logged off, disconnected by Windows, or a logon Windows refused; none of them is retried.
+//! - **TermService stops or restarts** (its process is gone or another; its listener stopped):
+//!   the connections it knew of are gone, the client's ends with a reason, and the next logon goes
+//!   to the provider that asks next.
+//!
 //! [`control`] serves the pipe's commands over any byte stream; the pipe itself (its access list:
 //! SYSTEM and NetworkService, remote clients refused) and "who is calling" (TermService's process,
 //! as the service manager names it) are `rmstsc-platform`'s. Everything here names no OS type:
@@ -47,7 +72,7 @@ use rmstsc_platform::session::{SessionUser, Sid};
 use tracing::{debug, info, warn};
 
 pub use control::{ControlServer, TERMSERVICE, TermServiceProcess};
-pub use handoff::{CREDENTIALS_BOUND, ClientData, DelegatedCredentials, Handoff};
+pub use handoff::{CREDENTIALS_BOUND, ClientData, DelegatedCredentials, GRACE_PERIOD, Handoff};
 pub use rmstsc_platform::logon::ResolvedAccount;
 
 use crate::link::Streams;
@@ -110,9 +135,16 @@ pub trait LogonHandoff: Send + Sync + 'static {
     fn client_data(&self, data: ClientData) {
         let _ = data;
     }
-    /// The server's connection from `peer` ended.
-    fn connection_ended(&self, peer: SocketAddr) {
-        let _ = peer;
+    /// The client's session from `peer` started (its logon, or its cookie, was checked);
+    /// `resumed`: it came back with a reconnect cookie the server verified. `false` ends it.
+    fn session_started(&self, peer: Option<SocketAddr>, resumed: bool) -> bool {
+        let _ = (peer, resumed);
+        true
+    }
+    /// The server's connection from `peer` ended; `dropped`: not by the client's own disconnect
+    /// (the link failed, or the server ended it).
+    fn connection_ended(&self, peer: SocketAddr, dropped: bool) {
+        let _ = (peer, dropped);
     }
 }
 
@@ -127,6 +159,8 @@ pub struct WindowsSessionsConfig {
     pub port: Option<u16>,
     /// How long delegated credentials wait for the provider ([`CREDENTIALS_BOUND`]).
     pub credentials_bound: Duration,
+    /// How long a client whose link dropped may come back with its cookie ([`GRACE_PERIOD`]).
+    pub grace: Duration,
 }
 
 impl WindowsSessionsConfig {
@@ -140,18 +174,34 @@ impl WindowsSessionsConfig {
             display_dir: Some(PathBuf::from(ironrdp_wtsprotocol_ipc::display::DISPLAY_REQUEST_DIRECTORY)),
             port,
             credentials_bound: CREDENTIALS_BOUND,
+            grace: GRACE_PERIOD,
         }
     }
 }
 
 /// The service's Windows sessions: the logons it hands to TermService through the provider, and
-/// the session it serves (the one the provider named last for the client's connection).
+/// the session it serves (the one the provider named last for the client's connection, or for the
+/// connection whose link dropped, during its grace period).
 pub struct WindowsSessions {
     handoff: Arc<Handoff>,
     control: ControlServer,
     accounts: Arc<dyn AccountResolver>,
     users: Arc<dyn SessionUsers>,
     service: Mutex<Weak<SessionService>>,
+    /// Clears and renews the server's reconnect cookie.
+    cookies: Mutex<Option<CookieSwitch>>,
+    /// What was done to the cookie, for tests.
+    #[cfg(test)]
+    cookie_log: Mutex<Vec<&'static str>>,
+    /// The reasons the client's connections were ended with, for tests.
+    #[cfg(test)]
+    ended: Mutex<Vec<crate::EndReason>>,
+}
+
+/// Clears and renews the server's reconnect cookie.
+struct CookieSwitch {
+    clear: Box<dyn Fn() + Send + Sync>,
+    renew: Box<dyn Fn() + Send + Sync>,
 }
 
 /// The control server's events, back to the sessions that own it.
@@ -164,22 +214,37 @@ impl control::ControlEvents for Events {
         }
     }
 
-    fn connection_closed(&self, connection: u32, current: bool) {
+    fn connection_closed(&self, connection: u32, closed: handoff::Closed) {
         if let Some(sessions) = self.0.upgrade() {
-            sessions.connection_closed(connection, current);
+            sessions.connection_closed(connection, closed);
+        }
+    }
+
+    fn provider_stopped(&self) {
+        if let Some(sessions) = self.0.upgrade() {
+            sessions.provider_gone("Windows' Remote Desktop service stopped our listener");
         }
     }
 }
 
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 impl WindowsSessions {
     pub fn new(config: WindowsSessionsConfig) -> Arc<Self> {
-        let handoff = Arc::new(Handoff::new(config.credentials_bound));
+        let handoff = Arc::new(Handoff::new(config.credentials_bound, config.grace));
         Arc::new_cyclic(|weak| Self {
             handoff: handoff.clone(),
             control: ControlServer::new(handoff, config.termservice, Arc::new(Events(weak.clone())), config.display_dir, config.port),
             accounts: config.accounts,
             users: config.users,
             service: Mutex::new(Weak::new()),
+            cookies: Mutex::new(None),
+            #[cfg(test)]
+            cookie_log: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            ended: Mutex::new(Vec::new()),
         })
     }
 
@@ -190,11 +255,11 @@ impl WindowsSessions {
 
     /// The service these sessions feed (set by `SessionService::for_windows_sessions`).
     pub(crate) fn attach(&self, service: &Arc<SessionService>) {
-        *self.service.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(service);
+        *lock(&self.service) = Arc::downgrade(service);
     }
 
     fn service(&self) -> Option<Arc<SessionService>> {
-        self.service.lock().unwrap_or_else(std::sync::PoisonError::into_inner).upgrade()
+        lock(&self.service).upgrade()
     }
 
     /// Serves one connection of the control pipe; `caller` is the process that opened it.
@@ -204,32 +269,153 @@ impl WindowsSessions {
         }
     }
 
-    /// Wipes the credentials nobody fetched within the bound and closes their connections; the
-    /// service's loop calls it every second.
+    /// What the service's loop does every second: wipes credentials nobody fetched, ends the grace
+    /// period of a dropped link that is over, and notices a provider that went away.
+    pub fn tick(&self) {
+        self.expire_unfetched();
+        self.expire_grace(Instant::now());
+        self.check_provider();
+    }
+
+    /// Wipes the credentials nobody fetched within the bound and closes their connections.
     pub fn expire_unfetched(&self) {
         let expired = self.handoff.expire(Instant::now());
         for gone in &expired {
             warn!(connection = gone.connection, "Windows' Remote Desktop service did not fetch the logon in time: the credentials were wiped and the connection is closed");
         }
-        if expired.iter().any(|gone| gone.current)
-            && let Some(service) = self.service()
-        {
-            service.end_client();
+        if expired.iter().any(|gone| gone.current) {
+            self.clear_cookie();
+            if let Some(service) = self.service() {
+                service.end_client();
+                service.check_sessions();
+            }
+        }
+    }
+
+    /// Ends the grace period of a client whose link dropped, if it is over at `now`: Windows is
+    /// told the connection broke (it disconnects the session and keeps it), the cookie is cleared
+    /// and the session's agents end. The client then logs on with its password, as a new logon.
+    pub fn expire_grace(&self, now: Instant) {
+        if let Some(connection) = self.handoff.expire_grace(now) {
+            info!(connection, grace = ?self.handoff.grace(), "the client did not come back within the grace period: Windows is told the connection broke");
+            self.clear_cookie();
+            self.sync();
+        }
+    }
+
+    /// Notices that Windows' Remote Desktop service stopped or restarted since it last talked to
+    /// the control pipe (its process is gone or another).
+    pub fn check_provider(&self) {
+        if self.control.provider_changed() {
+            self.provider_gone("Windows' Remote Desktop service is gone or was restarted");
+        }
+    }
+
+    /// The provider went away: the connections it knew of are gone with it; the client's ends with
+    /// a reason; the service serves the next logon once a provider asks again.
+    fn provider_gone(&self, why: &str) {
+        let gone = self.handoff.provider_gone();
+        if gone.connections == 0 {
+            info!("{why}");
+            return;
+        }
+        warn!(connections = gone.connections, "{why}: the connections it knew of are gone");
+        if gone.current {
+            self.end_client_with(crate::EndReason::WindowsGone);
+        }
+        if gone.current || gone.parked {
+            self.clear_cookie();
+        }
+        self.sync();
+    }
+
+    /// What clears and renews the server's reconnect cookie (`crate::CookieControl`).
+    pub fn set_cookie_control(&self, clear: impl Fn() + Send + Sync + 'static, renew: impl Fn() + Send + Sync + 'static) {
+        *lock(&self.cookies) = Some(CookieSwitch { clear: Box::new(clear), renew: Box::new(renew) });
+    }
+
+    fn clear_cookie(&self) {
+        if let Some(cookies) = lock(&self.cookies).as_ref() {
+            (cookies.clear)();
+        }
+        #[cfg(test)]
+        lock(&self.cookie_log).push("cleared");
+    }
+
+    fn renew_cookie(&self) {
+        if let Some(cookies) = lock(&self.cookies).as_ref() {
+            (cookies.renew)();
+        }
+        #[cfg(test)]
+        lock(&self.cookie_log).push("renewed");
+    }
+
+    /// What was done to the cookie, for tests.
+    #[cfg(test)]
+    pub(crate) fn cookie_log_for_tests(&self) -> Vec<&'static str> {
+        lock(&self.cookie_log).clone()
+    }
+
+    /// The reasons the client's connections were ended with, for tests.
+    #[cfg(test)]
+    pub(crate) fn ended_for_tests(&self) -> Vec<crate::EndReason> {
+        lock(&self.ended).clone()
+    }
+
+    /// Ends the client's connection, telling it why.
+    fn end_client_with(&self, reason: crate::EndReason) {
+        #[cfg(test)]
+        lock(&self.ended).push(reason);
+        if let Some(service) = self.service() {
+            service.end_client_with(reason);
+        }
+    }
+
+    /// The service follows the handoff's state: the served session's agents. The user agent is
+    /// kept while a session is served, not only while a client is connected, so a dropped link's
+    /// grace period keeps it (the client's clipboard share ends before the server reports the
+    /// drop); without a served session it has no seat anyway.
+    fn sync(&self) {
+        if let Some(service) = self.service() {
+            service.hold_user_agent(self.handoff.served_session().is_some());
             service.check_sessions();
         }
+    }
+
+    /// Someone is logged on in the served session (the service looked).
+    pub(crate) fn note_logged_on(&self) {
+        self.handoff.note_logged_on();
     }
 
     fn session_bound(&self, _connection: u32, _session: u32, current: bool) {
-        if current && let Some(service) = self.service() {
-            service.check_sessions();
+        if current {
+            self.sync();
         }
     }
 
-    fn connection_closed(&self, _connection: u32, current: bool) {
-        if current && let Some(service) = self.service() {
-            info!("Windows closed the client's connection: ending the client's session");
-            service.end_client();
-            service.check_sessions();
+    /// The provider closed a connection. If it was the client's, the client is told why: logged
+    /// off (someone was logged on in the session and nobody is now), disconnected by Windows
+    /// (the session's user is still logged on) or refused (nobody ever logged on there: Windows
+    /// refused the logon CredSSP had let in, or it did not complete). If it was the connection in
+    /// its grace period, its agents end.
+    fn connection_closed(&self, connection: u32, closed: handoff::Closed) {
+        if closed.current {
+            let still_logged_on = closed.session.is_some_and(|session| self.users.user(session).ok().flatten().is_some());
+            let reason = if still_logged_on {
+                crate::EndReason::DisconnectedByWindows
+            } else if closed.logged_on {
+                crate::EndReason::LoggedOff
+            } else {
+                crate::EndReason::LogonRefused
+            };
+            info!(connection, ?reason, "Windows closed the client's connection: ending it with that reason");
+            self.end_client_with(reason);
+        } else if closed.parked {
+            info!(connection, "Windows closed the connection whose link dropped (its session ended): its agents end");
+        }
+        if closed.served() {
+            self.clear_cookie();
+            self.sync();
         }
     }
 }
@@ -243,7 +429,9 @@ impl SessionSource for WindowsSessions {
 
 impl LogonHandoff for WindowsSessions {
     /// Looks the account up, so the credentials carry the domain the OS resolved (for a local
-    /// account, the machine's name) and the account's own spelling, then announces the logon.
+    /// account, the machine's name) and the account's own spelling, then decides (see
+    /// [`Handoff::logon`]): refused while another account's client is connected; waiting, for the
+    /// account whose link dropped, to see whether it brings its cookie; otherwise announced.
     fn delegated(&self, credentials: DelegatedCredentials) -> io::Result<()> {
         let domain = Some(credentials.domain()).filter(|d| !d.is_empty());
         let resolved = self.accounts.resolve(credentials.username(), domain)?;
@@ -251,10 +439,23 @@ impl LogonHandoff for WindowsSessions {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "the account's domain is not known"));
         }
         let credentials = credentials.for_account(&resolved.name, &resolved.domain);
-        self.handoff.announce(credentials);
+        let outcome = self.handoff.logon(credentials, resolved.sid.clone());
+        if outcome.clear_cookie {
+            self.clear_cookie();
+        }
+        match outcome.decision {
+            handoff::LogonDecision::Refused => {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "another account's client is connected"));
+            }
+            handoff::LogonDecision::Waiting => {
+                info!("the account whose link dropped logs on again: it rejoins its session if it brings its reconnect cookie");
+            }
+            handoff::LogonDecision::Announced(_) => {}
+        }
         if let Some(service) = self.service() {
             service.accepted_in_windows(&resolved.sid);
         }
+        self.sync();
         Ok(())
     }
 
@@ -270,11 +471,42 @@ impl LogonHandoff for WindowsSessions {
         }
     }
 
-    fn connection_ended(&self, peer: SocketAddr) {
-        if self.handoff.connection_ended(peer).is_some()
-            && let Some(service) = self.service()
-        {
-            service.check_sessions();
+    /// A rejoined client gets a new cookie from the server itself (one that came back with a
+    /// verified cookie); a logon's session gets a new one here, tied to its account.
+    fn session_started(&self, peer: Option<SocketAddr>, resumed: bool) -> bool {
+        match self.handoff.session_started(peer, resumed) {
+            handoff::Started::Rejoined(connection) => {
+                info!(connection, "the client came back with its reconnect cookie within the grace period: it rejoins its Windows session; Windows was told nothing");
+                self.sync();
+                true
+            }
+            handoff::Started::Logon(_) => {
+                self.renew_cookie();
+                self.sync();
+                true
+            }
+            handoff::Started::Unchecked => {
+                warn!("a session resumed with the reconnect cookie, but no logon was checked for it: it is ended and the cookie cleared");
+                self.clear_cookie();
+                false
+            }
+            handoff::Started::Unknown => true,
+        }
+    }
+
+    fn connection_ended(&self, peer: SocketAddr, dropped: bool) {
+        match self.handoff.connection_ended(peer, dropped) {
+            Some(handoff::Ended::Parked(connection)) => {
+                info!(connection, grace = ?self.handoff.grace(), "the client's link dropped: its Windows session and agents wait for it; Windows is not told");
+                self.sync();
+            }
+            Some(handoff::Ended::Broken { clear_cookie, .. }) => {
+                if clear_cookie {
+                    self.clear_cookie();
+                }
+                self.sync();
+            }
+            None => {}
         }
     }
 }

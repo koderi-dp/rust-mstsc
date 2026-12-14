@@ -22,8 +22,15 @@ use ironrdp_wtsprotocol_ipc::{DEFAULT_MAX_FRAME_SIZE, ProviderCommand, RemoteApp
 use rmstsc_platform::session::{SessionUser, Sid};
 
 use super::*;
-use crate::Authentication;
+use rmstsc_platform::inject::Input;
+use rmstsc_resilience::StopReason;
+use rmstsc_session::SessionEvent;
+
 use crate::auth::HandoffValidator;
+use crate::input::InputSink as _;
+use crate::link::tests::inputs;
+use crate::service::tests::creds;
+use crate::{Authentication, EndReason, ServerStats};
 use crate::link::memory;
 use crate::link::tests::{Session, wait_until};
 use crate::service::tests::{FakeLauncher, HEIGHT, WIDTH, alice, block_on, hold_still, sid, spawn_server_with, start_client_as, wait_for_event};
@@ -96,6 +103,11 @@ struct Fixture {
 
 impl Fixture {
     fn new(name: &str, bound: Duration) -> Self {
+        Self::with_grace(name, bound, GRACE_PERIOD)
+    }
+
+    /// With the grace period for a dropped link set to `grace`.
+    fn with_grace(name: &str, bound: Duration, grace: Duration) -> Self {
         let termservice = Arc::new(FakeTermService(Mutex::new(Some(TERMSERVICE_PID))));
         let accounts = FakeAccounts::new();
         let users = Arc::new(FakeUsers::default());
@@ -107,6 +119,7 @@ impl Fixture {
             display_dir: Some(dir.clone()),
             port: Some(3391),
             credentials_bound: bound,
+            grace,
         });
         let launcher = FakeLauncher::new();
         let service = SessionService::for_windows_sessions(sessions.clone(), launcher.clone());
@@ -114,7 +127,12 @@ impl Fixture {
     }
 
     fn stand_in(&self) -> Arc<StandIn> {
-        Arc::new(StandIn { sessions: self.sessions.clone(), threads: format!("stand-in-{}", self.name) })
+        self.stand_in_as(TERMSERVICE_PID)
+    }
+
+    /// The provider in TermService's process `pid` (after a restart).
+    fn stand_in_as(&self, pid: u32) -> Arc<StandIn> {
+        Arc::new(StandIn { sessions: self.sessions.clone(), threads: format!("stand-in-{}", self.name), pid })
     }
 
     /// A logon as the server's validator hands it over, after CredSSP accepted it.
@@ -143,12 +161,14 @@ struct StandIn {
     sessions: Arc<WindowsSessions>,
     /// The name of the threads the service serves its commands on (as the log shows them).
     threads: String,
+    /// TermService's process.
+    pid: u32,
 }
 
 impl StandIn {
     /// Sends `command` from TermService's process.
     fn ask(&self, command: &ProviderCommand) -> ServiceEvent {
-        self.ask_from(Ok(TERMSERVICE_PID), command)
+        self.ask_from(Ok(self.pid), command)
     }
 
     /// Sends `command` from the process `caller`.
@@ -247,6 +267,8 @@ struct Played {
     broken: Vec<u32>,
     refused_channels: Vec<String>,
     bound: Vec<(u32, u32)>,
+    /// What the polls brought, in order: "incoming 1", "broken 1".
+    order: Vec<String>,
 }
 
 /// Which sessions TermService makes: `temporary` first (a logon that rejoins a disconnected
@@ -260,6 +282,8 @@ struct Script {
 /// TermService with the provider loaded, running on threads of its own until dropped.
 struct PlayedTermService {
     stop: Arc<AtomicBool>,
+    /// Stopped without a word (the process ended): no `StopListen`.
+    silent: Arc<AtomicBool>,
     played: Arc<Mutex<Played>>,
     thread: Option<JoinHandle<()>>,
 }
@@ -267,9 +291,10 @@ struct PlayedTermService {
 impl PlayedTermService {
     fn start(stand_in: Arc<StandIn>, script: Script) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
+        let silent = Arc::new(AtomicBool::new(false));
         let played = Arc::new(Mutex::new(Played::default()));
         let thread = {
-            let (stop, played) = (stop.clone(), played.clone());
+            let (stop, silent, played) = (stop.clone(), silent.clone(), played.clone());
             std::thread::spawn(move || {
                 let started = stand_in.ask(&ProviderCommand::StartListen { listener_name: LISTENER.into(), port: Some(3391) });
                 assert_eq!(started, ServiceEvent::ListenerStarted { listener_name: LISTENER.into() });
@@ -280,24 +305,34 @@ impl PlayedTermService {
                     match answer {
                         ServiceEvent::IncomingConnection { connection_id, .. } => {
                             played.lock().unwrap().incoming.push(connection_id);
+                            played.lock().unwrap().order.push(format!("incoming {connection_id}"));
                             let (stand_in, played) = (stand_in.clone(), played.clone());
                             logons.push(std::thread::spawn(move || logon(&stand_in, &played, connection_id, script)));
                         }
                         ServiceEvent::ConnectionBroken { connection_id, .. } => {
                             played.lock().unwrap().broken.push(connection_id);
+                            played.lock().unwrap().order.push(format!("broken {connection_id}"));
                             assert_eq!(stand_in.ask(&ProviderCommand::CloseConnection { connection_id }), ServiceEvent::Ack);
                         }
                         ServiceEvent::NoIncoming => std::thread::sleep(Duration::from_millis(100)),
                         other => panic!("unexpected answer to a poll: {other:?}"),
                     }
                 }
-                let _ = stand_in.ask(&ProviderCommand::StopListen { listener_name: LISTENER.into() });
+                if !silent.load(Ordering::SeqCst) {
+                    let _ = stand_in.ask(&ProviderCommand::StopListen { listener_name: LISTENER.into() });
+                }
                 for logon in logons {
                     logon.join().unwrap();
                 }
             })
         };
-        Self { stop, played, thread: Some(thread) }
+        Self { stop, silent, played, thread: Some(thread) }
+    }
+
+    /// TermService's process ends: no more polls, no `StopListen`.
+    fn vanish(self) {
+        self.silent.store(true, Ordering::SeqCst);
+        drop(self);
     }
 
     fn played(&self) -> std::sync::MutexGuard<'_, Played> {
@@ -698,12 +733,18 @@ fn a_logon_with_an_empty_domain_reaches_the_provider_with_the_resolved_one() {
     let fixture = Fixture::new("domain", CREDENTIALS_BOUND);
     let stand_in = fixture.stand_in();
     for (n, (user, domain)) in [("alice", None), ("ALICE", Some(".")), ("alice", Some("")), ("bob", Some("machine"))].into_iter().enumerate() {
+        // Each from its own client, which leaves before the next logs on.
+        let client = peer(50000 + u16::try_from(n).unwrap());
+        fixture.sessions.before_logon(client);
         assert_eq!(fixture.logon(user, domain, "right"), CredentialDecision::Accept);
         let connection = stand_in.take_incoming();
         assert_eq!(connection, u32::try_from(n).unwrap() + 1, "numbered from 1");
         let (name, domain_given, _) = stand_in.credentials(connection);
         assert_eq!(domain_given, "MACHINE", "logon {n}: the domain the lookup resolved");
         assert_eq!(name, if user.eq_ignore_ascii_case("alice") { "alice" } else { "bob" }, "the account's own spelling");
+        fixture.sessions.connection_ended(client, false);
+        assert!(matches!(stand_in.poll(), ServiceEvent::ConnectionBroken { connection_id, .. } if connection_id == connection));
+        assert_eq!(stand_in.ask(&ProviderCommand::CloseConnection { connection_id: connection }), ServiceEvent::Ack);
     }
     // An account the lookup does not know is refused: nothing reaches the provider.
     assert_eq!(fixture.logon("mallory", None, "right"), CredentialDecision::Reject);
@@ -735,6 +776,426 @@ fn the_providers_polling_is_answered_without_a_log_line_per_call() {
     let ours: Vec<&str> = log.lines().filter(|l| l.contains("stand-in-polling")).collect();
     assert!(ours.len() <= 3, "a line per poll: {ours:#?}");
     assert!(ours.iter().any(|l| l.contains("took the logon")), "what changed is logged: {ours:#?}");
+}
+
+// --- The session's lifecycle (plan 6 task 14) ---
+
+/// Runs `f` off the test's runtime (it blocks).
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    tokio::task::spawn_blocking(f).await.unwrap()
+}
+
+/// How the client's connection ended: `Stopped` (the client does not try again) or `Reconnecting`.
+async fn connection_end(rx: &mut tokio::sync::mpsc::Receiver<SessionEvent>) -> SessionEvent {
+    wait_for_event_returning(rx, |e| matches!(e, SessionEvent::Stopped(_) | SessionEvent::Reconnecting { .. })).await
+}
+
+/// Whether the client's events so far say its connection ended.
+fn ended_so_far(rx: &mut tokio::sync::mpsc::Receiver<SessionEvent>) -> Option<SessionEvent> {
+    while let Ok(event) = rx.try_recv() {
+        if matches!(event, SessionEvent::Stopped(_) | SessionEvent::Reconnecting { .. }) {
+            return Some(event);
+        }
+    }
+    None
+}
+
+/// Whether every agent (screen and user) the launcher started has ended.
+fn no_agent_runs(launcher: &FakeLauncher) -> bool {
+    (0..launcher.starts().len()).all(|n| launcher.done(n)) && (0..launcher.user_starts().len()).all(|n| launcher.user_done(n))
+}
+
+/// A key held down through the service, as the server passes the client's input on, once the
+/// agent has it.
+fn hold_a_key(fixture: &Fixture) -> Input {
+    let key = Input::Key { scancode: 0x1D, extended: false, down: true };
+    fixture.service.input().lock().unwrap().send(key).unwrap();
+    wait_until("the key reaches the agent", Duration::from_secs(5), || inputs(&fixture.launcher.sink).contains(&key));
+    key
+}
+
+/// The client's address, as the server's hooks name it.
+fn peer(port: u16) -> std::net::SocketAddr {
+    std::net::SocketAddr::from(([10, 0, 0, 9], port))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_link_rejoins_its_session_with_the_cookie_inside_the_grace_period() {
+    limit(async {
+        let fixture = Arc::new(Fixture::with_grace("rejoin", CREDENTIALS_BOUND, Duration::from_secs(30)));
+        fixture.users.0.lock().unwrap().insert(2, alice());
+        let server = fixture.server("rejoin", vec![creds("alice")]);
+        let termservice = PlayedTermService::start(fixture.stand_in(), Script { temporary: None, session: 2 });
+        let proxy = rmstsc_chaos::ChaosProxy::start(server.addr).await.unwrap();
+        let (mut rx, close) = start_client_as(proxy.addr(), "alice", "right", server.sha256, None);
+        wait_for_event(&mut rx, |e| matches!(e, SessionEvent::Connected)).await;
+        wait_for_event(&mut rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+        let running = fixture.clone();
+        let key = blocking(move || {
+            wait_until("the screen agent and alice's user agent in session 2", Duration::from_secs(10), || {
+                running.launcher.starts() == [2] && running.launcher.user_starts() == [(2, alice().sid)]
+            });
+            hold_a_key(&running)
+        })
+        .await;
+        // Time for the server to hand the client its cookie.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        proxy.kill_connections();
+        // The client comes back by itself with its cookie, inside the grace period.
+        wait_for_event(&mut rx, |e| matches!(e, SessionEvent::Reconnecting { .. })).await;
+        wait_for_event(&mut rx, |e| matches!(e, SessionEvent::Connected)).await;
+        wait_for_event(&mut rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+        assert_eq!(ServerStats::get(&server.stats.sessions_resumed_with_cookie), 1, "resumed with the cookie");
+        let released = Input::Key { scancode: 0x1D, extended: false, down: false };
+        let sent = inputs(&fixture.launcher.sink);
+        assert!(sent.iter().position(|i| *i == released) > sent.iter().position(|i| *i == key), "the held key was let go: {sent:?}");
+        assert!(!fixture.launcher.sink.lock().unwrap().holds_any());
+        {
+            let played = termservice.played();
+            assert_eq!(played.order, ["incoming 1"], "Windows was told nothing: no broken connection, no new logon");
+            assert_eq!(played.credentials.len(), 1);
+        }
+        assert_eq!(fixture.launcher.starts(), [2], "the same screen agent");
+        assert!(!fixture.launcher.done(0));
+        assert_eq!(fixture.launcher.user_starts(), [(2, alice().sid)], "the same user agent");
+        assert!(!fixture.launcher.user_done(0));
+        assert_eq!(fixture.sessions.handoff().served_session(), Some(2));
+        close.cancel();
+        drop(termservice);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_the_grace_period_the_provider_is_told_and_the_cookie_is_refused() {
+    limit(async {
+        let grace = Duration::from_secs(2);
+        let fixture = Arc::new(Fixture::with_grace("after-grace", CREDENTIALS_BOUND, grace));
+        let server = fixture.server("after-grace", vec![creds("alice")]);
+        let termservice = PlayedTermService::start(fixture.stand_in(), Script { temporary: None, session: 2 });
+        let proxy = rmstsc_chaos::ChaosProxy::start(server.addr).await.unwrap();
+        let (mut rx, close) = start_client_as(proxy.addr(), "alice", "right", server.sha256, None);
+        wait_for_event(&mut rx, |e| matches!(e, SessionEvent::Connected)).await;
+        wait_for_event(&mut rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        // The link drops and the client cannot get through for longer than the grace period.
+        proxy.set_refuse(true);
+        proxy.kill_connections();
+        let dropped = Instant::now();
+        wait_for_event(&mut rx, |e| matches!(e, SessionEvent::Reconnecting { .. })).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let ticking = fixture.clone();
+        blocking(move || ticking.sessions.tick()).await;
+        assert!(termservice.played().broken.is_empty(), "inside the grace period Windows is told nothing");
+        assert!(!fixture.launcher.done(0), "the agent waits with the session");
+
+        tokio::time::sleep((dropped + grace + Duration::from_millis(300)).saturating_duration_since(Instant::now())).await;
+        let ticking = fixture.clone();
+        blocking(move || ticking.sessions.tick()).await;
+        let (played, ended) = (termservice.played.clone(), fixture.clone());
+        blocking(move || {
+            wait_until("Windows is told the connection broke", Duration::from_secs(5), || played.lock().unwrap().broken == [1]);
+            wait_until("the screen agent ended", Duration::from_secs(5), || ended.launcher.done(0));
+        })
+        .await;
+
+        // The client gets through again: its cookie is refused and it logs on with its password.
+        proxy.set_refuse(false);
+        wait_for_event(&mut rx, |e| matches!(e, SessionEvent::Connected)).await;
+        wait_for_event(&mut rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+        assert_eq!(ServerStats::get(&server.stats.sessions_resumed_with_cookie), 0, "the cookie was refused");
+        let played = termservice.played.clone();
+        blocking(move || wait_until("the new logon's credentials were fetched", Duration::from_secs(20), || played.lock().unwrap().credentials.len() == 2)).await;
+        assert_eq!(termservice.played().order, ["incoming 1", "broken 1", "incoming 2"]);
+        assert_eq!(fixture.sessions.cookie_log_for_tests(), ["renewed", "cleared", "renewed"], "a new cookie for each logon");
+        close.cancel();
+        drop(termservice);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_same_account_coming_back_early_replaces_its_connection() {
+    limit(async {
+        let fixture = Fixture::new("early", CREDENTIALS_BOUND);
+        let server = fixture.server("early", vec![creds("alice")]);
+        let termservice = PlayedTermService::start(fixture.stand_in(), Script { temporary: None, session: 2 });
+        let (mut first, close_first) = start_client_as(server.addr, "alice", "right", server.sha256, None);
+        wait_for_event(&mut first, |e| matches!(e, SessionEvent::Connected)).await;
+        wait_for_event(&mut first, |e| matches!(e, SessionEvent::FrameReady)).await;
+
+        // The same account logs on again while the server still holds the first connection (as a
+        // client does that came back before the server noticed its link had dropped).
+        let (mut second, close_second) = start_client_as(server.addr, "alice", "right", server.sha256, None);
+        wait_for_event(&mut second, |e| matches!(e, SessionEvent::Connected)).await;
+        let end = connection_end(&mut first).await;
+        assert!(matches!(end, SessionEvent::Stopped(StopReason::ServerClosed)), "the replaced client is told and does not come back: {end:?}");
+        wait_for_event(&mut second, |e| matches!(e, SessionEvent::FrameReady)).await;
+        let played = termservice.played.clone();
+        blocking(move || wait_until("the second logon's credentials were fetched", Duration::from_secs(20), || played.lock().unwrap().credentials.len() == 2)).await;
+        assert_eq!(termservice.played().order, ["incoming 1", "broken 1", "incoming 2"], "one connection ends, then one begins");
+        close_first.cancel();
+        close_second.cancel();
+        drop(termservice);
+    })
+    .await;
+}
+
+#[test]
+fn one_accounts_cookie_does_not_join_another_accounts_session() {
+    let fixture = Fixture::new("cookie-account", CREDENTIALS_BOUND);
+    let stand_in = fixture.stand_in();
+    let (alices, bobs, unchecked) = (peer(50001), peer(50002), peer(50003));
+    fixture.sessions.before_logon(alices);
+    assert_eq!(fixture.logon("alice", None, "right"), CredentialDecision::Accept);
+    let one = stand_in.take_incoming();
+    stand_in.credentials(one);
+    stand_in.bind(one, 2);
+    assert!(fixture.sessions.session_started(Some(alices), false));
+
+    // Alice's link drops: her session waits for her, Windows is told nothing.
+    fixture.sessions.connection_ended(alices, true);
+    assert_eq!(stand_in.poll(), ServiceEvent::NoIncoming, "Windows is not told inside the grace period");
+    assert_eq!(fixture.sessions.handoff().served_session(), Some(2));
+
+    // Bob authenticates, and comes with alice's cookie, which the server verifies: his is a logon
+    // of his own. Alice's connection is reported broken first, her cookie is cleared.
+    fixture.sessions.before_logon(bobs);
+    assert_eq!(fixture.logon("bob", None, "right"), CredentialDecision::Accept);
+    assert!(matches!(stand_in.poll(), ServiceEvent::ConnectionBroken { connection_id: 1, .. }));
+    assert_eq!(stand_in.ask(&ProviderCommand::CloseConnection { connection_id: 1 }), ServiceEvent::Ack);
+    assert!(fixture.sessions.session_started(Some(bobs), true));
+    let two = stand_in.take_incoming();
+    assert_eq!(two, 2);
+    assert_eq!(fixture.sessions.handoff().served_session(), None, "bob is not in alice's session");
+    let (name, _, _) = stand_in.credentials(two);
+    assert_eq!(name, "bob");
+    assert_eq!(fixture.sessions.cookie_log_for_tests(), ["renewed", "cleared", "renewed"]);
+
+    // A session resumed with a cookie whose logon nobody checked (plain HYBRID skips the check for
+    // a verified cookie) is not let in, and the cookie goes.
+    fixture.sessions.before_logon(unchecked);
+    assert!(!fixture.sessions.session_started(Some(unchecked), true));
+    assert_eq!(fixture.sessions.cookie_log_for_tests(), ["renewed", "cleared", "renewed", "cleared"]);
+    assert_eq!(stand_in.poll(), ServiceEvent::NoIncoming);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_account_cannot_take_over_a_live_connection_and_the_same_account_can() {
+    limit(async {
+        let fixture = Fixture::new("takeover", CREDENTIALS_BOUND);
+        let server = fixture.server("takeover", vec![creds("alice"), creds("bob")]);
+        let termservice = PlayedTermService::start(fixture.stand_in(), Script { temporary: None, session: 2 });
+        let (mut alice_rx, close_alice) = start_client_as(server.addr, "alice", "right", server.sha256, None);
+        wait_for_event(&mut alice_rx, |e| matches!(e, SessionEvent::Connected)).await;
+        wait_for_event(&mut alice_rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+
+        // Bob, with a right password, while alice's client is connected: refused before Windows
+        // hears of him, and alice keeps her connection.
+        let (mut bob_rx, _close_bob) = start_client_as(server.addr, "bob", "right", server.sha256, None);
+        let bob = wait_for_event_returning(&mut bob_rx, |e| matches!(e, SessionEvent::Stopped(_) | SessionEvent::Connected)).await;
+        assert!(matches!(bob, SessionEvent::Stopped(StopReason::AuthFailed | StopReason::ConnectRejected)), "bob is refused: {bob:?}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        {
+            let played = termservice.played();
+            assert_eq!(played.incoming, [1], "Windows never heard of bob");
+            assert!(played.credentials.iter().all(|(_, name, _, _)| name == "alice"));
+        }
+        assert_eq!(ServerStats::get(&server.stats.sessions_started), 1, "alice's session was not replaced");
+        assert!(ended_so_far(&mut alice_rx).is_none(), "alice's client keeps its connection");
+
+        // Alice again: she takes her connection over.
+        let (mut again, close_again) = start_client_as(server.addr, "alice", "right", server.sha256, None);
+        wait_for_event(&mut again, |e| matches!(e, SessionEvent::Connected)).await;
+        let end = connection_end(&mut alice_rx).await;
+        assert!(matches!(end, SessionEvent::Stopped(StopReason::ServerClosed)), "{end:?}");
+        let played = termservice.played.clone();
+        blocking(move || wait_until("the new logon reached Windows", Duration::from_secs(20), || played.lock().unwrap().incoming == [1, 2])).await;
+        close_alice.cancel();
+        close_again.cancel();
+        drop(termservice);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_logon_windows_refuses_ends_the_connection_and_is_not_retried() {
+    limit(async {
+        let fixture = Arc::new(Fixture::new("refused", CREDENTIALS_BOUND));
+        let server = fixture.server("refused", vec![creds("alice")]);
+        let termservice = PlayedTermService::start(fixture.stand_in(), Script { temporary: None, session: 2 });
+        let proxy = rmstsc_chaos::ChaosProxy::start(server.addr).await.unwrap();
+        let (mut rx, close) = start_client_as(proxy.addr(), "alice", "right", server.sha256, None);
+        wait_for_event(&mut rx, |e| matches!(e, SessionEvent::Connected)).await;
+        let played = termservice.played.clone();
+        blocking(move || wait_until("Windows named the session (its logon screen)", Duration::from_secs(20), || played.lock().unwrap().bound.contains(&(1, 2)))).await;
+
+        // Windows refuses the logon CredSSP let in (no right to log on remotely, a disabled
+        // account, logon hours): it closes the connection without anyone having logged on.
+        let stand_in = fixture.stand_in();
+        let closed = blocking(move || stand_in.ask(&ProviderCommand::CloseConnection { connection_id: 1 })).await;
+        assert_eq!(closed, ServiceEvent::Ack);
+        let end = connection_end(&mut rx).await;
+        assert!(matches!(end, SessionEvent::Stopped(StopReason::ServerClosed)), "the client is told and does not try again: {end:?}");
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert_eq!(proxy.connections_accepted(), 1, "not tried again");
+        assert_eq!(fixture.sessions.ended_for_tests(), [EndReason::LogonRefused]);
+        let launcher = fixture.clone();
+        blocking(move || wait_until("no agent runs", Duration::from_secs(5), || no_agent_runs(&launcher.launcher))).await;
+        close.cancel();
+        drop(termservice);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_logoff_ends_the_connection_with_a_reason_the_client_does_not_retry() {
+    limit(async {
+        let fixture = Arc::new(Fixture::new("logoff", CREDENTIALS_BOUND));
+        fixture.users.0.lock().unwrap().insert(2, alice());
+        let server = fixture.server("logoff", vec![creds("alice")]);
+        let termservice = PlayedTermService::start(fixture.stand_in(), Script { temporary: None, session: 2 });
+        let proxy = rmstsc_chaos::ChaosProxy::start(server.addr).await.unwrap();
+        let (mut rx, close) = start_client_as(proxy.addr(), "alice", "right", server.sha256, None);
+        wait_for_event(&mut rx, |e| matches!(e, SessionEvent::Connected)).await;
+        wait_for_event(&mut rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+        let running = fixture.clone();
+        blocking(move || {
+            running.service.check_sessions();
+            wait_until("alice's user agent runs", Duration::from_secs(10), || running.launcher.user_starts() == [(2, alice().sid)]);
+        })
+        .await;
+
+        // Alice logs off inside the session: Windows ends it and closes the connection.
+        fixture.users.0.lock().unwrap().remove(&2);
+        let stand_in = fixture.stand_in();
+        let closed = blocking(move || stand_in.ask(&ProviderCommand::CloseConnection { connection_id: 1 })).await;
+        assert_eq!(closed, ServiceEvent::Ack);
+        let end = connection_end(&mut rx).await;
+        assert!(matches!(end, SessionEvent::Stopped(StopReason::ServerClosed)), "logged off, not a dropped link: {end:?}");
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert_eq!(proxy.connections_accepted(), 1, "no reconnect attempt");
+        assert_eq!(fixture.sessions.ended_for_tests(), [EndReason::LoggedOff]);
+        let ended = fixture.clone();
+        blocking(move || wait_until("both agents ended", Duration::from_secs(5), || ended.launcher.done(0) && ended.launcher.user_done(0))).await;
+        close.cancel();
+        drop(termservice);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_service_serves_logons_again_after_the_provider_returns() {
+    limit(async {
+        let fixture = Arc::new(Fixture::new("provider-back", CREDENTIALS_BOUND));
+        let server = fixture.server("provider-back", vec![creds("alice")]);
+        let first = PlayedTermService::start(fixture.stand_in(), Script { temporary: None, session: 2 });
+        let (mut rx, close) = start_client_as(server.addr, "alice", "right", server.sha256, None);
+        wait_for_event(&mut rx, |e| matches!(e, SessionEvent::Connected)).await;
+        wait_for_event(&mut rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+
+        // TermService's process ends without a word (a crash, a restart): the service notices on
+        // its next look, and the client's connection ends with a reason.
+        blocking(move || first.vanish()).await;
+        *fixture.termservice.0.lock().unwrap() = None;
+        let ticking = fixture.clone();
+        blocking(move || ticking.sessions.tick()).await;
+        let end = connection_end(&mut rx).await;
+        assert!(matches!(end, SessionEvent::Stopped(StopReason::ServerClosed)), "{end:?}");
+        assert_eq!(fixture.sessions.ended_for_tests(), [EndReason::WindowsGone]);
+        let ended = fixture.clone();
+        blocking(move || wait_until("the screen agent ended", Duration::from_secs(5), || ended.launcher.done(0))).await;
+        close.cancel();
+
+        // TermService is back, in another process: the next logon goes to it.
+        *fixture.termservice.0.lock().unwrap() = Some(TERMSERVICE_PID + 1);
+        let second = PlayedTermService::start(fixture.stand_in_as(TERMSERVICE_PID + 1), Script { temporary: None, session: 3 });
+        let (mut rx, close) = start_client_as(server.addr, "alice", "right", server.sha256, None);
+        wait_for_event(&mut rx, |e| matches!(e, SessionEvent::Connected)).await;
+        wait_for_event(&mut rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+        let played = second.played.clone();
+        blocking(move || wait_until("the new provider fetched the credentials", Duration::from_secs(20), || played.lock().unwrap().credentials.len() == 1)).await;
+        assert_eq!(second.played().incoming, [2], "a new number: the old connection is not handed out again");
+        assert_eq!(fixture.launcher.starts(), [2, 3]);
+
+        // Its listener stops (TermService stops): the connection ends with a reason again.
+        blocking(move || drop(second)).await;
+        let end = connection_end(&mut rx).await;
+        assert!(matches!(end, SessionEvent::Stopped(StopReason::ServerClosed)), "{end:?}");
+        assert_eq!(fixture.sessions.ended_for_tests(), [EndReason::WindowsGone, EndReason::WindowsGone]);
+        close.cancel();
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_agent_outlives_its_session() {
+    limit(async {
+        // The default grace period: nothing here waits for it.
+        let fixture = Arc::new(Fixture::new("outlives", CREDENTIALS_BOUND));
+        fixture.users.0.lock().unwrap().insert(2, alice());
+        let server = fixture.server("outlives", vec![creds("alice")]);
+        let termservice = PlayedTermService::start(fixture.stand_in(), Script { temporary: None, session: 2 });
+        let proxy = rmstsc_chaos::ChaosProxy::start(server.addr).await.unwrap();
+        let both_run = |n: usize| {
+            let running = fixture.clone();
+            move || {
+                wait_until("the screen agent and the user agent run", Duration::from_secs(10), || {
+                    running.launcher.starts().len() == n + 1 && running.launcher.user_starts().len() == n + 1
+                });
+            }
+        };
+        let both_end = |n: usize, what: &'static str| {
+            let ended = fixture.clone();
+            move || wait_until(what, Duration::from_secs(5), || ended.launcher.done(n) && ended.launcher.user_done(n))
+        };
+
+        // The client leaves on purpose: Windows is told at once, both agents end.
+        let (mut rx, close) = start_client_as(proxy.addr(), "alice", "right", server.sha256, None);
+        wait_for_event(&mut rx, |e| matches!(e, SessionEvent::Connected)).await;
+        blocking(both_run(0)).await;
+        close.cancel();
+        let played = termservice.played.clone();
+        blocking(move || wait_until("Windows is told at once", Duration::from_secs(5), || played.lock().unwrap().broken == [1])).await;
+        blocking(both_end(0, "both agents ended with the client")).await;
+
+        // The link drops: both agents stay through the grace period and end with it.
+        let (mut rx, close) = start_client_as(proxy.addr(), "alice", "right", server.sha256, None);
+        wait_for_event(&mut rx, |e| matches!(e, SessionEvent::Connected)).await;
+        blocking(both_run(1)).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        proxy.set_refuse(true);
+        proxy.kill_connections();
+        wait_for_event(&mut rx, |e| matches!(e, SessionEvent::Reconnecting { .. })).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!fixture.launcher.done(1) && !fixture.launcher.user_done(1), "the agents wait with the session");
+        let expiring = fixture.clone();
+        blocking(move || expiring.sessions.expire_grace(Instant::now() + GRACE_PERIOD)).await;
+        blocking(both_end(1, "both agents ended with the grace period")).await;
+        close.cancel();
+        proxy.set_refuse(false);
+
+        // A logoff while the link is down: both agents end with the session.
+        let (mut rx, close) = start_client_as(proxy.addr(), "alice", "right", server.sha256, None);
+        wait_for_event(&mut rx, |e| matches!(e, SessionEvent::Connected)).await;
+        blocking(both_run(2)).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        proxy.set_refuse(true);
+        proxy.kill_connections();
+        wait_for_event(&mut rx, |e| matches!(e, SessionEvent::Reconnecting { .. })).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!fixture.launcher.done(2) && !fixture.launcher.user_done(2), "the agents wait with the session");
+        fixture.users.0.lock().unwrap().remove(&2);
+        let stand_in = fixture.stand_in();
+        let closed = blocking(move || stand_in.ask(&ProviderCommand::CloseConnection { connection_id: 3 })).await;
+        assert_eq!(closed, ServiceEvent::Ack);
+        blocking(both_end(2, "both agents ended with the logoff")).await;
+        close.cancel();
+        drop(termservice);
+    })
+    .await;
 }
 
 /// The real named pipe and the real "who is calling": this test's process is not TermService's
@@ -801,6 +1262,7 @@ fn the_service_loop_serves_the_control_pipe_in_windows_sessions_and_stops() {
         display_dir: None,
         port: None,
         credentials_bound: CREDENTIALS_BOUND,
+        grace: GRACE_PERIOD,
     };
     let parts = ServiceParts {
         serve: Serve::WindowsSessions(WindowsSessionsParts { config, pipe: Arc::new(MemoryPipe(Mutex::new(connections))) }),

@@ -77,7 +77,7 @@ struct FakeAgent {
 /// sink.
 pub(crate) struct FakeLauncher {
     pub(crate) screen: Arc<PatternScreen>,
-    sink: Arc<Mutex<RecordingSink>>,
+    pub(crate) sink: Arc<Mutex<RecordingSink>>,
     agents: Mutex<Vec<FakeAgent>>,
     /// Makes each agent's loop instead of the test pattern's.
     make: Option<Box<dyn Fn() -> AgentServer + Send + Sync>>,
@@ -126,7 +126,7 @@ impl FakeLauncher {
         self.user_agents.lock().unwrap().iter().map(|a| (a.session, a.user.clone().unwrap())).collect()
     }
 
-    fn user_done(&self, n: usize) -> bool {
+    pub(crate) fn user_done(&self, n: usize) -> bool {
         self.user_agents.lock().unwrap()[n].done.load(Ordering::SeqCst)
     }
 

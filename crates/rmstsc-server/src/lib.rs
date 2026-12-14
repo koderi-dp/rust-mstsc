@@ -263,12 +263,45 @@ impl ironrdp_server::RdpServerDisplay for AnyDisplay {
     }
 }
 
+/// Why the service ends a client's connection on purpose, told to the client (MS-RDPBCGR
+/// 2.2.5.1.1, Set Error Info) so it can say so. Every one of them is final for our client
+/// (`rmstsc-session` classifies them as the server's deliberate end, which it does not retry), as
+/// for mstsc.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndReason {
+    /// The user logged off inside the session (`ERRINFO_LOGOFF_BY_USER`).
+    LoggedOff,
+    /// Windows refused the logon after CredSSP had let it in, or it never completed (no right to
+    /// log on remotely, logon hours, a disabled account, "sign in anyway?" answered no):
+    /// `ERRINFO_SERVER_DENIED_CONNECTION`.
+    LogonRefused,
+    /// Windows disconnected the session while its user stayed logged on (an administrator, or the
+    /// account taken to the console): `ERRINFO_RPC_INITIATED_DISCONNECT`.
+    DisconnectedByWindows,
+    /// Windows' Remote Desktop service stopped or restarted, or its protocol provider went away:
+    /// the connection it knew of is gone (`ERRINFO_RPC_INITIATED_DISCONNECT`).
+    WindowsGone,
+}
+
+impl EndReason {
+    /// The code the client is sent.
+    pub fn error_info(self) -> ironrdp_server::ErrorInfo {
+        use ironrdp_pdu::rdp::server_error_info::ProtocolIndependentCode as Code;
+        ironrdp_server::ErrorInfo::ProtocolIndependentCode(match self {
+            Self::LoggedOff => Code::LogoffByUser,
+            Self::LogonRefused => Code::ServerDeniedConnection,
+            Self::DisconnectedByWindows | Self::WindowsGone => Code::RpcInitiatedDisconnect,
+        })
+    }
+}
+
 /// Ends the session of the client currently connected: its connection's reads and writes fail
 /// at once and the server goes back to waiting for clients. For the service, whose served
 /// session's account changed (see `service`). Usable from any thread.
 #[derive(Clone)]
 pub struct SessionEnder {
     connections: Arc<liveness::Connections>,
+    disconnect: ironrdp_server::ErrorInfoDisconnectHandle,
 }
 
 impl SessionEnder {
@@ -282,7 +315,33 @@ impl SessionEnder {
             None => false,
         }
     }
+
+    /// Ends the current session telling its client why (`reason`): the server sends the reason
+    /// and closes the connection; if it has not within [`REASON_WAIT`] (its writes stuck, or the
+    /// session not started yet), the connection is cut as by [`SessionEnder::end_current`]. Whether
+    /// there was a session.
+    pub fn end_current_with(&self, reason: EndReason) -> bool {
+        if self.disconnect.disconnect(reason.error_info()).is_err() {
+            warn!("the server is gone; the client cannot be told why its session ends");
+        }
+        let Some(kill) = self.connections.current() else { return false };
+        let kill = Arc::downgrade(&kill);
+        let spawned = std::thread::Builder::new().name("rmstsc-end-session".into()).spawn(move || {
+            std::thread::sleep(REASON_WAIT);
+            if let Some(kill) = kill.upgrade() {
+                kill.kill(liveness::Ended::ByService);
+            }
+        });
+        if spawned.is_err() {
+            warn!("cannot wait for the session to end with its reason; it is cut now");
+            return self.end_current();
+        }
+        true
+    }
 }
+
+/// How long a session ended with a reason may take to send it and close.
+pub const REASON_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The server's reconnect cookie, from outside the server, for the service, whose allowed account
 /// changes: a cookie issued to one account's client must not let it back in once another account
@@ -514,8 +573,7 @@ impl Server {
             // yet). `Queue` would leave that client hanging until the dead session times out.
             .with_connection_policy(ConnectionPolicy::Preempt)
             .with_credential_validator(Some(validator))
-            // No cookie when logons are handed to Windows: a cookie would skip that logon.
-            .with_auto_reconnect_cookie(handoff.is_none().then_some(ServerAutoReconnect { logon_id, random_bits }));
+            .with_auto_reconnect_cookie(Some(ServerAutoReconnect { logon_id, random_bits }));
         let builder = match udp_port {
             Some(port) => builder.with_udp_transport(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))),
             None => builder,
@@ -528,6 +586,12 @@ impl Server {
             None => builder,
         };
         let mut rdp = builder.build();
+        // In Windows sessions a cookie goes only to a session the service vouches for (a new one
+        // for each logon's session, tied to its account: see `sessions`), and to a client that
+        // came back with a verified cookie.
+        if handoff.is_some() {
+            rdp.set_auto_reconnect_on_request(true);
+        }
         // Round trip and bandwidth measurements, which rate control reads (see `rate`); each
         // session's display updates ask for the round-trip probes (see `probe`).
         rdp.enable_autodetect();
@@ -555,7 +619,7 @@ impl Server {
             }
         }
 
-        let ender = SessionEnder { connections: connections.clone() };
+        let ender = SessionEnder { connections: connections.clone(), disconnect: rdp.error_info_disconnect_handle() };
         let cookies = CookieControl { handle: rdp.auto_reconnect_cookie_handle(), logon_id };
         let source = listen::Listeners::new(listeners, config.address_policy, throttle, stats.clone(), connections);
         Ok(Self {

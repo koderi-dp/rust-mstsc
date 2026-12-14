@@ -95,11 +95,22 @@ impl ConnectionHandler for Hooks {
                 kill.kill(crate::liveness::Ended::ByService);
             }
         }
+        // In Windows sessions: the logon handed to Windows, or the dropped link it rejoins.
+        if let Some(handoff) = &self.handoff
+            && !handoff.session_started(info.peer_addr, info.auto_reconnect)
+            && let Some(kill) = self.connections.current()
+        {
+            kill.kill(crate::liveness::Ended::ByService);
+        }
         // A client that replaced another starts with nothing held.
         crate::input::release_all(self.injector.as_ref());
     }
 
-    fn on_disconnected(&mut self, peer: SocketAddr, duration: Duration, _error: Option<&ServerError>) -> PostConnectionAction {
+    /// The connection ended on purpose when `error` is `None` (the client's Shutdown Request or
+    /// MCS disconnect; the server ended it cleanly, as when another client took it over) or when
+    /// the client closed its socket in order ([`closed_by_the_client`]); otherwise the link
+    /// dropped (the OS gave up on it, a reset, the stall watch).
+    fn on_disconnected(&mut self, peer: SocketAddr, duration: Duration, error: Option<&ServerError>) -> PostConnectionAction {
         info!(
             %peer,
             seconds = duration.as_secs(),
@@ -109,10 +120,28 @@ impl ConnectionHandler for Hooks {
         );
         crate::input::release_all(self.injector.as_ref());
         if let Some(handoff) = &self.handoff {
-            handoff.connection_ended(peer);
+            handoff.connection_ended(peer, error.is_some_and(|e| !closed_by_the_client(e)));
         }
         PostConnectionAction::Continue
     }
+}
+
+/// Whether the connection ended because the client closed it in order (a TCP close, seen as the
+/// end of the stream without TLS' close_notify): our client closes that way when the user closes
+/// it. A dropped link never ends so: the OS notices it by keepalive or by unacknowledged data
+/// (a time-out) or by a reset. A client process that is killed also closes in order, and so
+/// counts as leaving on purpose.
+pub(crate) fn closed_by_the_client(error: &ServerError) -> bool {
+    let mut next: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(cause) = next {
+        match cause.downcast_ref::<std::io::Error>() {
+            Some(io) if io.kind() == std::io::ErrorKind::UnexpectedEof => return true,
+            // An I/O error's `source` skips the error it wraps.
+            Some(io) => next = io.get_ref().map(|inner| inner as &(dyn std::error::Error + 'static)).or_else(|| cause.source()),
+            None => next = cause.source(),
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -154,6 +183,20 @@ mod tests {
         info.auto_reconnect = with_cookie;
         hooks.on_connection_info(&info);
         kill.ended()
+    }
+
+    #[test]
+    fn only_an_orderly_close_by_the_client_counts_as_leaving_on_purpose() {
+        use ironrdp_server::ServerErrorExt as _;
+        use std::io::{Error, ErrorKind};
+        let ended = |kind| ServerError::io("read", Error::new(kind, "test"));
+        assert!(closed_by_the_client(&ended(ErrorKind::UnexpectedEof)));
+        for dropped in [ErrorKind::TimedOut, ErrorKind::ConnectionReset, ErrorKind::ConnectionAborted, ErrorKind::BrokenPipe] {
+            assert!(!closed_by_the_client(&ended(dropped)), "{dropped:?}");
+        }
+        // Wrapped in another error, as the connector's read wraps rustls' end of stream.
+        let wrapped = ServerError::io("read", Error::other(Error::new(ErrorKind::UnexpectedEof, "peer closed connection without sending TLS close_notify")));
+        assert!(closed_by_the_client(&wrapped));
     }
 
     #[test]

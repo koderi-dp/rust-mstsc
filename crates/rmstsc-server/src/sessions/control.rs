@@ -30,7 +30,7 @@ use ironrdp_wtsprotocol_ipc::{DEFAULT_MAX_FRAME_SIZE, ProviderCommand, RemoteApp
 use tracing::{info, warn};
 use zeroize::{Zeroize as _, Zeroizing};
 
-use super::handoff::{ClientData, Fetch, Handoff, ProviderEvent};
+use super::handoff::{ClientData, Closed, Fetch, Handoff, ProviderEvent};
 use crate::link::Streams;
 
 /// The service whose process alone may use the control pipe.
@@ -52,14 +52,18 @@ pub trait ControlEvents: Send + Sync + 'static {
     /// The provider named another session for connection `connection`; `current`: the one the
     /// client is on.
     fn session_bound(&self, connection: u32, session: u32, current: bool);
-    /// The provider closed connection `connection`; `current`: the one the client is on.
-    fn connection_closed(&self, connection: u32, current: bool);
+    /// The provider closed connection `connection`; what it ended.
+    fn connection_closed(&self, connection: u32, closed: Closed);
+    /// The provider stopped its listener (TermService stops, or the listener was turned off): the
+    /// connections it knew of are gone.
+    fn provider_stopped(&self);
 }
 
 /// What to do after the answer was written.
 enum Follow {
     Bound { connection: u32, session: u32, current: bool },
-    Closed { connection: u32, current: bool },
+    Closed { connection: u32, closed: Closed },
+    Stopped,
 }
 
 /// Serves the control pipe's commands from the logons in a [`Handoff`].
@@ -73,6 +77,9 @@ pub struct ControlServer {
     port: Option<u16>,
     /// What was logged once.
     noted: Mutex<HashSet<String>>,
+    /// The process of TermService that last talked to the pipe, while it is the one the service
+    /// manager names.
+    provider: Mutex<Option<u32>>,
 }
 
 impl ControlServer {
@@ -83,7 +90,7 @@ impl ControlServer {
         display_dir: Option<PathBuf>,
         port: Option<u16>,
     ) -> Self {
-        Self { handoff, termservice, events, display_dir, port, noted: Mutex::new(HashSet::new()) }
+        Self { handoff, termservice, events, display_dir, port, noted: Mutex::new(HashSet::new()), provider: Mutex::new(None) }
     }
 
     /// Whether `what` is logged for the first time.
@@ -120,7 +127,8 @@ impl ControlServer {
         reply(&mut writer, answer)?;
         match follow {
             Some(Follow::Bound { connection, session, current }) => self.events.session_bound(connection, session, current),
-            Some(Follow::Closed { connection, current }) => self.events.connection_closed(connection, current),
+            Some(Follow::Closed { connection, closed }) => self.events.connection_closed(connection, closed),
+            Some(Follow::Stopped) => self.events.provider_stopped(),
             None => {}
         }
         Ok(())
@@ -146,12 +154,27 @@ impl ControlServer {
             }
         };
         if termservice == Some(caller) {
+            *self.provider.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(caller);
             return Ok(());
         }
         if self.first(format!("caller {caller}")) {
             warn!(process = caller, "refused a control command from a process that is not Windows' Remote Desktop service");
         }
         Err("refused: only Windows' Remote Desktop service may use this pipe".into())
+    }
+
+    /// Whether the TermService process that talked to the pipe last is gone (stopped, or another
+    /// process since a restart), as the service manager says now. Once.
+    pub fn provider_changed(&self) -> bool {
+        let mut provider = self.provider.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(last) = *provider else { return false };
+        match self.termservice.process_id() {
+            Ok(now) if now != Some(last) => {
+                *provider = None;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// The answer to one command from TermService's provider.
@@ -172,7 +195,8 @@ impl ControlServer {
             ProviderCommand::StopListen { listener_name } => {
                 self.noted.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&format!("listen {listener_name}"));
                 info!(listener = %listener_name, "Windows' Remote Desktop service stopped our listener");
-                (ServiceEvent::ListenerStopped { listener_name }, None)
+                *self.provider.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                (ServiceEvent::ListenerStopped { listener_name }, Some(Follow::Stopped))
             }
             ProviderCommand::WaitForIncoming { listener_name, timeout_ms, .. } => {
                 let wait = Duration::from_millis(u64::from(timeout_ms)).min(LONGEST_POLL);
@@ -196,7 +220,7 @@ impl ControlServer {
                 }
             }
             ProviderCommand::CloseConnection { connection_id } => match self.handoff.close(connection_id) {
-                Some(current) => (ServiceEvent::Ack, Some(Follow::Closed { connection: connection_id, current })),
+                Some(closed) => (ServiceEvent::Ack, Some(Follow::Closed { connection: connection_id, closed })),
                 None => (ServiceEvent::Ack, None),
             },
             ProviderCommand::GetConnectionCredentials { connection_id } => match self.handoff.take_credentials(connection_id) {
