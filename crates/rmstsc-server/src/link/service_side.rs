@@ -86,6 +86,10 @@ impl Shared {
     }
 }
 
+/// What the reader thread does with the messages an agent sends besides answers and desktop
+/// reports (the user agent's clipboard and sound); an error ends the link.
+pub(crate) type Notices = Box<dyn FnMut(Message) -> Result<(), LinkError> + Send>;
+
 /// One connection to one agent.
 pub(crate) struct AgentLink {
     shared: Arc<Shared>,
@@ -98,6 +102,13 @@ pub(crate) struct AgentLink {
 impl AgentLink {
     /// Starts the link's threads and exchanges hellos, waiting at most `timeout`.
     pub(crate) fn connect(streams: Streams, timeout: Duration, version: u16) -> Result<Arc<Self>, LinkError> {
+        Self::connect_with(streams, timeout, version, None)
+    }
+
+    /// As [`AgentLink::connect`]; the clipboard and sound messages the agent sends go to
+    /// `notices` (without it they end the link, as messages that do not belong).
+    pub(crate) fn connect_with(streams: Streams, timeout: Duration, version: u16, notices: Option<Notices>) -> Result<Arc<Self>, LinkError> {
+        let mut notices = notices;
         let Streams { mut reader, mut writer } = streams;
         let shared = Arc::new(Shared::default());
         let (outgoing, queue) = mpsc::sync_channel::<Vec<u8>>(QUEUE);
@@ -150,6 +161,16 @@ impl AgentLink {
                                     *known = Some(desktop);
                                 }
                             }
+                            Ok(message @ (Message::ClipToService { .. } | Message::Sound { .. })) => {
+                                let handled = match notices.as_mut() {
+                                    Some(notices) => notices(message),
+                                    None => Err(LinkError::Unexpected { kind: message.kind() }),
+                                };
+                                if let Err(error) = handled {
+                                    shared.fail(&error);
+                                    break;
+                                }
+                            }
                             Ok(other) => {
                                 shared.fail(&LinkError::Unexpected { kind: other.kind() });
                                 break;
@@ -183,7 +204,7 @@ impl AgentLink {
         lock(&self.shared.desktop).clone()
     }
 
-    fn fail(&self, why: &LinkError) {
+    pub(crate) fn fail(&self, why: &LinkError) {
         self.shared.fail(why);
     }
 
@@ -200,10 +221,14 @@ impl AgentLink {
     }
 
     fn send(&self, message: &Message) -> Result<(), LinkError> {
+        self.send_encoded(protocol::encode(message))
+    }
+
+    /// Queues an encoded message for the writer thread; never waits.
+    pub(crate) fn send_encoded(&self, bytes: Vec<u8>) -> Result<(), LinkError> {
         if !self.is_alive() {
             return Err(LinkError::Lost);
         }
-        let bytes = protocol::encode(message);
         let outgoing = lock(&self.outgoing);
         let Some(outgoing) = outgoing.as_ref() else { return Err(LinkError::Lost) };
         match outgoing.try_send(bytes) {

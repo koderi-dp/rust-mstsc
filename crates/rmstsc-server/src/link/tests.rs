@@ -1033,3 +1033,390 @@ fn the_secure_desktop_falls_back_to_copies_where_duplication_is_refused() {
         }
     }
 }
+
+// ---- The user agent (plan 6 task 8) ---------------------------------------------------------------
+//
+// Fakes on both ends: on the agent's side a fake user clipboard (each share records the calls its
+// backend gets and keeps its way to the client, so the test can copy and answer as the user's
+// clipboard would) and a fake sound; on the service's side the test drives the share's backend as
+// the session's clipboard channel would, and records what reaches the client.
+
+use ironrdp_cliprdr::backend::{ClipboardMessage, ClipboardMessageProxy, CliprdrBackend};
+use ironrdp_cliprdr::pdu::{
+    ClipboardFormat, ClipboardFormatId, ClipboardFormatName, ClipboardGeneralCapabilityFlags, FileContentsFlags, FileContentsRequest,
+    FileContentsResponse, FileDescriptor, FormatDataRequest, FormatDataResponse, LockDataId,
+};
+use rmstsc_platform::session::Sid;
+use rmstsc_platform::sound::{LoopbackEvent, LoopbackFormat, Packet, SampleType, SoundError};
+
+use crate::clipboard::{ClipboardAccess, ClipboardShare};
+use crate::sound::{SoundAccess, SoundSource};
+
+pub(crate) fn user_sid(n: u8) -> Sid {
+    Sid::from_bytes(vec![1, 2, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, n, 0, 0, 0]).unwrap()
+}
+
+/// What a backend was told.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Clip {
+    Capabilities(u32),
+    Ready,
+    RemoteCopy(Vec<u32>),
+    DataRequest(u32),
+    DataResponse(Option<Vec<u8>>),
+    FileRequest { stream: u32, index: i32 },
+    FileResponse { stream: u32, data: Option<Vec<u8>> },
+    Lock(u32),
+    Unlock(u32),
+    RemoteFiles(Vec<String>),
+}
+
+/// The user's clipboard as the agent's fake: share `n` is the `n`-th started.
+#[derive(Clone, Default)]
+pub(crate) struct FakeUserClipboard(Arc<Mutex<FakeUserClipboardState>>);
+
+#[derive(Default)]
+pub(crate) struct FakeUserClipboardState {
+    to_client: Vec<Box<dyn ClipboardMessageProxy>>,
+    calls: Vec<(usize, Clip)>,
+    stopped: usize,
+}
+
+impl FakeUserClipboard {
+    pub(crate) fn started(&self) -> usize {
+        self.0.lock().unwrap().to_client.len()
+    }
+
+    pub(crate) fn stopped(&self) -> usize {
+        self.0.lock().unwrap().stopped
+    }
+
+    /// What share `n`'s backend was told, in order.
+    pub(crate) fn calls(&self, n: usize) -> Vec<Clip> {
+        self.0.lock().unwrap().calls.iter().filter(|(share, _)| *share == n).map(|(_, c)| c.clone()).collect()
+    }
+
+    pub(crate) fn told(&self, n: usize, clip: &Clip) -> bool {
+        self.calls(n).contains(clip)
+    }
+
+    /// The user's clipboard of share `n` sends `message` towards the client.
+    pub(crate) fn send(&self, n: usize, message: ClipboardMessage) {
+        self.0.lock().unwrap().to_client[n].send_clipboard_message(message);
+    }
+}
+
+impl ClipboardAccess for FakeUserClipboard {
+    fn share(&self, to_client: Box<dyn ClipboardMessageProxy>) -> anyhow::Result<Box<dyn ClipboardShare>> {
+        let mut state = self.0.lock().unwrap();
+        state.to_client.push(to_client);
+        Ok(Box::new(FakeUserShare { n: state.to_client.len() - 1, clipboard: self.clone() }))
+    }
+}
+
+struct FakeUserShare {
+    n: usize,
+    clipboard: FakeUserClipboard,
+}
+
+impl ClipboardShare for FakeUserShare {
+    fn backend(&self) -> Box<dyn CliprdrBackend> {
+        Box::new(RecordingBackend { n: self.n, clipboard: self.clipboard.clone() })
+    }
+}
+
+impl Drop for FakeUserShare {
+    fn drop(&mut self) {
+        self.clipboard.0.lock().unwrap().stopped += 1;
+    }
+}
+
+struct RecordingBackend {
+    n: usize,
+    clipboard: FakeUserClipboard,
+}
+
+ironrdp_svc::impl_as_any!(RecordingBackend);
+
+impl std::fmt::Debug for RecordingBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RecordingBackend")
+    }
+}
+
+impl RecordingBackend {
+    fn note(&self, clip: Clip) {
+        self.clipboard.0.lock().unwrap().calls.push((self.n, clip));
+    }
+}
+
+fn names(files: &[FileDescriptor]) -> Vec<String> {
+    files.iter().map(|f| f.name.clone()).collect()
+}
+
+impl CliprdrBackend for RecordingBackend {
+    fn temporary_directory(&self) -> &str {
+        ".cliprdr"
+    }
+    fn client_capabilities(&self) -> ClipboardGeneralCapabilityFlags {
+        ClipboardGeneralCapabilityFlags::empty()
+    }
+    fn on_ready(&mut self) {
+        self.note(Clip::Ready);
+    }
+    fn on_request_format_list(&mut self) {}
+    fn on_process_negotiated_capabilities(&mut self, capabilities: ClipboardGeneralCapabilityFlags) {
+        self.note(Clip::Capabilities(capabilities.bits()));
+    }
+    fn on_remote_copy(&mut self, available_formats: &[ClipboardFormat]) {
+        self.note(Clip::RemoteCopy(available_formats.iter().map(|f| f.id.0).collect()));
+    }
+    fn on_format_data_request(&mut self, request: FormatDataRequest) {
+        self.note(Clip::DataRequest(request.format.0));
+    }
+    fn on_format_data_response(&mut self, response: FormatDataResponse<'_>) {
+        self.note(Clip::DataResponse((!response.is_error()).then(|| response.data().to_vec())));
+    }
+    fn on_file_contents_request(&mut self, request: FileContentsRequest) {
+        self.note(Clip::FileRequest { stream: request.stream_id, index: request.index });
+    }
+    fn on_file_contents_response(&mut self, response: FileContentsResponse<'_>) {
+        self.note(Clip::FileResponse { stream: response.stream_id(), data: (!response.is_error()).then(|| response.data().to_vec()) });
+    }
+    fn on_lock(&mut self, data_id: LockDataId) {
+        self.note(Clip::Lock(data_id.0));
+    }
+    fn on_unlock(&mut self, data_id: LockDataId) {
+        self.note(Clip::Unlock(data_id.0));
+    }
+    fn on_remote_file_list(&mut self, files: &[FileDescriptor], _clip_data_id: Option<u32>) {
+        self.note(Clip::RemoteFiles(names(files)));
+    }
+}
+
+/// What reached the client through a share's proxy.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ToClient {
+    Offer(Vec<u32>),
+    Data(Option<Vec<u8>>),
+    Paste(u32),
+    FileRequest { stream: u32, index: i32 },
+    FileResponse { stream: u32, data: Option<Vec<u8>> },
+    OfferFiles(Vec<String>),
+}
+
+/// The client's end of a share, as the connection's proxy: records what reaches it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ClientEnd(Arc<Mutex<Vec<ToClient>>>);
+
+impl ClientEnd {
+    pub(crate) fn got(&self) -> Vec<ToClient> {
+        self.0.lock().unwrap().clone()
+    }
+
+    pub(crate) fn has(&self, what: &ToClient) -> bool {
+        self.got().contains(what)
+    }
+}
+
+impl ClipboardMessageProxy for ClientEnd {
+    fn send_clipboard_message(&self, message: ClipboardMessage) {
+        let got = match message {
+            ClipboardMessage::SendInitiateCopy(formats) => ToClient::Offer(formats.iter().map(|f| f.id.0).collect()),
+            ClipboardMessage::SendFormatData(r) => ToClient::Data((!r.is_error()).then(|| r.data().to_vec())),
+            ClipboardMessage::SendInitiatePaste(format) => ToClient::Paste(format.0),
+            ClipboardMessage::SendFileContentsRequest(r) => ToClient::FileRequest { stream: r.stream_id, index: r.index },
+            ClipboardMessage::SendFileContentsResponse(r) => ToClient::FileResponse { stream: r.stream_id(), data: (!r.is_error()).then(|| r.data().to_vec()) },
+            ClipboardMessage::SendInitiateFileCopy(files) => ToClient::OfferFiles(names(&files)),
+            ClipboardMessage::Error(_) => return,
+        };
+        self.0.lock().unwrap().push(got);
+    }
+}
+
+/// The user's sound as the agent's fake: each open plays a packet of `level` every 10 ms, until
+/// the test makes it fail.
+#[derive(Clone, Default)]
+pub(crate) struct FakeUserSound {
+    pub(crate) opened: Arc<AtomicU64>,
+    pub(crate) live: Arc<AtomicU64>,
+    pub(crate) refuse: Arc<AtomicBool>,
+}
+
+pub(crate) fn sound_format() -> LoopbackFormat {
+    LoopbackFormat { sample_rate: 48_000, channels: 2, sample: SampleType::F32, channel_mask: 3 }
+}
+
+/// The sample the fake plays.
+pub(crate) const LEVEL: f32 = 0.25;
+
+struct FakeUserSoundSource {
+    live: Arc<AtomicU64>,
+    next_due: Instant,
+}
+
+impl Drop for FakeUserSoundSource {
+    fn drop(&mut self) {
+        self.live.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl SoundSource for FakeUserSoundSource {
+    fn format(&self) -> LoopbackFormat {
+        sound_format()
+    }
+
+    fn next(&mut self, timeout: Duration) -> Result<LoopbackEvent, SoundError> {
+        let now = Instant::now();
+        if self.next_due > now + timeout {
+            std::thread::sleep(timeout);
+            return Ok(LoopbackEvent::Nothing);
+        }
+        std::thread::sleep(self.next_due.saturating_duration_since(now));
+        self.next_due += Duration::from_millis(10);
+        let data = LEVEL.to_le_bytes().repeat(480 * 2);
+        Ok(LoopbackEvent::Audio(Packet { data, silent: false, discontinuity: false, age: Some(Duration::from_millis(10)) }))
+    }
+}
+
+impl SoundAccess for FakeUserSound {
+    fn open(&self) -> Result<Box<dyn SoundSource>, SoundError> {
+        self.opened.fetch_add(1, Ordering::SeqCst);
+        if self.refuse.load(Ordering::SeqCst) {
+            return Err(SoundError::NoDevice);
+        }
+        self.live.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(FakeUserSoundSource { live: self.live.clone(), next_due: Instant::now() }))
+    }
+}
+
+/// A user agent on a thread, over an in-memory pipe, linked to `link` as `user`'s.
+pub(crate) fn linked_user_agent(
+    link: &UserAgentLink,
+    clipboard: &FakeUserClipboard,
+    sound: &FakeUserSound,
+    user: Sid,
+) -> (JoinHandle<Result<(), LinkError>>, memory::Cut) {
+    let (service, agent, cut) = memory::duplex();
+    let server = UserAgentServer::new(Arc::new(clipboard.clone()), Arc::new(sound.clone()));
+    let served = std::thread::spawn(move || server.serve(agent));
+    link.attach(service, user).unwrap();
+    (served, cut)
+}
+
+const TEXT: ClipboardFormatId = ClipboardFormatId::CF_UNICODETEXT;
+const IMAGE: ClipboardFormatId = ClipboardFormatId::CF_DIB;
+const FILE_LIST: ClipboardFormatId = ClipboardFormatId(0xC0F0);
+const WAIT: Duration = Duration::from_secs(5);
+
+fn utf16z(text: &str) -> Vec<u8> {
+    text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect()
+}
+
+/// A tiny 2 x 2 32-bit DIB, as an image copy carries.
+fn dib(seed: u8) -> Vec<u8> {
+    let mut data = Vec::new();
+    for v in [40u32, 2, 2] {
+        data.extend_from_slice(&v.to_le_bytes());
+    }
+    data.extend_from_slice(&1u16.to_le_bytes());
+    data.extend_from_slice(&32u16.to_le_bytes());
+    data.extend_from_slice(&[0; 24]);
+    data.extend((0..16).map(|i| seed.wrapping_add(i)));
+    data
+}
+
+fn file_request(stream: u32, index: i32, flags: FileContentsFlags, size: u32) -> FileContentsRequest {
+    FileContentsRequest { stream_id: stream, index, flags, position: 0, requested_size: size, data_id: Some(1) }
+}
+
+#[test]
+fn text_images_and_files_are_copied_both_ways_through_the_user_agent() {
+    let link = UserAgentLink::new();
+    let (clipboard, sound) = (FakeUserClipboard::default(), FakeUserSound::default());
+    let (served, _cut) = linked_user_agent(&link, &clipboard, &sound, user_sid(1));
+    assert!(link.is_linked());
+
+    // The client's connection: its share starts on the agent, and its channel comes up.
+    let client = ClientEnd::default();
+    let share = link.clipboard().share(Box::new(client.clone())).unwrap();
+    let mut backend = share.backend();
+    assert_eq!(backend.client_capabilities(), CLIPBOARD_CAPABILITIES, "what the user's machine clipboard announces");
+    let negotiated = ClipboardGeneralCapabilityFlags::USE_LONG_FORMAT_NAMES | CLIPBOARD_CAPABILITIES;
+    backend.on_process_negotiated_capabilities(negotiated);
+    backend.on_ready();
+    wait_until("the agent's share is told the channel's state", WAIT, || {
+        clipboard.started() == 1 && clipboard.calls(0) == [Clip::Capabilities(negotiated.bits()), Clip::Ready]
+    });
+
+    // From the client to the user: text, then an image.
+    backend.on_remote_copy(&[ClipboardFormat::new(TEXT), ClipboardFormat::new(IMAGE)]);
+    wait_until("the client's offer reaches the user", WAIT, || clipboard.told(0, &Clip::RemoteCopy(vec![TEXT.0, IMAGE.0])));
+    for (format, data) in [(TEXT, utf16z("Grüße from the client")), (IMAGE, dib(7))] {
+        clipboard.send(0, ClipboardMessage::SendInitiatePaste(format));
+        wait_until("the user's paste reaches the client", WAIT, || client.has(&ToClient::Paste(format.0)));
+        backend.on_format_data_response(FormatDataResponse::new_data(data.clone()));
+        wait_until("the client's data reaches the user", WAIT, || clipboard.told(0, &Clip::DataResponse(Some(data.clone()))));
+    }
+
+    // From the user to the client.
+    clipboard.send(0, ClipboardMessage::SendInitiateCopy(vec![ClipboardFormat::new(IMAGE), ClipboardFormat::new(TEXT)]));
+    wait_until("the user's offer reaches the client", WAIT, || client.has(&ToClient::Offer(vec![IMAGE.0, TEXT.0])));
+    for (format, data) in [(IMAGE, dib(99)), (TEXT, utf16z("and back from the user"))] {
+        backend.on_format_data_request(FormatDataRequest { format });
+        wait_until("the client's paste reaches the user", WAIT, || clipboard.told(0, &Clip::DataRequest(format.0)));
+        clipboard.send(0, ClipboardMessage::SendFormatData(FormatDataResponse::new_data(data.clone())));
+        wait_until("the user's data reaches the client", WAIT, || client.has(&ToClient::Data(Some(data.clone()))));
+    }
+
+    // Files from the user to the client: the list, a lock, the size and the contents of a file.
+    let files = vec![FileDescriptor::new("report.txt").with_file_size(5), FileDescriptor::new("b.bin").with_relative_path("folder")];
+    clipboard.send(0, ClipboardMessage::SendInitiateFileCopy(files.clone()));
+    wait_until("the user's files are offered to the client", WAIT, || client.has(&ToClient::OfferFiles(names(&files))));
+    backend.on_lock(LockDataId(1));
+    backend.on_file_contents_request(file_request(4, 0, FileContentsFlags::SIZE, 8));
+    wait_until("the client's file request reaches the user", WAIT, || {
+        clipboard.told(0, &Clip::Lock(1)) && clipboard.told(0, &Clip::FileRequest { stream: 4, index: 0 })
+    });
+    clipboard.send(0, ClipboardMessage::SendFileContentsResponse(FileContentsResponse::new_size_response(4, 5)));
+    wait_until("the size reaches the client", WAIT, || client.has(&ToClient::FileResponse { stream: 4, data: Some(5u64.to_le_bytes().to_vec()) }));
+    backend.on_file_contents_request(file_request(5, 0, FileContentsFlags::RANGE, 5));
+    wait_until("the client's range request reaches the user", WAIT, || clipboard.told(0, &Clip::FileRequest { stream: 5, index: 0 }));
+    clipboard.send(0, ClipboardMessage::SendFileContentsResponse(FileContentsResponse::new_data_response(5, b"hello".to_vec())));
+    wait_until("the contents reach the client", WAIT, || client.has(&ToClient::FileResponse { stream: 5, data: Some(b"hello".to_vec()) }));
+    backend.on_unlock(LockDataId(1));
+    wait_until("the unlock reaches the user", WAIT, || clipboard.told(0, &Clip::Unlock(1)));
+
+    // Files from the client to the user: the client offers its file list, the user pastes it and
+    // reads a file.
+    let files = vec![FileDescriptor::new("photo.jpg").with_file_size(3)];
+    backend.on_remote_copy(&[ClipboardFormat::new(FILE_LIST).with_name(ClipboardFormatName::FILE_LIST)]);
+    wait_until("the client's file offer reaches the user", WAIT, || clipboard.told(0, &Clip::RemoteCopy(vec![FILE_LIST.0])));
+    clipboard.send(0, ClipboardMessage::SendInitiatePaste(FILE_LIST));
+    wait_until("the user's paste of the file list reaches the client", WAIT, || client.has(&ToClient::Paste(FILE_LIST.0)));
+    backend.on_remote_file_list(&files, Some(3));
+    wait_until("the client's file list reaches the user", WAIT, || clipboard.told(0, &Clip::RemoteFiles(names(&files))));
+    clipboard.send(0, ClipboardMessage::SendFileContentsRequest(file_request(9, 0, FileContentsFlags::RANGE, 3)));
+    wait_until("the user's file request reaches the client", WAIT, || client.has(&ToClient::FileRequest { stream: 9, index: 0 }));
+    backend.on_file_contents_response(FileContentsResponse::new_data_response(9, vec![0xFF, 0xD8, 0xFF]));
+    wait_until("the file's contents reach the user", WAIT, || clipboard.told(0, &Clip::FileResponse { stream: 9, data: Some(vec![0xFF, 0xD8, 0xFF]) }));
+
+    // The connection ends: its share stops on the agent; the agent ends with the goodbye.
+    drop(backend);
+    drop(share);
+    wait_until("the share stops on the agent", WAIT, || clipboard.stopped() == 1);
+    assert!(link.detach());
+    assert!(matches!(served.join().unwrap(), Ok(())), "the agent's loop ended with the goodbye");
+}
+
+#[test]
+fn a_user_agent_of_another_version_is_refused() {
+    let link = UserAgentLink::new();
+    let (service, agent, _cut) = memory::duplex();
+    let server = UserAgentServer::new(Arc::new(FakeUserClipboard::default()), Arc::new(FakeUserSound::default())).with_version(protocol::VERSION + 1);
+    let served = std::thread::spawn(move || server.serve(agent));
+    let error = link.attach(service, user_sid(1)).unwrap_err();
+    assert!(matches!(error, LinkError::Version { theirs, .. } if theirs == protocol::VERSION + 1), "{error}");
+    assert!(!link.is_linked());
+    assert!(matches!(served.join().unwrap(), Err(LinkError::Version { .. } | LinkError::Closed)));
+}

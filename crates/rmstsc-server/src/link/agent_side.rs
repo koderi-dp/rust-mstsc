@@ -494,6 +494,8 @@ impl Worker {
                 self.close();
                 Answer::Done
             }
+            // The user agent's; a screen agent has no sound.
+            Request::SoundOpen { .. } | Request::SoundClose { .. } => Answer::SoundFailed(rmstsc_platform::sound::SoundError::Unsupported),
         }
     }
 

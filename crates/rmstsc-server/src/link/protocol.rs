@@ -20,10 +20,22 @@
 //!   whenever the agent's threads follow it there (plan 6 task 7): the user's, the secure one, or
 //!   another. Only an agent that follows the input desktop sends it.
 //!
-//! Kinds 60 to 79 are kept for the clipboard and the sound (plan 6 task 8).
+//! The user agent's link (plan 6 task 8) adds the clipboard and the sound, kinds 60 to 99:
 //!
-//! Nothing here is logged beyond kinds and sizes: input carries key strokes. [`Message`]'s debug
-//! form says only its kind and number.
+//! - [`Message::ClipToAgent`] (service to user agent, never answered): a share of the user's
+//!   clipboard starts or stops, or a call the session's clipboard channel made on the share's
+//!   backend. [`Message::ClipToService`] (user agent to service, never answered): what the share's
+//!   clipboard has for the client. Both carry the share's number, chosen by the service.
+//! - [`Request::SoundOpen`] and [`Request::SoundClose`] (answered like the screen's requests)
+//!   start and stop a capture of what the session plays, numbered by the service;
+//!   [`Message::Sound`] (user agent to service, never answered) carries what it gives.
+//!
+//! Clipboard data, file contents, file lists and format lists have limits of their own
+//! ([`MAX_CLIP_DATA`], [`MAX_FILE_LIST_BYTES`], [`MAX_FORMATS`] and the name limits); a sender
+//! checks what it is about to send with [`fits`] and sends a failure (or nothing) in its place.
+//!
+//! Nothing here is logged beyond kinds and sizes: input carries key strokes, the clipboard its
+//! contents and file names. [`Message`]'s debug form says only its kind and number.
 
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -38,6 +50,12 @@ use rmstsc_platform::inject::{Button, Input, LockKey, ScreenMap};
 use rmstsc_platform::power::DisplayState;
 use rmstsc_platform::session::desktop::InputDesktop;
 
+use ironrdp_cliprdr::pdu::{
+    ClipboardFileAttributes, ClipboardFormat, ClipboardFormatId, ClipboardFormatName, FileContentsFlags, FileContentsRequest,
+    FileContentsResponse, FileDescriptor, FormatDataResponse,
+};
+use rmstsc_platform::sound::{LoopbackFormat, Packet, SampleType, SoundError};
+
 use crate::h264::{EncoderDescription, EncoderPreference, Encoded};
 use crate::refine::Quality;
 use crate::screen::SourceEvent;
@@ -45,7 +63,7 @@ use crate::screen::SourceEvent;
 /// The first bytes of every hello: this is the agent link, not some other protocol on the pipe.
 pub const MAGIC: [u8; 4] = *b"RMSL";
 /// The protocol's version. Both ends must speak the same.
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
 
 /// The header: the body's length (`u32`) and the kind (`u8`).
 pub const HEADER: usize = 5;
@@ -60,6 +78,23 @@ pub const MAX_COPY_BYTES: usize = 7680 * 4320 * 4 + 64 * 1024;
 pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 /// The largest frame description (rectangles and a pointer shape).
 pub const MAX_EVENT_BYTES: usize = 4 * 1024 * 1024;
+/// The largest clipboard data (one format's data, one piece of a file).
+pub const MAX_CLIP_DATA: usize = 64 * 1024 * 1024;
+/// The most formats in one offer (what IronRDP's channel delivers at most).
+pub const MAX_FORMATS: usize = 1024;
+/// The longest format name, in bytes (IronRDP's channel stops at 1024 UTF-16 units).
+pub const MAX_FORMAT_NAME: usize = 4096;
+/// The most files in one file list (IronRDP's own limit).
+pub const MAX_FILES: usize = 100_000;
+/// The longest file name or relative path in a file list, in bytes (the wire has 260 UTF-16 units
+/// for both together).
+pub const MAX_FILE_NAME: usize = 1024;
+/// The largest file list message.
+pub const MAX_FILE_LIST_BYTES: usize = 32 * 1024 * 1024;
+/// The most clipboard locks in one message.
+pub const MAX_LOCKS: usize = 1024;
+/// The largest sound packet.
+pub const MAX_SOUND_PACKET: usize = 1024 * 1024;
 
 /// The kinds of message, by number.
 pub mod kind {
@@ -103,7 +138,41 @@ pub mod kind {
     // Events, agent to service, never answered.
     pub const DESKTOP: u8 = 45;
 
-    // 60..=79: kept for the clipboard and the sound (plan 6 task 8).
+    // The clipboard, service to user agent, never answered.
+    pub const CLIP_START: u8 = 60;
+    pub const CLIP_STOP: u8 = 61;
+    pub const CLIP_READY: u8 = 62;
+    pub const CLIP_REQUEST_FORMAT_LIST: u8 = 63;
+    pub const CLIP_FORMAT_LIST_RESPONSE: u8 = 64;
+    pub const CLIP_CAPABILITIES: u8 = 65;
+    pub const CLIP_REMOTE_COPY: u8 = 66;
+    pub const CLIP_DATA_REQUEST: u8 = 67;
+    pub const CLIP_DATA_RESPONSE: u8 = 68;
+    pub const CLIP_FILE_REQUEST: u8 = 69;
+    pub const CLIP_FILE_RESPONSE: u8 = 70;
+    pub const CLIP_LOCK: u8 = 71;
+    pub const CLIP_UNLOCK: u8 = 72;
+    pub const CLIP_REMOTE_FILES: u8 = 73;
+    pub const CLIP_LOCKS_CLEARED: u8 = 74;
+    pub const CLIP_LOCKS_EXPIRED: u8 = 75;
+
+    // The clipboard, user agent to service, never answered.
+    pub const CLIP_OFFER: u8 = 80;
+    pub const CLIP_DATA: u8 = 81;
+    pub const CLIP_PASTE: u8 = 82;
+    pub const CLIP_FILE_REQUEST_TO_CLIENT: u8 = 83;
+    pub const CLIP_FILE_RESPONSE_TO_CLIENT: u8 = 84;
+    pub const CLIP_OFFER_FILES: u8 = 85;
+    pub const CLIP_FAILED: u8 = 86;
+
+    // The sound: requests (service to user agent), answers, and events (user agent to service).
+    pub const SOUND_OPEN: u8 = 90;
+    pub const SOUND_CLOSE: u8 = 91;
+    pub const SOUND_OPENED: u8 = 92;
+    pub const SOUND_FAILED: u8 = 93;
+    pub const SOUND_PACKET: u8 = 94;
+    pub const SOUND_DEVICE_CHANGED: u8 = 95;
+    pub const SOUND_ENDED: u8 = 96;
 }
 
 /// The longest body a message of `kind` may have; `None` for a kind that does not exist.
@@ -130,6 +199,21 @@ pub fn limit(kind: u8) -> Option<usize> {
         INPUT => 16,
         SCREEN_MAP => 32,
         DESKTOP => 1 + 4 + MAX_TEXT,
+        CLIP_START | CLIP_STOP | CLIP_READY | CLIP_REQUEST_FORMAT_LIST | CLIP_FAILED => ID,
+        CLIP_FORMAT_LIST_RESPONSE => ID + 1,
+        CLIP_CAPABILITIES | CLIP_DATA_REQUEST | CLIP_PASTE | CLIP_LOCK | CLIP_UNLOCK => ID + 4,
+        CLIP_REMOTE_COPY | CLIP_OFFER => ID + 4 + MAX_FORMATS * (4 + 1 + 4 + MAX_FORMAT_NAME),
+        CLIP_DATA_RESPONSE | CLIP_DATA => ID + 1 + 4 + MAX_CLIP_DATA,
+        CLIP_FILE_REQUEST | CLIP_FILE_REQUEST_TO_CLIENT => ID + 4 + 4 + 4 + 8 + 4 + 1 + 4,
+        CLIP_FILE_RESPONSE | CLIP_FILE_RESPONSE_TO_CLIENT => ID + 1 + 4 + 4 + MAX_CLIP_DATA,
+        CLIP_REMOTE_FILES | CLIP_OFFER_FILES => MAX_FILE_LIST_BYTES,
+        CLIP_LOCKS_CLEARED | CLIP_LOCKS_EXPIRED => ID + 4 + 4 * MAX_LOCKS,
+        SOUND_OPEN | SOUND_CLOSE => ID + 4,
+        SOUND_OPENED => ID + 4 + 2 + 1 + 4,
+        SOUND_FAILED => ID + 1 + 4,
+        SOUND_PACKET => ID + 1 + 1 + 8 + 4 + MAX_SOUND_PACKET,
+        SOUND_DEVICE_CHANGED => ID,
+        SOUND_ENDED => ID + 1 + 4,
         _ => return None,
     })
 }
@@ -163,6 +247,10 @@ pub enum Request {
     LetDisplaySleep,
     /// Close the capture and the encoder (the session ended).
     Close,
+    /// Start capturing what the session plays (user agent); what it gives carries `stream`.
+    SoundOpen { stream: u32 },
+    /// Stop the capture `stream` (user agent).
+    SoundClose { stream: u32 },
 }
 
 /// An answer from the agent to one request.
@@ -181,6 +269,10 @@ pub enum Answer {
     CaptureFailed(CaptureError),
     EncodeFailed(String),
     IoFailed { kind: io::ErrorKind, message: String },
+    /// A sound capture is open, in this format.
+    SoundOpened(LoopbackFormat),
+    /// A sound capture could not be opened.
+    SoundFailed(SoundError),
 }
 
 /// One-way input from the service to the agent.
@@ -192,6 +284,58 @@ pub enum InputEvent {
     ScreenMap(ScreenMap),
 }
 
+/// A call the session's clipboard channel made on a share's backend, or the share's start and
+/// stop: the service to the user agent.
+pub enum ClipCall {
+    /// Start sharing the user's clipboard under this number.
+    Start,
+    /// Stop sharing it.
+    Stop,
+    Ready,
+    RequestFormatList,
+    FormatListResponse(bool),
+    /// The negotiated capabilities' flags.
+    Capabilities(u32),
+    /// The client's offer.
+    RemoteCopy(Vec<ClipboardFormat>),
+    /// The client asks for data in this format.
+    FormatDataRequest(u32),
+    FormatDataResponse(FormatDataResponse<'static>),
+    FileContentsRequest(FileContentsRequest),
+    FileContentsResponse(FileContentsResponse<'static>),
+    Lock(u32),
+    Unlock(u32),
+    RemoteFileList { files: Vec<FileDescriptor>, clip_data_id: Option<u32> },
+    LocksCleared(Vec<u32>),
+    LocksExpired(Vec<u32>),
+}
+
+/// What a share's clipboard has for the client: the user agent to the service (the messages of
+/// IronRDP's `ClipboardMessage`).
+pub enum ClipNotice {
+    /// The user's clipboard offers these formats.
+    InitiateCopy(Vec<ClipboardFormat>),
+    /// Data the client asked for.
+    FormatData(FormatDataResponse<'static>),
+    /// The user's clipboard asks for the client's data in this format.
+    InitiatePaste(u32),
+    FileContentsRequest(FileContentsRequest),
+    FileContentsResponse(FileContentsResponse<'static>),
+    /// The user's clipboard offers these files.
+    InitiateFileCopy(Vec<FileDescriptor>),
+    /// The user's clipboard failed (why stays in the agent's own log).
+    Failed,
+}
+
+/// What a sound capture gives: the user agent to the service.
+pub enum SoundNotice {
+    Packet(Packet),
+    /// The default output device changed; the capture ended (open another to follow it).
+    DeviceChanged,
+    /// The capture ended with this error.
+    Ended(SoundError),
+}
+
 /// A message on the link.
 pub enum Message {
     Hello { version: u16 },
@@ -201,6 +345,12 @@ pub enum Message {
     Input(InputEvent),
     /// The desktop that takes the input, after the agent's threads followed it there.
     Desktop(InputDesktop),
+    /// The clipboard: a call on share `share` (service to user agent).
+    ClipToAgent { share: u32, call: ClipCall },
+    /// The clipboard: what share `share` has for the client (user agent to service).
+    ClipToService { share: u32, notice: ClipNotice },
+    /// The sound: what capture `stream` gives (user agent to service).
+    Sound { stream: u32, notice: SoundNotice },
 }
 
 impl Request {
@@ -221,6 +371,8 @@ impl Request {
             Self::KeepDisplayOn => kind::KEEP_DISPLAY_ON,
             Self::LetDisplaySleep => kind::LET_DISPLAY_SLEEP,
             Self::Close => kind::CLOSE,
+            Self::SoundOpen { .. } => kind::SOUND_OPEN,
+            Self::SoundClose { .. } => kind::SOUND_CLOSE,
         }
     }
 }
@@ -240,6 +392,8 @@ impl Answer {
             Self::CaptureFailed(_) => kind::CAPTURE_FAILED,
             Self::EncodeFailed(_) => kind::ENCODE_FAILED,
             Self::IoFailed { .. } => kind::IO_FAILED,
+            Self::SoundOpened(_) => kind::SOUND_OPENED,
+            Self::SoundFailed(_) => kind::SOUND_FAILED,
         }
     }
 }
@@ -256,6 +410,52 @@ impl Message {
             Self::Input(InputEvent::ReleaseAll) => kind::RELEASE_ALL,
             Self::Input(InputEvent::ScreenMap(_)) => kind::SCREEN_MAP,
             Self::Desktop(_) => kind::DESKTOP,
+            Self::ClipToAgent { call, .. } => call.kind(),
+            Self::ClipToService { notice, .. } => notice.kind(),
+            Self::Sound { notice, .. } => match notice {
+                SoundNotice::Packet(_) => kind::SOUND_PACKET,
+                SoundNotice::DeviceChanged => kind::SOUND_DEVICE_CHANGED,
+                SoundNotice::Ended(_) => kind::SOUND_ENDED,
+            },
+        }
+    }
+}
+
+impl ClipCall {
+    /// The call's kind number.
+    pub fn kind(&self) -> u8 {
+        match self {
+            Self::Start => kind::CLIP_START,
+            Self::Stop => kind::CLIP_STOP,
+            Self::Ready => kind::CLIP_READY,
+            Self::RequestFormatList => kind::CLIP_REQUEST_FORMAT_LIST,
+            Self::FormatListResponse(_) => kind::CLIP_FORMAT_LIST_RESPONSE,
+            Self::Capabilities(_) => kind::CLIP_CAPABILITIES,
+            Self::RemoteCopy(_) => kind::CLIP_REMOTE_COPY,
+            Self::FormatDataRequest(_) => kind::CLIP_DATA_REQUEST,
+            Self::FormatDataResponse(_) => kind::CLIP_DATA_RESPONSE,
+            Self::FileContentsRequest(_) => kind::CLIP_FILE_REQUEST,
+            Self::FileContentsResponse(_) => kind::CLIP_FILE_RESPONSE,
+            Self::Lock(_) => kind::CLIP_LOCK,
+            Self::Unlock(_) => kind::CLIP_UNLOCK,
+            Self::RemoteFileList { .. } => kind::CLIP_REMOTE_FILES,
+            Self::LocksCleared(_) => kind::CLIP_LOCKS_CLEARED,
+            Self::LocksExpired(_) => kind::CLIP_LOCKS_EXPIRED,
+        }
+    }
+}
+
+impl ClipNotice {
+    /// The notice's kind number.
+    pub fn kind(&self) -> u8 {
+        match self {
+            Self::InitiateCopy(_) => kind::CLIP_OFFER,
+            Self::FormatData(_) => kind::CLIP_DATA,
+            Self::InitiatePaste(_) => kind::CLIP_PASTE,
+            Self::FileContentsRequest(_) => kind::CLIP_FILE_REQUEST_TO_CLIENT,
+            Self::FileContentsResponse(_) => kind::CLIP_FILE_RESPONSE_TO_CLIENT,
+            Self::InitiateFileCopy(_) => kind::CLIP_OFFER_FILES,
+            Self::Failed => kind::CLIP_FAILED,
         }
     }
 }
@@ -265,6 +465,8 @@ impl fmt::Debug for Message {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Request { id, .. } | Self::Answer { id, .. } => write!(f, "Message(kind {}, number {id})", self.kind()),
+            Self::ClipToAgent { share, .. } | Self::ClipToService { share, .. } => write!(f, "Message(kind {}, share {share})", self.kind()),
+            Self::Sound { stream, .. } => write!(f, "Message(kind {}, stream {stream})", self.kind()),
             _ => write!(f, "Message(kind {})", self.kind()),
         }
     }
@@ -466,6 +668,99 @@ impl Out {
             }
         }
     }
+    fn formats(&mut self, formats: &[ClipboardFormat]) {
+        self.len(formats.len());
+        for f in formats {
+            self.u32(f.id.0);
+            match &f.name {
+                None => self.u8(0),
+                Some(name) => {
+                    self.u8(1);
+                    self.bytes(name.value().as_bytes());
+                }
+            }
+        }
+    }
+    fn opt_u32(&mut self, v: Option<u32>) {
+        match v {
+            None => self.u8(0),
+            Some(v) => {
+                self.u8(1);
+                self.u32(v);
+            }
+        }
+    }
+    fn opt_u64(&mut self, v: Option<u64>) {
+        match v {
+            None => self.u8(0),
+            Some(v) => {
+                self.u8(1);
+                self.u64(v);
+            }
+        }
+    }
+    fn files(&mut self, files: &[FileDescriptor]) {
+        self.len(files.len());
+        for f in files {
+            self.opt_u32(f.attributes.map(|a| a.bits()));
+            self.opt_u64(f.last_write_time);
+            self.opt_u64(f.file_size);
+            self.bytes(f.name.as_bytes());
+            match &f.relative_path {
+                None => self.u8(0),
+                Some(path) => {
+                    self.u8(1);
+                    self.bytes(path.as_bytes());
+                }
+            }
+        }
+    }
+    fn file_request(&mut self, r: &FileContentsRequest) {
+        self.u32(r.stream_id);
+        self.i32(r.index);
+        self.u32(r.flags.bits());
+        self.u64(r.position);
+        self.u32(r.requested_size);
+        self.opt_u32(r.data_id);
+    }
+    fn data_response(&mut self, r: &FormatDataResponse<'_>) {
+        self.bool(r.is_error());
+        self.bytes(r.data());
+    }
+    fn file_response(&mut self, r: &FileContentsResponse<'_>) {
+        self.bool(r.is_error());
+        self.u32(r.stream_id());
+        self.bytes(r.data());
+    }
+    fn locks(&mut self, locks: &[u32]) {
+        self.len(locks.len());
+        for l in locks {
+            self.u32(*l);
+        }
+    }
+    fn sound_error(&mut self, e: &SoundError) {
+        match e {
+            SoundError::NoDevice => self.u8(0),
+            SoundError::Lost => self.u8(1),
+            SoundError::UnsupportedFormat => self.u8(2),
+            SoundError::Unsupported => self.u8(3),
+            SoundError::Os { code, .. } => {
+                self.u8(4);
+                self.i32(*code);
+            }
+        }
+    }
+    fn sound_format(&mut self, f: &LoopbackFormat) {
+        self.u32(f.sample_rate);
+        self.u16(f.channels);
+        self.u8(match f.sample {
+            SampleType::F32 => 0,
+            SampleType::I16 => 1,
+            SampleType::I24 => 2,
+            SampleType::I32 => 3,
+        });
+        self.u32(f.channel_mask);
+    }
     fn input(&mut self, input: &Input) {
         match *input {
             Input::Key { scancode, extended, down } => {
@@ -590,6 +885,7 @@ pub fn encode(message: &Message) -> Vec<u8> {
                         out.rect(r);
                     }
                 }
+                Request::SoundOpen { stream } | Request::SoundClose { stream } => out.u32(*stream),
                 Request::PrimaryOutput
                 | Request::Open
                 | Request::KeyFrame
@@ -657,6 +953,8 @@ pub fn encode(message: &Message) -> Vec<u8> {
                     out.u8(io_kind_code(*kind));
                     out.text(message);
                 }
+                Answer::SoundOpened(format) => out.sound_format(format),
+                Answer::SoundFailed(error) => out.sound_error(error),
             }
         }
         Message::Input(InputEvent::Input(input)) => out.input(input),
@@ -668,6 +966,48 @@ pub fn encode(message: &Message) -> Vec<u8> {
                 out.text(name);
             }
         },
+        Message::ClipToAgent { share, call } => {
+            out.u32(*share);
+            match call {
+                ClipCall::Start | ClipCall::Stop | ClipCall::Ready | ClipCall::RequestFormatList => {}
+                ClipCall::FormatListResponse(ok) => out.bool(*ok),
+                ClipCall::Capabilities(flags) => out.u32(*flags),
+                ClipCall::RemoteCopy(formats) => out.formats(formats),
+                ClipCall::FormatDataRequest(value) | ClipCall::Lock(value) | ClipCall::Unlock(value) => out.u32(*value),
+                ClipCall::FormatDataResponse(r) => out.data_response(r),
+                ClipCall::FileContentsRequest(r) => out.file_request(r),
+                ClipCall::FileContentsResponse(r) => out.file_response(r),
+                ClipCall::RemoteFileList { files, clip_data_id } => {
+                    out.opt_u32(*clip_data_id);
+                    out.files(files);
+                }
+                ClipCall::LocksCleared(locks) | ClipCall::LocksExpired(locks) => out.locks(locks),
+            }
+        }
+        Message::ClipToService { share, notice } => {
+            out.u32(*share);
+            match notice {
+                ClipNotice::InitiateCopy(formats) => out.formats(formats),
+                ClipNotice::FormatData(r) => out.data_response(r),
+                ClipNotice::InitiatePaste(format) => out.u32(*format),
+                ClipNotice::FileContentsRequest(r) => out.file_request(r),
+                ClipNotice::FileContentsResponse(r) => out.file_response(r),
+                ClipNotice::InitiateFileCopy(files) => out.files(files),
+                ClipNotice::Failed => {}
+            }
+        }
+        Message::Sound { stream, notice } => {
+            out.u32(*stream);
+            match notice {
+                SoundNotice::Packet(p) => {
+                    out.u8(u8::from(p.silent) | (u8::from(p.discontinuity) << 1));
+                    out.opt_u64(p.age.map(duration_micros));
+                    out.bytes(&p.data);
+                }
+                SoundNotice::DeviceChanged => {}
+                SoundNotice::Ended(error) => out.sound_error(error),
+            }
+        }
         Message::Input(InputEvent::ScreenMap(map)) => {
             out.i32(map.output.0);
             out.i32(map.output.1);
@@ -683,6 +1023,26 @@ pub fn encode(message: &Message) -> Vec<u8> {
     out.0[..4].copy_from_slice(&len.to_le_bytes());
     out.0[4] = message.kind();
     out.0
+}
+
+/// Whether an encoded message may go on the link: its body within its kind's limit and, for the
+/// lists whose items have limits of their own (formats, files, locks), decoding as the other end
+/// will. A sender sends a failure (or nothing) in place of a message that does not fit, so the
+/// other end never ends the link over it.
+pub fn fits(bytes: &[u8]) -> bool {
+    use self::kind::*;
+    if bytes.len() < HEADER {
+        return false;
+    }
+    let (kind, body) = (bytes[4], &bytes[HEADER..]);
+    match limit(kind) {
+        Some(max) if body.len() <= max => {}
+        _ => return false,
+    }
+    match kind {
+        CLIP_REMOTE_COPY | CLIP_OFFER | CLIP_REMOTE_FILES | CLIP_OFFER_FILES | CLIP_LOCKS_CLEARED | CLIP_LOCKS_EXPIRED => decode(kind, body).is_ok(),
+        _ => true,
+    }
 }
 
 /// Writes one message.
@@ -844,6 +1204,178 @@ impl<'a> In<'a> {
             _ => return Err(self.malformed("an unknown frame event")),
         })
     }
+    /// A byte string read as UTF-8 text of at most `max` bytes.
+    fn text_max(&mut self, max: usize) -> Decoded<String> {
+        let len = self.count(1)?;
+        if len > max {
+            return Err(self.malformed("a text too long"));
+        }
+        let bytes = self.take(len)?;
+        String::from_utf8(bytes.to_vec()).map_err(|_| self.malformed("a text that is not UTF-8"))
+    }
+    fn formats(&mut self) -> Decoded<Vec<ClipboardFormat>> {
+        let count = self.count(5)?;
+        if count > MAX_FORMATS {
+            return Err(self.malformed("too many formats"));
+        }
+        (0..count)
+            .map(|_| {
+                let format = ClipboardFormat::new(ClipboardFormatId(self.u32()?));
+                Ok(if self.present()? { format.with_name(ClipboardFormatName::new(self.text_max(MAX_FORMAT_NAME)?)) } else { format })
+            })
+            .collect()
+    }
+    fn opt_u32(&mut self) -> Decoded<Option<u32>> {
+        Ok(if self.present()? { Some(self.u32()?) } else { None })
+    }
+    fn opt_u64(&mut self) -> Decoded<Option<u64>> {
+        Ok(if self.present()? { Some(self.u64()?) } else { None })
+    }
+    fn files(&mut self) -> Decoded<Vec<FileDescriptor>> {
+        let count = self.count(3 + 4 + 1)?;
+        if count > MAX_FILES {
+            return Err(self.malformed("too many files"));
+        }
+        (0..count)
+            .map(|_| {
+                let attributes = self.opt_u32()?;
+                let last_write_time = self.opt_u64()?;
+                let file_size = self.opt_u64()?;
+                let mut file = FileDescriptor::new(self.text_max(MAX_FILE_NAME)?);
+                if let Some(a) = attributes {
+                    file = file.with_attributes(ClipboardFileAttributes::from_bits_retain(a));
+                }
+                if let Some(t) = last_write_time {
+                    file = file.with_last_write_time(t);
+                }
+                if let Some(s) = file_size {
+                    file = file.with_file_size(s);
+                }
+                if self.present()? {
+                    file = file.with_relative_path(self.text_max(MAX_FILE_NAME)?);
+                }
+                Ok(file)
+            })
+            .collect()
+    }
+    fn file_request(&mut self) -> Decoded<FileContentsRequest> {
+        Ok(FileContentsRequest {
+            stream_id: self.u32()?,
+            index: self.i32()?,
+            flags: FileContentsFlags::from_bits_retain(self.u32()?),
+            position: self.u64()?,
+            requested_size: self.u32()?,
+            data_id: self.opt_u32()?,
+        })
+    }
+    fn data_response(&mut self) -> Decoded<FormatDataResponse<'static>> {
+        let error = self.bool()?;
+        let data = self.bytes()?;
+        if data.len() > MAX_CLIP_DATA {
+            return Err(self.malformed("clipboard data too long"));
+        }
+        Ok(if error { FormatDataResponse::new_error() } else { FormatDataResponse::new_data(data) })
+    }
+    fn file_response(&mut self) -> Decoded<FileContentsResponse<'static>> {
+        let error = self.bool()?;
+        let stream = self.u32()?;
+        let data = self.bytes()?;
+        if data.len() > MAX_CLIP_DATA {
+            return Err(self.malformed("file contents too long"));
+        }
+        Ok(if error { FileContentsResponse::new_error(stream) } else { FileContentsResponse::new_data_response(stream, data) })
+    }
+    fn locks(&mut self) -> Decoded<Vec<u32>> {
+        let count = self.count(4)?;
+        if count > MAX_LOCKS {
+            return Err(self.malformed("too many locks"));
+        }
+        (0..count).map(|_| self.u32()).collect()
+    }
+    fn sound_error(&mut self) -> Decoded<SoundError> {
+        Ok(match self.u8()? {
+            0 => SoundError::NoDevice,
+            1 => SoundError::Lost,
+            2 => SoundError::UnsupportedFormat,
+            3 => SoundError::Unsupported,
+            4 => SoundError::Os { context: "the user agent's sound capture", code: self.i32()? },
+            _ => return Err(self.malformed("an unknown sound error")),
+        })
+    }
+    fn sound_format(&mut self) -> Decoded<LoopbackFormat> {
+        let sample_rate = self.u32()?;
+        let channels = self.u16()?;
+        let sample = match self.u8()? {
+            0 => SampleType::F32,
+            1 => SampleType::I16,
+            2 => SampleType::I24,
+            3 => SampleType::I32,
+            _ => return Err(self.malformed("an unknown sample type")),
+        };
+        let channel_mask = self.u32()?;
+        if channels == 0 || !(8_000..=384_000).contains(&sample_rate) {
+            return Err(self.malformed("a sound format out of range"));
+        }
+        Ok(LoopbackFormat { sample_rate, channels, sample, channel_mask })
+    }
+    fn clip_call(&mut self, kind: u8) -> Decoded<ClipCall> {
+        use self::kind::*;
+        Ok(match kind {
+            CLIP_START => ClipCall::Start,
+            CLIP_STOP => ClipCall::Stop,
+            CLIP_READY => ClipCall::Ready,
+            CLIP_REQUEST_FORMAT_LIST => ClipCall::RequestFormatList,
+            CLIP_FORMAT_LIST_RESPONSE => ClipCall::FormatListResponse(self.bool()?),
+            CLIP_CAPABILITIES => ClipCall::Capabilities(self.u32()?),
+            CLIP_REMOTE_COPY => ClipCall::RemoteCopy(self.formats()?),
+            CLIP_DATA_REQUEST => ClipCall::FormatDataRequest(self.u32()?),
+            CLIP_DATA_RESPONSE => ClipCall::FormatDataResponse(self.data_response()?),
+            CLIP_FILE_REQUEST => ClipCall::FileContentsRequest(self.file_request()?),
+            CLIP_FILE_RESPONSE => ClipCall::FileContentsResponse(self.file_response()?),
+            CLIP_LOCK => ClipCall::Lock(self.u32()?),
+            CLIP_UNLOCK => ClipCall::Unlock(self.u32()?),
+            CLIP_REMOTE_FILES => {
+                let clip_data_id = self.opt_u32()?;
+                ClipCall::RemoteFileList { files: self.files()?, clip_data_id }
+            }
+            CLIP_LOCKS_CLEARED => ClipCall::LocksCleared(self.locks()?),
+            CLIP_LOCKS_EXPIRED => ClipCall::LocksExpired(self.locks()?),
+            _ => return Err(LinkError::UnknownKind(kind)),
+        })
+    }
+    fn clip_notice(&mut self, kind: u8) -> Decoded<ClipNotice> {
+        use self::kind::*;
+        Ok(match kind {
+            CLIP_OFFER => ClipNotice::InitiateCopy(self.formats()?),
+            CLIP_DATA => ClipNotice::FormatData(self.data_response()?),
+            CLIP_PASTE => ClipNotice::InitiatePaste(self.u32()?),
+            CLIP_FILE_REQUEST_TO_CLIENT => ClipNotice::FileContentsRequest(self.file_request()?),
+            CLIP_FILE_RESPONSE_TO_CLIENT => ClipNotice::FileContentsResponse(self.file_response()?),
+            CLIP_OFFER_FILES => ClipNotice::InitiateFileCopy(self.files()?),
+            CLIP_FAILED => ClipNotice::Failed,
+            _ => return Err(LinkError::UnknownKind(kind)),
+        })
+    }
+    fn sound_notice(&mut self, kind: u8) -> Decoded<SoundNotice> {
+        use self::kind::*;
+        Ok(match kind {
+            SOUND_PACKET => {
+                let flags = self.u8()?;
+                if flags > 3 {
+                    return Err(self.malformed("unknown sound packet flags"));
+                }
+                let age = self.opt_u64()?.map(Duration::from_micros);
+                let data = self.bytes()?;
+                if data.len() > MAX_SOUND_PACKET {
+                    return Err(self.malformed("a sound packet too long"));
+                }
+                SoundNotice::Packet(Packet { data, silent: flags & 1 != 0, discontinuity: flags & 2 != 0, age })
+            }
+            SOUND_DEVICE_CHANGED => SoundNotice::DeviceChanged,
+            SOUND_ENDED => SoundNotice::Ended(self.sound_error()?),
+            _ => return Err(LinkError::UnknownKind(kind)),
+        })
+    }
     fn input(&mut self) -> Decoded<Input> {
         Ok(match self.u8()? {
             0 => Input::Key { scancode: self.u8()?, extended: self.bool()?, down: self.bool()? },
@@ -913,6 +1445,8 @@ impl<'a> In<'a> {
             KEEP_DISPLAY_ON => Request::KeepDisplayOn,
             LET_DISPLAY_SLEEP => Request::LetDisplaySleep,
             CLOSE => Request::Close,
+            SOUND_OPEN => Request::SoundOpen { stream: self.u32()? },
+            SOUND_CLOSE => Request::SoundClose { stream: self.u32()? },
             _ => return Err(LinkError::UnknownKind(kind)),
         })
     }
@@ -969,6 +1503,8 @@ impl<'a> In<'a> {
                 };
                 Answer::IoFailed { kind, message: self.text()? }
             }
+            SOUND_OPENED => Answer::SoundOpened(self.sound_format()?),
+            SOUND_FAILED => Answer::SoundFailed(self.sound_error()?),
             _ => return Err(LinkError::UnknownKind(kind)),
         })
     }
@@ -990,11 +1526,11 @@ pub fn decode(kind: u8, body: &[u8]) -> Result<Message, LinkError> {
             Message::Hello { version: input.u16()? }
         }
         GOODBYE => Message::Goodbye,
-        PRIMARY_OUTPUT..=CLOSE => {
+        PRIMARY_OUTPUT..=CLOSE | SOUND_OPEN | SOUND_CLOSE => {
             let id = input.u32()?;
             Message::Request { id, request: input.request(kind)? }
         }
-        OUTPUT..=IO_FAILED => {
+        OUTPUT..=IO_FAILED | SOUND_OPENED | SOUND_FAILED => {
             let id = input.u32()?;
             Message::Answer { id, answer: input.answer(kind)? }
         }
@@ -1010,6 +1546,18 @@ pub fn decode(kind: u8, body: &[u8]) -> Result<Message, LinkError> {
             output: (input.i32()?, input.i32()?, input.u32()?, input.u32()?),
             desktop: (input.i32()?, input.i32()?, input.u32()?, input.u32()?),
         })),
+        CLIP_START..=CLIP_LOCKS_EXPIRED => {
+            let share = input.u32()?;
+            Message::ClipToAgent { share, call: input.clip_call(kind)? }
+        }
+        CLIP_OFFER..=CLIP_FAILED => {
+            let share = input.u32()?;
+            Message::ClipToService { share, notice: input.clip_notice(kind)? }
+        }
+        SOUND_PACKET..=SOUND_ENDED => {
+            let stream = input.u32()?;
+            Message::Sound { stream, notice: input.sound_notice(kind)? }
+        }
         _ => return Err(LinkError::UnknownKind(kind)),
     };
     if !input.data.is_empty() {
@@ -1108,7 +1656,63 @@ mod tests {
             Message::Desktop(InputDesktop::User),
             Message::Desktop(InputDesktop::Secure),
             Message::Desktop(InputDesktop::Other("Screen-saver".into())),
+            request(31, Request::SoundOpen { stream: 3 }),
+            request(32, Request::SoundClose { stream: 3 }),
+            answer(33, Answer::SoundOpened(LoopbackFormat { sample_rate: 48_000, channels: 2, sample: SampleType::F32, channel_mask: 3 })),
+            answer(34, Answer::SoundFailed(SoundError::Os { context: "x", code: -7 })),
+            Message::Sound {
+                stream: 3,
+                notice: SoundNotice::Packet(Packet { data: vec![1, 2, 3, 4], silent: false, discontinuity: true, age: Some(Duration::from_micros(1500)) }),
+            },
+            Message::Sound { stream: 3, notice: SoundNotice::DeviceChanged },
+            Message::Sound { stream: 3, notice: SoundNotice::Ended(SoundError::Lost) },
         ];
+        let formats = vec![ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT), ClipboardFormat::new(ClipboardFormatId(0xC0F1)).with_name(ClipboardFormatName::FILE_LIST)];
+        let files = || {
+            vec![
+                FileDescriptor::new("Grüße.txt").with_file_size(12).with_last_write_time(99).with_attributes(ClipboardFileAttributes::ARCHIVE),
+                FileDescriptor::new("b.bin").with_relative_path("folder\\sub"),
+            ]
+        };
+        let file_request = || FileContentsRequest {
+            stream_id: 5,
+            index: 1,
+            flags: FileContentsFlags::RANGE,
+            position: 1 << 33,
+            requested_size: 65536,
+            data_id: Some(2),
+        };
+        for call in [
+            ClipCall::Start,
+            ClipCall::Stop,
+            ClipCall::Ready,
+            ClipCall::RequestFormatList,
+            ClipCall::FormatListResponse(true),
+            ClipCall::Capabilities(0x3E),
+            ClipCall::RemoteCopy(formats.clone()),
+            ClipCall::FormatDataRequest(13),
+            ClipCall::FormatDataResponse(FormatDataResponse::new_data(vec![1, 0, 0, 0])),
+            ClipCall::FileContentsRequest(file_request()),
+            ClipCall::FileContentsResponse(FileContentsResponse::new_data_response(5, vec![9; 10])),
+            ClipCall::Lock(2),
+            ClipCall::Unlock(2),
+            ClipCall::RemoteFileList { files: files(), clip_data_id: Some(2) },
+            ClipCall::LocksCleared(vec![1, 2]),
+            ClipCall::LocksExpired(vec![3]),
+        ] {
+            all.push(Message::ClipToAgent { share: 7, call });
+        }
+        for notice in [
+            ClipNotice::InitiateCopy(formats.clone()),
+            ClipNotice::FormatData(FormatDataResponse::new_error()),
+            ClipNotice::InitiatePaste(13),
+            ClipNotice::FileContentsRequest(file_request()),
+            ClipNotice::FileContentsResponse(FileContentsResponse::new_error(5)),
+            ClipNotice::InitiateFileCopy(files()),
+            ClipNotice::Failed,
+        ] {
+            all.push(Message::ClipToService { share: 7, notice });
+        }
         for error in [
             CaptureError::NotSupported,
             CaptureError::NoDisplay,
@@ -1222,7 +1826,8 @@ mod tests {
 
     #[test]
     fn an_unknown_kind_is_refused() {
-        for kind in [0u8, 3, 9, 24, 41, 53, 60, 79, 255] {
+        // 60 and 79 were kept for the clipboard and the sound before version 3 used 60 to 96.
+        for kind in [0u8, 3, 9, 24, 41, 53, 59, 76, 79, 87, 89, 97, 255] {
             let bytes = [0, 0, 0, 0, kind];
             assert!(matches!(read_message(&mut &bytes[..]), Err(LinkError::UnknownKind(k)) if k == kind), "kind {kind}");
         }
@@ -1236,6 +1841,56 @@ mod tests {
         let mut bytes = encode(&Message::Desktop(InputDesktop::Secure));
         bytes[HEADER] = 3;
         assert!(matches!(read_message(&mut &bytes[..]), Err(LinkError::Malformed { kind: kind::DESKTOP, .. })));
+    }
+
+    #[test]
+    fn clipboard_contents_and_file_names_survive_the_round_trip() {
+        let files = vec![FileDescriptor::new("Grüße.txt").with_file_size(12).with_relative_path("a\\b")];
+        let bytes = encode(&Message::ClipToService { share: 9, notice: ClipNotice::InitiateFileCopy(files.clone()) });
+        let Message::ClipToService { share: 9, notice: ClipNotice::InitiateFileCopy(back) } = read_message(&mut &bytes[..]).unwrap() else {
+            panic!("a file list")
+        };
+        assert_eq!(back, files);
+        let request = FileContentsRequest { stream_id: 1, index: 0, flags: FileContentsFlags::SIZE, position: 0, requested_size: 8, data_id: None };
+        let bytes = encode(&Message::ClipToAgent { share: 2, call: ClipCall::FileContentsRequest(request.clone()) });
+        let Message::ClipToAgent { share: 2, call: ClipCall::FileContentsRequest(back) } = read_message(&mut &bytes[..]).unwrap() else {
+            panic!("a file request")
+        };
+        assert_eq!(back, request);
+        let bytes = encode(&Message::ClipToAgent { share: 2, call: ClipCall::FormatDataResponse(FormatDataResponse::new_data(vec![7; 3])) });
+        let Message::ClipToAgent { call: ClipCall::FormatDataResponse(back), .. } = read_message(&mut &bytes[..]).unwrap() else { panic!("data") };
+        assert_eq!((back.is_error(), back.data()), (false, &[7u8; 3][..]));
+    }
+
+    #[test]
+    fn clipboard_lists_and_data_over_their_limits_are_refused_and_do_not_fit() {
+        // A format name over its limit.
+        let long = "x".repeat(MAX_FORMAT_NAME + 1);
+        let bytes = encode(&Message::ClipToService {
+            share: 1,
+            notice: ClipNotice::InitiateCopy(vec![ClipboardFormat::new(ClipboardFormatId(0xC001)).with_name(ClipboardFormatName::new(long))]),
+        });
+        assert!(matches!(read_message(&mut &bytes[..]), Err(LinkError::Malformed { kind: kind::CLIP_OFFER, .. })));
+        assert!(!fits(&bytes), "the sender sees that it would be refused");
+        // A file name over its limit.
+        let bytes = encode(&Message::ClipToAgent {
+            share: 1,
+            call: ClipCall::RemoteFileList { files: vec![FileDescriptor::new("n".repeat(MAX_FILE_NAME + 1))], clip_data_id: None },
+        });
+        assert!(matches!(read_message(&mut &bytes[..]), Err(LinkError::Malformed { kind: kind::CLIP_REMOTE_FILES, .. })));
+        assert!(!fits(&bytes));
+        // Data over its limit: refused from the header, before the body is read.
+        let mut header = Vec::from(u32::try_from(MAX_CLIP_DATA + 64).unwrap().to_le_bytes());
+        header.push(kind::CLIP_DATA);
+        assert!(matches!(read_message(&mut &header[..]), Err(LinkError::Oversized { kind: kind::CLIP_DATA, .. })));
+        let big = encode(&Message::ClipToService { share: 1, notice: ClipNotice::FormatData(FormatDataResponse::new_data(vec![0; MAX_CLIP_DATA + 1])) });
+        assert!(!fits(&big));
+        let small = encode(&Message::ClipToService { share: 1, notice: ClipNotice::FormatData(FormatDataResponse::new_data(vec![0; 16])) });
+        assert!(fits(&small));
+        // A sound packet with flags that do not exist.
+        let mut bytes = encode(&Message::Sound { stream: 1, notice: SoundNotice::Packet(Packet { data: vec![0; 4], silent: true, discontinuity: false, age: None }) });
+        bytes[HEADER + 4] = 4;
+        assert!(matches!(read_message(&mut &bytes[..]), Err(LinkError::Malformed { kind: kind::SOUND_PACKET, .. })));
     }
 
     #[test]
