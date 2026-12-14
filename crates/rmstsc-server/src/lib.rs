@@ -32,6 +32,7 @@ pub mod probe;
 pub mod rate;
 pub mod refine;
 pub mod screen;
+pub mod service;
 pub mod sound;
 mod stats;
 pub mod throttle;
@@ -45,7 +46,7 @@ use ironrdp_server::{ConnectionPolicy, RdpServer, ServerAutoReconnect};
 use tracing::{info, warn};
 
 pub use address::AddressPolicy;
-pub use auth::Authentication;
+pub use auth::{AllowedAccount, Authentication};
 pub use clipboard::{ClipboardAccess, ClipboardShare, MachineClipboard};
 pub use certificate::{default_data_dir, format_sha256};
 pub use ironrdp_server::Credentials;
@@ -244,8 +245,65 @@ impl ironrdp_server::RdpServerDisplay for AnyDisplay {
     }
 }
 
+/// Ends the session of the client currently connected: its connection's reads and writes fail
+/// at once and the server goes back to waiting for clients. For the service, whose served
+/// session's account changed (see `service`). Usable from any thread.
+#[derive(Clone)]
+pub struct SessionEnder {
+    connections: Arc<liveness::Connections>,
+}
+
+impl SessionEnder {
+    /// Ends the current session, if there is one; whether there was.
+    pub fn end_current(&self) -> bool {
+        match self.connections.current() {
+            Some(kill) => {
+                kill.kill(liveness::Ended::ByService);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// The server's reconnect cookie, from outside the server, for the service, whose allowed account
+/// changes: a cookie issued to one account's client must not let it back in once another account
+/// owns the session (`ironrdp-server` skips the logon check for a verified cookie under plain
+/// HYBRID security). Usable from any thread; takes effect once the server reads its events.
+#[derive(Clone)]
+pub struct CookieControl {
+    handle: ironrdp_server::AutoReconnectCookieHandle,
+    logon_id: u32,
+}
+
+impl CookieControl {
+    /// Invalidates every cookie the server holds (the current one and the one before it) and
+    /// issues none until [`CookieControl::renew`].
+    pub fn clear(&self) {
+        if self.handle.set(None).is_err() {
+            warn!("the server is gone; its reconnect cookie cannot be cleared");
+        }
+    }
+
+    /// A new cookie with fresh random bits, which replaces any the server holds; the current
+    /// client gets it. For a logon the service has just let in.
+    pub fn renew(&self) {
+        let mut random_bits = [0u8; 16];
+        if let Err(error) = getrandom::fill(&mut random_bits) {
+            warn!(%error, "no random numbers for a new reconnect cookie; none is issued");
+            return;
+        }
+        let cookie = ServerAutoReconnect { logon_id: self.logon_id, random_bits };
+        if self.handle.set(Some(cookie)).is_err() {
+            warn!("the server is gone; no new reconnect cookie");
+        }
+    }
+}
+
 /// A bound server, ready to run.
 pub struct Server {
+    ender: SessionEnder,
+    cookies: CookieControl,
     rdp: RdpServer,
     source: listen::Listeners,
     local_addrs: Vec<SocketAddr>,
@@ -264,7 +322,7 @@ impl Server {
     /// wildcard pair, an IPv6 listener that cannot be bound (no IPv6 on the machine) is skipped
     /// with a warning; any other bind failure is an error.
     pub async fn bind(config: ServerConfig) -> anyhow::Result<Self> {
-        if matches!(config.authentication, Authentication::SessionUser) && !rmstsc_platform::logon::is_supported() {
+        if matches!(config.authentication, Authentication::SessionUser | Authentication::SessionAccount(_)) && !rmstsc_platform::logon::is_supported() {
             anyhow::bail!("checking the session user's password is not supported on this operating system; this server cannot run here");
         }
         anyhow::ensure!(!config.listen.is_empty(), "no address to listen on");
@@ -316,6 +374,12 @@ impl Server {
 
         let validator: Arc<dyn ironrdp_server::CredentialValidator> = match &config.authentication {
             Authentication::SessionUser => Arc::new(auth::SessionUserValidator),
+            Authentication::SessionAccount(allowed) => {
+                Arc::new(auth::AllowedAccountValidator { allowed: allowed.clone(), checker: auth::PlatformAccountCheck })
+            }
+            Authentication::SessionAccountForTests { sids, allowed, .. } => {
+                Arc::new(auth::AllowedAccountValidator { allowed: allowed.clone(), checker: auth::NamedAccounts(Arc::new(sids.clone())) })
+            }
             Authentication::FixedForTests { allowed_user, .. } => {
                 Arc::new(auth::FixedValidator { allowed_user: allowed_user.clone() })
             }
@@ -400,6 +464,10 @@ impl Server {
             // The graphics pipeline, offered only with H.264 on; see `gfx`.
             .with_gfx_factory(gfx_factory)
             .with_connection_handler(Some(Box::new(hooks::Hooks {
+                resume: match &config.authentication {
+                    Authentication::SessionAccount(allowed) | Authentication::SessionAccountForTests { allowed, .. } => Some(allowed.clone()),
+                    Authentication::SessionUser | Authentication::FixedForTests { .. } => None,
+                },
                 throttle: throttle.clone(),
                 stats: stats.clone(),
                 injector,
@@ -428,7 +496,7 @@ impl Server {
         rdp.enable_heartbeat(ironrdp_server::heartbeat::HeartbeatConfig::default());
 
         match &config.authentication {
-            Authentication::SessionUser => {
+            Authentication::SessionUser | Authentication::SessionAccount(_) => {
                 // The OS checks the password inside CredSSP (Windows: Negotiate); checked above
                 // that there is a provider.
                 if let Some(backend) = rmstsc_platform::logon::credssp_backend() {
@@ -436,14 +504,18 @@ impl Server {
                     rdp.set_credssp_backend(backend);
                 }
             }
-            Authentication::FixedForTests { accounts, .. } => {
+            Authentication::FixedForTests { accounts, .. } | Authentication::SessionAccountForTests { accounts, .. } => {
                 // Not `set_credentials`, which logs the credentials it is given at debug level.
                 rdp.set_credential_list(accounts.clone());
             }
         }
 
+        let ender = SessionEnder { connections: connections.clone() };
+        let cookies = CookieControl { handle: rdp.auto_reconnect_cookie_handle(), logon_id };
         let source = listen::Listeners::new(listeners, config.address_policy, throttle, stats.clone(), connections);
         Ok(Self {
+            ender,
+            cookies,
             rdp,
             source,
             local_addrs,
@@ -501,6 +573,18 @@ impl Server {
     /// Whether what this machine plays (or the injected sound) goes to clients that ask for audio.
     pub fn shares_sound(&self) -> bool {
         self.shares_sound
+    }
+
+    /// Ends the session of the client currently connected, from outside the server (see
+    /// [`SessionEnder`]).
+    pub fn session_ender(&self) -> SessionEnder {
+        self.ender.clone()
+    }
+
+    /// Clears or renews the server's reconnect cookie from outside the server (see
+    /// [`CookieControl`]).
+    pub fn cookie_control(&self) -> CookieControl {
+        self.cookies.clone()
     }
 
     /// Serves clients until the future is dropped or a fatal error occurs.

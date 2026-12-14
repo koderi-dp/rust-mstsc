@@ -66,6 +66,9 @@ pub enum Ended {
     WriteStalled,
     /// No graphics frame acknowledged for [`STALL_LIMIT`] while the window was full.
     FramesUnacknowledged,
+    /// The server's service ended it: the account its client logged on as no longer owns the
+    /// session the service serves (see `service`).
+    ByService,
 }
 
 impl Ended {
@@ -75,6 +78,7 @@ impl Ended {
             Self::FramesUnacknowledged => {
                 io::Error::new(io::ErrorKind::ConnectionAborted, "the client stopped acknowledging graphics frames")
             }
+            Self::ByService => io::Error::new(io::ErrorKind::ConnectionAborted, "the service ended the session"),
         }
     }
 }
@@ -112,6 +116,7 @@ impl KillSwitch {
         ServerStats::bump(match why {
             Ended::WriteStalled => &self.stats.connections_ended_write_stalled,
             Ended::FramesUnacknowledged => &self.stats.sessions_ended_frames_unacknowledged,
+            Ended::ByService => &self.stats.sessions_ended_by_service,
         });
         read.into_iter().chain(write).for_each(Waker::wake);
     }

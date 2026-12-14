@@ -171,6 +171,18 @@ impl AgentLink {
         self.shared.fail(why);
     }
 
+    /// Ends the link from this side with a goodbye, after what is queued: the agent lets go of
+    /// what its sink holds and ends. Every request waiting for an answer ends at once.
+    pub(crate) fn close(&self) {
+        if !self.shared.broken.swap(true, Ordering::SeqCst) {
+            info!("ending the agent link");
+        }
+        lock(&self.shared.pending).clear();
+        if let Some(outgoing) = lock(&self.outgoing).take() {
+            let _ = outgoing.try_send(protocol::encode(&Message::Goodbye));
+        }
+    }
+
     fn send(&self, message: &Message) -> Result<(), LinkError> {
         if !self.is_alive() {
             return Err(LinkError::Lost);
@@ -265,13 +277,19 @@ impl AgentSlot {
     /// The current link, or one to a new agent in place of a broken one (tried at most once per
     /// [`RECONNECT_INTERVAL`]; meanwhile [`LinkError::Lost`]).
     fn alive_or_new(&self) -> Result<(Arc<AgentLink>, u64), LinkError> {
+        self.alive_or_connect(true)
+    }
+
+    /// As [`AgentSlot::alive_or_new`]; without `limited`, a new agent is asked for whenever there
+    /// is no working link (an explicit request, not a retry).
+    fn alive_or_connect(&self, limited: bool) -> Result<(Arc<AgentLink>, u64), LinkError> {
         {
             let mut state = lock(&self.state);
             if let Some(link) = state.link.as_ref().filter(|l| l.is_alive()) {
                 return Ok((link.clone(), state.generation));
             }
             let now = Instant::now();
-            if state.last_attempt.is_some_and(|at| now.saturating_duration_since(at) < RECONNECT_INTERVAL) {
+            if limited && state.last_attempt.is_some_and(|at| now.saturating_duration_since(at) < RECONNECT_INTERVAL) {
                 return Err(LinkError::Lost);
             }
             state.last_attempt = Some(now);
@@ -329,6 +347,45 @@ impl Agent {
             output: Mutex::new(output),
         };
         Ok(Self { slot: Arc::new(slot) })
+    }
+
+    /// An agent that is not linked yet: the first use of its screen (or [`Agent::link_now`]) asks
+    /// `connector` for one. Until then the display is unknown ([`CaptureError::Lost`]).
+    pub fn unlinked(connector: impl AgentConnector) -> Self {
+        let slot = AgentSlot {
+            connector: Box::new(connector),
+            timeout: REQUEST_TIMEOUT,
+            state: Mutex::new(SlotState { link: None, generation: 0, last_attempt: None }),
+            output: Mutex::new(Err(CaptureError::Lost)),
+        };
+        Self { slot: Arc::new(slot) }
+    }
+
+    /// Links to an agent now if there is no working link (without waiting for the screen's
+    /// reconnect interval), and asks it about its display, so the display's size is known before
+    /// a client's session asks for it.
+    pub fn link_now(&self) -> Result<(), LinkError> {
+        let (link, _) = self.slot.alive_or_connect(false)?;
+        match link.request(Request::PrimaryOutput)? {
+            Answer::Output(output) => self.slot.set_output(&output),
+            Answer::CaptureFailed(error) => *lock(&self.slot.output) = Err(error),
+            other => {
+                let error = LinkError::WrongAnswer { kind: other.kind() };
+                link.fail(&error);
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    /// Ends the link to the current agent with a goodbye (the agent lets go of the keys it holds
+    /// and ends). The display's last description is kept; the next use of the screen links to a
+    /// new agent through the connector.
+    pub fn disconnect(&self) {
+        let link = lock(&self.slot.state).link.take();
+        if let Some(link) = link {
+            link.close();
+        }
     }
 
     /// The session's screen through the agent.

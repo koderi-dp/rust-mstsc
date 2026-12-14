@@ -77,6 +77,8 @@ windows = { workspace = true, features = [
     "Win32_System_Pipes",
     "Win32_Security_Authorization",
     "Win32_System_Shutdown",
+    # The server's service (`service`, `install`): the service control dispatcher and manager.
+    "Win32_System_Services",
 ] }
 
 [target.'cfg(windows)'.dev-dependencies]

@@ -110,7 +110,12 @@ pub(crate) type SharedInput = Arc<Mutex<dyn InputSink>>;
 
 /// This machine's input, for the display `output`. Fails where input cannot be injected.
 pub(crate) fn platform_input(output: &OutputInfo) -> io::Result<SharedInput> {
-    Ok(Arc::new(Mutex::new(Injector::new(ScreenMap::from_output(output))?)))
+    platform_input_mapped(ScreenMap::from_output(output))
+}
+
+/// This machine's input, for the displays `map` describes (until told otherwise).
+pub(crate) fn platform_input_mapped(map: ScreenMap) -> io::Result<SharedInput> {
+    Ok(Arc::new(Mutex::new(Injector::new(map)?)))
 }
 
 /// Recent pointer positions the server injected, so that the pointer position the screen capture

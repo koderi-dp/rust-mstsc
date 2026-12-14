@@ -54,6 +54,24 @@ pub fn load_or_create(dir: &Path) -> anyhow::Result<Identity> {
     Ok(Identity { acceptor, public_key: identity.pub_key.clone(), sha256, created, cert_path })
 }
 
+/// The SHA-256 of the certificate kept in `dir`, without making one: `None` when there is none
+/// (or only half of one).
+pub fn existing_sha256(dir: &Path) -> anyhow::Result<Option<[u8; 32]>> {
+    let cert_path = dir.join(CERT_FILE);
+    let key_path = dir.join(KEY_FILE);
+    if !(cert_path.is_file() && key_path.is_file()) {
+        return Ok(None);
+    }
+    let identity = TlsIdentityCtx::init_from_paths(&cert_path, &key_path)
+        .with_context(|| format!("cannot read the server certificate in {}", dir.display()))?;
+    let leaf = identity.certs.first().context("the certificate file holds no certificate")?;
+    Ok(Some(sha2::Sha256::digest(leaf.as_ref()).into()))
+}
+
+/// The names of the certificate's two files in the data directory (the service's uninstall removes them).
+#[cfg(test)]
+pub(crate) const FILES: [&str; 2] = [CERT_FILE, KEY_FILE];
+
 /// TLS with aws-lc-rs named explicitly (no process default is needed or installed), TLS 1.2 and
 /// 1.3, no client certificates. Unlike IronRDP's helper it writes no key log, even with
 /// `SSLKEYLOGFILE` set: a server's session keys stay in the process.

@@ -85,6 +85,24 @@ pub(crate) fn current_user_sid() -> io::Result<Vec<u8>> {
 }
 
 pub fn check_account(username: &str, domain: Option<&str>, password: &str) -> io::Result<AccountCheck> {
+    match logon_sid(username, domain, password)? {
+        Ok(sid) if sid == current_user_sid()? => Ok(AccountCheck::CurrentUser),
+        Ok(_) => Ok(AccountCheck::OtherAccount),
+        Err(code) => Ok(AccountCheck::Refused { code }),
+    }
+}
+
+/// As [`check_account`], against the account whose SID is `expected`.
+pub fn check_account_against(username: &str, domain: Option<&str>, password: &str, expected: &[u8]) -> io::Result<AccountCheck> {
+    match logon_sid(username, domain, password)? {
+        Ok(sid) if sid == expected => Ok(AccountCheck::CurrentUser),
+        Ok(_) => Ok(AccountCheck::OtherAccount),
+        Err(code) => Ok(AccountCheck::Refused { code }),
+    }
+}
+
+/// A network logon: the SID of the account, or the OS's error code when it refused the logon.
+fn logon_sid(username: &str, domain: Option<&str>, password: &str) -> io::Result<Result<Vec<u8>, u32>> {
     let user = wide(username)?;
     let domain = domain.map(wide).transpose()?;
     let password = Zeroizing::new(wide(password)?);
@@ -104,10 +122,10 @@ pub fn check_account(username: &str, domain: Option<&str>, password: &str) -> io
     };
     drop(password);
     if let Err(error) = result {
-        return Ok(AccountCheck::Refused { code: u32::from_ne_bytes(error.code().0.to_ne_bytes()) });
+        return Ok(Err(u32::from_ne_bytes(error.code().0.to_ne_bytes())));
     }
     let token = Token(handle);
-    if user_sid(token.0)? == current_user_sid()? { Ok(AccountCheck::CurrentUser) } else { Ok(AccountCheck::OtherAccount) }
+    Ok(Ok(user_sid(token.0)?))
 }
 
 #[cfg(test)]
@@ -130,6 +148,9 @@ mod tests {
         let user = format!("rmstsc-no-such-user-{}", std::process::id());
         let check = check_account(&user, None, "not-a-password").expect("LogonUserW answers");
         assert!(matches!(check, AccountCheck::Refused { .. }), "got {check:?}");
+        let me = current_user_sid().expect("this account");
+        let check = check_account_against(&user, None, "not-a-password", &me).expect("LogonUserW answers");
+        assert!(matches!(check, AccountCheck::Refused { .. }), "against a named account too: {check:?}");
     }
 
     #[test]

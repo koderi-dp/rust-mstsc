@@ -190,7 +190,7 @@ pub(crate) fn start_with_token(token: &OwnedHandle, spec: &Launch) -> io::Result
 
 /// The command line: the program, then each argument, quoted so that `CommandLineToArgvW` and the
 /// C runtime split it back into the same arguments.
-fn command_line(program: &OsStr, args: &[OsString]) -> OsString {
+pub(crate) fn command_line(program: &OsStr, args: &[OsString]) -> OsString {
     let mut line = OsString::from("\"");
     line.push(program);
     line.push("\"");

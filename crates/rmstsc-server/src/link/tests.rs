@@ -153,7 +153,7 @@ impl TestAgents {
     }
 }
 
-fn wait_until(what: &str, within: Duration, condition: impl Fn() -> bool) {
+pub(crate) fn wait_until(what: &str, within: Duration, condition: impl Fn() -> bool) {
     let deadline = Instant::now() + within;
     while !condition() {
         assert!(Instant::now() < deadline, "not within {within:?}: {what}");
@@ -163,7 +163,7 @@ fn wait_until(what: &str, within: Duration, condition: impl Fn() -> bool) {
 
 /// The capture loop of one session against a graphics pipeline driven here as a client would
 /// drive it: it advertises AVC420, and acknowledges frames only when told to.
-struct Session {
+pub(crate) struct Session {
     stats: Arc<ServerStats>,
     pipeline: ironrdp_server::GfxServerHandle,
     events: mpsc::UnboundedReceiver<ironrdp_server::ServerEvent>,
@@ -174,7 +174,7 @@ struct Session {
 }
 
 impl Session {
-    fn start(access: Arc<dyn ScreenAccess>) -> Self {
+    pub(crate) fn start(access: Arc<dyn ScreenAccess>) -> Self {
         use ironrdp_dvc::DvcProcessor as _;
         use ironrdp_egfx::pdu::{CapabilitiesAdvertisePdu, CapabilitiesV107Flags, CapabilitySet, GfxPdu};
 
@@ -227,12 +227,17 @@ impl Session {
         ServerStats::get(counter(&self.stats))
     }
 
-    fn frames(&self) -> u64 {
+    pub(crate) fn frames(&self) -> u64 {
         self.get(|s| &s.h264_frames)
     }
 
-    fn key_frames(&self) -> u64 {
+    pub(crate) fn key_frames(&self) -> u64 {
         self.get(|s| &s.h264_key_frames)
+    }
+
+    /// Whether the capture loop still runs (it ends only when the session would end).
+    pub(crate) fn is_running(&self) -> bool {
+        self.thread.as_ref().is_some_and(|t| !t.is_finished())
     }
 
     /// Acknowledges every frame sent so far (frame numbers count from 0).
@@ -253,7 +258,7 @@ impl Session {
     }
 
     /// Waits for `condition`, acknowledging frames meanwhile if `acknowledging`.
-    fn wait(&mut self, what: &str, acknowledging: bool, mut condition: impl FnMut(&Self) -> bool) {
+    pub(crate) fn wait(&mut self, what: &str, acknowledging: bool, mut condition: impl FnMut(&Self) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(20);
         while !condition(self) {
             assert!(Instant::now() < deadline, "not within 20 s: {what}");
@@ -280,8 +285,8 @@ impl Drop for Session {
 
 /// What reaches an agent's input sink, and what it holds.
 #[derive(Default)]
-struct RecordingSink {
-    sent: Vec<(Instant, Input)>,
+pub(crate) struct RecordingSink {
+    pub(crate) sent: Vec<(Instant, Input)>,
     held: Held,
 }
 
@@ -305,7 +310,7 @@ impl InputSink for RecordingSink {
     fn set_screen_map(&mut self, _map: ScreenMap) {}
 }
 
-fn inputs(sink: &Mutex<RecordingSink>) -> Vec<Input> {
+pub(crate) fn inputs(sink: &Mutex<RecordingSink>) -> Vec<Input> {
     sink.lock().unwrap().sent.iter().map(|(_, i)| *i).collect()
 }
 

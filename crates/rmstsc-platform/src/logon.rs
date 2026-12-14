@@ -63,6 +63,31 @@ pub fn check_account(username: &str, domain: Option<&str>, password: &str) -> st
     }
 }
 
+/// As [`check_account`], but compares the account with `expected` instead of this process's:
+/// [`AccountCheck::CurrentUser`] then means "the account `expected` names". For a service that
+/// runs as SYSTEM and lets in only the user of the session it serves (plan 6). The same rules
+/// hold: once per logon attempt, the password wiped after the call. Windows only; elsewhere an
+/// `Unsupported` error.
+pub fn check_account_against(
+    username: &str,
+    domain: Option<&str>,
+    password: &str,
+    expected: &crate::session::Sid,
+) -> std::io::Result<AccountCheck> {
+    #[cfg(windows)]
+    {
+        crate::windows::logon::check_account_against(username, domain, password, expected.as_bytes())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (username, domain, password, expected);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "checking a Windows account is possible on Windows only",
+        ))
+    }
+}
+
 /// The name of the account this process runs as, for messages only (the check compares security
 /// identifiers, not names). Windows: `DOMAIN\user` from the environment, or the user name alone
 /// without a domain. `None` where it cannot be told.
@@ -89,6 +114,9 @@ mod tests {
     #[test]
     fn other_systems_say_the_account_check_is_not_supported() {
         let error = check_account("user", None, "not-a-password").err().map(|e| e.kind());
+        assert_eq!(error, Some(std::io::ErrorKind::Unsupported));
+        let system = crate::session::Sid::local_system();
+        let error = check_account_against("user", None, "not-a-password", &system).err().map(|e| e.kind());
         assert_eq!(error, Some(std::io::ErrorKind::Unsupported));
         assert_eq!(current_account_name(), None);
     }

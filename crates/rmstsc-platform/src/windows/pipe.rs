@@ -268,7 +268,7 @@ fn access_list(handle: HANDLE) -> io::Result<Vec<AccessEntry>> {
     entries
 }
 
-fn read_dacl(dacl: *const ACL) -> io::Result<Vec<AccessEntry>> {
+pub(crate) fn read_dacl(dacl: *const ACL) -> io::Result<Vec<AccessEntry>> {
     if dacl.is_null() {
         return Err(io::Error::other("the pipe has no access list (open to everyone)"));
     }

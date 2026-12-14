@@ -37,10 +37,13 @@ nuck10 := "Administrator@nuck10"
 nuck10_key := "~/.ssh/nuck10_admin_ed25519"
 nuck10_dir := 'C:\rmstsc-systemtest'
 
+# The launch and agent tests need a user logged on at nuck10's console; one platform test installs,
+# runs and removes a temporary service (rmstsc-systemtest-<pid>).
 # Tests that need SYSTEM in session 0 (`#[ignore]`d under `just test`) on nuck10, which is x64:
-# builds rmstsc-platform's test binary for x64, copies it there, runs the tests whose names
-# contain `filter` with `--ignored` from a one-off scheduled task as SYSTEM, copies the output
-# back and fails if they failed. The launch tests also need a user logged on at nuck10's console.
+# builds the unit-test binaries of rmstsc-platform and rmstsc-server and the rmstsc-server program
+# for x64, copies them there (the program beside the test binaries, for the agent test), runs the
+# tests whose names contain `filter` with `--ignored` from a one-off scheduled task as SYSTEM,
+# platform's first, copies the output back and fails if either failed.
 [windows]
 [script("C:/Program Files/Git/bin/bash.exe", "-euo", "pipefail")]
 system-test filter="system_tests::":
@@ -49,19 +52,28 @@ system-test filter="system_tests::":
     remote() { C:/Windows/System32/OpenSSH/ssh.exe "${opts[@]}" "{{nuck10}}" "$@"; }
     copy() { C:/Windows/System32/OpenSSH/scp.exe "${opts[@]}" "$@"; }
     dir='{{nuck10_dir}}'; task=rmstsc-systemtest; work=$(mktemp -d)
-    # The unit-test binary for x64, found in cargo's messages (the only artifact with an executable).
-    exe=$(cargo test -p rmstsc-platform --lib --no-run --target x86_64-pc-windows-msvc --message-format=json \
-        | grep '"reason":"compiler-artifact"' | grep -o '"executable":"[^"]*rmstsc_platform[^"]*"' | tail -1 \
-        | sed 's/^"executable":"//; s/"$//; s/\\\\/\//g')
+    # The x64 executables, found in cargo's messages: an artifact's path to its executable.
+    executable() { grep '"reason":"compiler-artifact"' | grep -o "\"executable\":\"[^\"]*$1[^\"]*\"" | tail -1 \
+        | sed 's/^"executable":"//; s/"$//; s/\\\\/\//g'; }
+    exe=$(cargo test -p rmstsc-platform --lib --no-run --target x86_64-pc-windows-msvc --message-format=json | executable rmstsc_platform)
     [ -n "$exe" ] || { echo "error: cargo named no test executable for rmstsc-platform" >&2; exit 1; }
+    server_tests=$(cargo test -p rmstsc-server --lib --no-run --target x86_64-pc-windows-msvc --message-format=json | executable rmstsc_server)
+    [ -n "$server_tests" ] || { echo "error: cargo named no test executable for rmstsc-server" >&2; exit 1; }
+    server=$(cargo build -p rmstsc-server --bin rmstsc-server --target x86_64-pc-windows-msvc --message-format=json | executable rmstsc-server.exe)
+    [ -n "$server" ] || { echo "error: cargo named no executable for the rmstsc-server program" >&2; exit 1; }
     # What the task runs: the marker variable lets the launch tests check that no variable of the
     # parent reaches a started program; the exit code is written last, by rename, when done.
     printf '%s\r\n' '@echo off' 'set RMSTSC_SYSTEM_TEST=1' "cd /d $dir" \
         'rmstsc-platform-tests.exe --ignored --test-threads=1 {{filter}} > output.txt 2>&1' \
-        '> exitcode.tmp echo %ERRORLEVEL%' 'move /y exitcode.tmp exitcode.txt > nul' > "$work/run.cmd"
+        'set code=%ERRORLEVEL%' \
+        'rmstsc-server-tests.exe --ignored --test-threads=1 {{filter}} >> output.txt 2>&1' \
+        'if not %ERRORLEVEL% == 0 set code=%ERRORLEVEL%' \
+        '> exitcode.tmp echo %code%' 'move /y exitcode.tmp exitcode.txt > nul' > "$work/run.cmd"
     remote "if not exist $dir mkdir $dir"
     remote "del /q $dir\\output.txt $dir\\exitcode.txt $dir\\exitcode.tmp 2> nul & exit 0"
     copy "$exe" "{{nuck10}}:${dir//\\//}/rmstsc-platform-tests.exe"
+    copy "$server_tests" "{{nuck10}}:${dir//\\//}/rmstsc-server-tests.exe"
+    copy "$server" "{{nuck10}}:${dir//\\//}/rmstsc-server.exe"
     copy "$work/run.cmd" "{{nuck10}}:${dir//\\//}/run.cmd"
     trap 'remote "schtasks /delete /tn $task /f > nul 2>&1 & exit 0" || true; rm -rf "$work"' EXIT
     remote "schtasks /create /tn $task /ru SYSTEM /rl HIGHEST /sc once /st 00:00 /tr $dir\\run.cmd /f"

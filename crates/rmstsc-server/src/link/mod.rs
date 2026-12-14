@@ -22,7 +22,7 @@ pub mod protocol;
 pub mod service_side;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::io::{self, Read, Write};
 
