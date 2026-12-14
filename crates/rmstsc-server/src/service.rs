@@ -3,12 +3,20 @@
 //! screen agent it starts in that session (see `link`). Started by the service manager as
 //! `rmstsc-server service`; registered with `rmstsc-server install` ([`install`]).
 //!
-//! Which session it serves comes from a [`SessionSource`]. Until the provider of a later task
-//! names sessions, the only source is the hidden development switch (`--dev-console-session`):
-//! [`ConsoleSession`], the session attached to the console, and only the account logged on there
-//! may log on ([`crate::Authentication::SessionAccount`], plan 5's rule applied to that session's
-//! user instead of the account the server runs as). Without a source the service runs and serves
-//! nothing.
+//! What it serves ([`Serve`]):
+//!
+//! - By default, **real Windows sessions** (plan 6 task 11, see `crate::sessions`): each logon
+//!   CredSSP lets in is handed to Windows' Remote Desktop service through IronRDP's protocol
+//!   provider, over the control pipe this service serves, and the session served is the one
+//!   Windows names for the client. The screen agent runs there from before the logon completes;
+//!   Windows decides who logs on. The server issues no reconnect cookie in this mode (task 14).
+//! - With the hidden development switch (`--dev-console-session`): [`ConsoleSession`], the
+//!   session attached to the console, and only the account logged on there may log on
+//!   ([`crate::Authentication::SessionAccount`], plan 5's rule applied to that session's user
+//!   instead of the account the server runs as).
+//! - [`Serve::Nothing`]: the service runs and serves nothing.
+//!
+//! The rules below are those of the development switch; where Windows sessions differ, it says so.
 //!
 //! The rules while it serves ([`SessionService`]):
 //!
@@ -16,12 +24,16 @@
 //!   capture needs one and none works, in the session served at that moment, and only while that
 //!   session's account is the one the client logged on as. It stays while that session and its
 //!   account stay (also between connections of the same client); it is replaced when either
-//!   changes, and when it exits.
+//!   changes, and when it exits. In Windows sessions: once Windows names the client's session,
+//!   whoever is logged on there (at first nobody: the logon screen), and replaced when Windows
+//!   names another.
 //! - A client keeps its connection while the agent is replaced: the capture loop links to the new
 //!   agent, which starts with the whole picture and a key frame.
 //! - When the account logged on in the served session is no longer the one the client logged on
 //!   as (a logoff, another user), the client's session is ended at once and held keys released;
-//!   the next logon is checked against the new account.
+//!   the next logon is checked against the new account. Not in Windows sessions, where Windows
+//!   decides; there the client's session ends when Windows closes its connection, or when Windows
+//!   did not fetch the logon in time.
 //! - A stop request releases held keys, ends the agents (a goodbye on the link, then, after a
 //!   grace period, by force) and the server, within the time the service manager allows.
 //! - The screen agent follows the desktop that takes the input (the lock screen, UAC, Ctrl+Alt+Del's
@@ -44,7 +56,7 @@
 pub mod install;
 pub mod log;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::ffi::OsString;
 use std::io;
@@ -280,7 +292,9 @@ impl AgentProcess for LaunchedAgent {
 /// The agent that runs, and where.
 struct Running {
     session: u32,
-    account: Sid,
+    /// The account logged on in the session when it started; `None` in a Windows session, where
+    /// the agent runs from before the logon.
+    account: Option<Sid>,
     process: Box<dyn AgentProcess>,
 }
 
@@ -490,21 +504,29 @@ struct Agents {
     /// one, and only in a session of that account.
     client: Mutex<Option<Sid>>,
     stopping: AtomicBool,
+    /// Real Windows sessions: the agent runs in the session Windows made for the client's logon,
+    /// from before the logon completes (its logon screen), whoever is logged on there.
+    windows: bool,
 }
 
 impl Agents {
     /// A link to a new agent in the session served now (one that ran is ended first), for the
-    /// client's account only.
+    /// client's account only (in a Windows session: for a client that logged on).
     fn connect(&self) -> io::Result<Streams> {
         if self.stopping.load(Ordering::SeqCst) {
             return Err(io::Error::other("the service is stopping"));
         }
         let client = lock(&self.client).clone().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no client has logged on"))?;
         let served = self.sessions.served()?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no session to serve"))?;
-        let user = served.user.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "nobody is logged on in the session to serve"))?;
-        if user.sid != client {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "the served session's account is not the client's"));
-        }
+        let account = if self.windows {
+            None
+        } else {
+            let user = served.user.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "nobody is logged on in the session to serve"))?;
+            if user.sid != client {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "the served session's account is not the client's"));
+            }
+            Some(user.sid)
+        };
         let previous = lock(&self.running).take();
         if let Some(previous) = previous {
             end_agent_process(previous.process, AGENT_GRACE);
@@ -517,7 +539,7 @@ impl Agents {
             return Err(io::Error::other("the service is stopping"));
         }
         info!(session = served.id, agent = started.process.id(), "started a screen agent");
-        *running = Some(Running { session: served.id, account: user.sid, process: started.process });
+        *running = Some(Running { session: served.id, account, process: started.process });
         Ok(started.streams)
     }
 
@@ -558,6 +580,9 @@ pub struct SessionService {
     user_agent: UserAgentLink,
     /// Starts and ends the user agent.
     user_agents: Arc<UserAgents>,
+    /// Real Windows sessions through IronRDP's provider (plan 6 stage 2); `None` under the
+    /// development switch's rule.
+    windows: Option<Arc<crate::sessions::WindowsSessions>>,
     /// What was done to the cookie, for tests.
     #[cfg(test)]
     cookie_log: Mutex<Vec<&'static str>>,
@@ -570,13 +595,28 @@ struct CookieSwitch {
 }
 
 impl SessionService {
+    /// The development switch's rule: `sessions` names the session served, and only the account
+    /// logged on there may log on.
     pub fn new(sessions: Arc<dyn SessionSource>, launcher: Arc<dyn AgentLauncher>) -> Arc<Self> {
+        Self::with(sessions, launcher, None)
+    }
+
+    /// Real Windows sessions: every logon is handed to Windows through IronRDP's provider, and the
+    /// session served is the one Windows made for the client (see `crate::sessions`).
+    pub fn for_windows_sessions(sessions: Arc<crate::sessions::WindowsSessions>, launcher: Arc<dyn AgentLauncher>) -> Arc<Self> {
+        let service = Self::with(sessions.clone(), launcher, Some(sessions.clone()));
+        sessions.attach(&service);
+        service
+    }
+
+    fn with(sessions: Arc<dyn SessionSource>, launcher: Arc<dyn AgentLauncher>, windows: Option<Arc<crate::sessions::WindowsSessions>>) -> Arc<Self> {
         let agents = Arc::new(Agents {
             sessions: sessions.clone(),
             launcher,
             running: Mutex::new(None),
             client: Mutex::new(None),
             stopping: AtomicBool::new(false),
+            windows: windows.is_some(),
         });
         let agent = Agent::unlinked(AgentsConnector(agents.clone()));
         let input: SharedInput = Arc::new(Mutex::new(agent.input()));
@@ -594,6 +634,7 @@ impl SessionService {
             attention: Mutex::new(None),
             user_agent,
             user_agents,
+            windows,
             #[cfg(test)]
             cookie_log: Mutex::new(Vec::new()),
         })
@@ -645,18 +686,49 @@ impl SessionService {
     }
 
     /// How the server checks logons: the OS checks the password, and only the account logged on
-    /// in the served session is let in.
+    /// in the served session is let in; in Windows sessions, every logon CredSSP lets in is
+    /// handed to Windows, which decides.
     pub fn authentication(self: &Arc<Self>) -> Authentication {
-        Authentication::SessionAccount(self.clone())
+        match &self.windows {
+            Some(windows) => Authentication::WindowsSessions(windows.clone()),
+            None => Authentication::SessionAccount(self.clone()),
+        }
+    }
+
+    /// The Windows sessions this service serves, if it serves them.
+    pub fn windows_sessions(&self) -> Option<&Arc<crate::sessions::WindowsSessions>> {
+        self.windows.as_ref()
     }
 
     /// Hooks this service up to the server it feeds: what ends the client's session when the
-    /// served account changes.
+    /// served account changes (in Windows sessions: when Windows closes the connection), and the
+    /// reconnect cookie (not in Windows sessions, where the server issues none).
     pub fn attach(&self, server: &crate::Server) {
         let ender = server.session_ender();
         self.set_session_ender(move || ender.end_current());
-        let (clear, renew) = (server.cookie_control(), server.cookie_control());
-        self.set_cookie_control(move || clear.clear(), move || renew.renew());
+        if self.windows.is_none() {
+            let (clear, renew) = (server.cookie_control(), server.cookie_control());
+            self.set_cookie_control(move || clear.clear(), move || renew.renew());
+        }
+    }
+
+    /// Ends the current client's session: held keys released, its connection closed.
+    pub(crate) fn end_client(&self) {
+        crate::input::release_all(Some(&self.input));
+        if let Some(end) = lock(&self.ender).as_ref() {
+            end();
+        }
+    }
+
+    /// In Windows sessions: a logon as `account` was handed to Windows. The account is
+    /// remembered (the user agent runs once it is logged on in the served session); the screen
+    /// agent starts once Windows names the session.
+    pub(crate) fn accepted_in_windows(&self, account: &Sid) {
+        *lock(&self.agents.client) = Some(account.clone());
+        match self.sessions.served() {
+            Ok(served) => self.user_agents.set_seat(user_seat(served.as_ref(), Some(account))),
+            Err(error) => debug!(%error, "cannot read the served session"),
+        }
     }
 
     /// What clears the server's reconnect cookie when the served account changes, and renews it
@@ -731,6 +803,10 @@ impl SessionService {
             }
         };
         let now = served.as_ref().map(|s| (s.id, s.user.as_ref().map(|u| u.sid.clone())));
+        if self.windows.is_some() {
+            self.check_windows_session(served.as_ref(), now);
+            return;
+        }
         {
             let mut seen = lock(&self.seen);
             if *seen != now {
@@ -768,10 +844,38 @@ impl SessionService {
         let client = lock(&self.agents.client).clone();
         self.user_agents.set_seat(user_seat(served.as_ref(), client.as_ref()));
         let stale = lock(&self.agents.running).as_ref().is_some_and(|running| {
-            Some((running.session, Some(running.account.clone()))) != now
+            Some((running.session, running.account.clone())) != now
         });
         if stale {
             info!("the served session changed: replacing the screen agent");
+            self.end_agent();
+        }
+    }
+
+    /// [`SessionService::check_sessions`] in Windows sessions: Windows decides who logs on, so a
+    /// change of the session's user ends nothing; the agent follows the session's number, and the
+    /// user agent runs while the session's user is the client's account.
+    fn check_windows_session(&self, served: Option<&ServedSession>, now: Option<(u32, Option<Sid>)>) {
+        {
+            let mut seen = lock(&self.seen);
+            if *seen != now {
+                match served {
+                    // No name: the log names no user in Windows sessions (Windows checked the logon).
+                    Some(ServedSession { id, user: Some(_) }) => info!(session = id, "serving the client's Windows session (a user is logged on)"),
+                    Some(ServedSession { id, user: None }) => info!(session = id, "serving the client's Windows session (nobody logged on yet)"),
+                    None => info!("no Windows session to serve"),
+                }
+                *seen = now;
+            }
+        }
+        let client = lock(&self.agents.client).clone();
+        self.user_agents.set_seat(user_seat(served, client.as_ref()));
+        let stale = lock(&self.agents.running).as_ref().is_some_and(|running| Some(running.session) != served.map(|s| s.id));
+        if stale {
+            match served {
+                Some(_) => info!("Windows named another session for the client: moving the screen agent there"),
+                None => info!("no Windows session is served any more: ending the screen agent"),
+            }
             self.end_agent();
         }
     }
@@ -880,10 +984,28 @@ pub trait ServiceHost {
     fn report_stopping(&self, wait_hint: Duration);
 }
 
-/// What the service is made of: where its sessions come from (`None`: no source configured) and
-/// how it starts agents.
+/// What the service serves.
+pub enum Serve {
+    /// Nothing: it runs and waits for its stop.
+    Nothing,
+    /// The session `SessionSource` names, to the account logged on there only (the development
+    /// switch's rule, with [`ConsoleSession`]).
+    SessionOf(Arc<dyn SessionSource>),
+    /// Real Windows sessions through IronRDP's provider (the default): the control pipe the
+    /// provider asks on, and the interfaces the sessions use.
+    WindowsSessions(WindowsSessionsParts),
+}
+
+/// What real Windows sessions are made of.
+pub struct WindowsSessionsParts {
+    pub config: crate::sessions::WindowsSessionsConfig,
+    /// The control pipe; made by the caller, so a pipe name someone else holds fails the start.
+    pub pipe: Arc<dyn crate::sessions::ControlPipe>,
+}
+
+/// What the service is made of: what it serves and how it starts agents.
 pub struct ServiceParts {
-    pub sessions: Option<Arc<dyn SessionSource>>,
+    pub serve: Serve,
     pub launcher: Arc<dyn AgentLauncher>,
     /// What asks for Ctrl+Alt+Del (`crate::attention::PlatformAttention`); `None`: not at all.
     pub attention: Option<Arc<dyn AttentionSequence>>,
@@ -907,31 +1029,49 @@ pub fn fingerprint(dir: &Path) -> anyhow::Result<Option<[u8; 32]>> {
     crate::certificate::existing_sha256(dir)
 }
 
-/// The service: runs until `host` asks it to stop. Without a session source it reports running,
-/// logs that it serves nothing, and waits for the stop. With one, it makes or reads the
-/// certificate (its fingerprint goes to the log), starts the server on a thread of its own, and
-/// looks at the sessions on each notice and every [`SESSION_POLL`]. An error (the server could
-/// not start, or stopped by itself) ends the service with that error, which the service manager
-/// counts as a failure.
+/// The service: runs until `host` asks it to stop. Serving nothing, it reports running, logs
+/// that it serves nothing, and waits for the stop. Otherwise it makes or reads the certificate
+/// (its fingerprint goes to the log), starts the server on a thread of its own, and looks at the
+/// sessions on each notice and every [`SESSION_POLL`]. In Windows sessions it also serves the
+/// control pipe on threads of its own and wipes credentials the provider did not fetch in time.
+/// An error (the server could not start, or stopped by itself) ends the service with that error,
+/// which the service manager counts as a failure.
 pub fn run(options: &ServiceOptions, parts: ServiceParts, host: &dyn ServiceHost) -> anyhow::Result<()> {
-    let Some(sessions) = parts.sessions else {
-        info!("no session source is configured: the service serves nothing");
-        host.report_running();
-        while host.next_control(Duration::from_secs(60)) != Some(Control::Stop) {}
-        host.report_stopping(Duration::from_secs(1));
-        info!("stopped");
-        return Ok(());
+    let (sessions, windows) = match parts.serve {
+        Serve::Nothing => {
+            info!("no session source is configured: the service serves nothing");
+            host.report_running();
+            while host.next_control(Duration::from_secs(60)) != Some(Control::Stop) {}
+            host.report_stopping(Duration::from_secs(1));
+            info!("stopped");
+            return Ok(());
+        }
+        Serve::SessionOf(sessions) => (Some(sessions), None),
+        Serve::WindowsSessions(windows) => (None, Some(windows)),
     };
     std::fs::create_dir_all(&options.data_dir).with_context(|| format!("cannot create {}", options.data_dir.display()))?;
     let certificate = ensure_certificate(&options.data_dir)?;
     let fingerprint = crate::format_sha256(&certificate.sha256);
     let made = if certificate.created { "made now" } else { "kept from an earlier start" };
     info!(path = %certificate.path.display(), sha256 = %fingerprint, "the certificate ({made}); clients compare this fingerprint");
-    if options.console_session {
-        info!("development switch on: serving the session attached to the console, to its own account only");
-    }
 
-    let service = SessionService::new(sessions, parts.launcher);
+    let stop_pipe = Arc::new(AtomicBool::new(false));
+    let (service, control) = match (sessions, windows) {
+        (Some(sessions), _) => {
+            if options.console_session {
+                info!("development switch on: serving the session attached to the console, to its own account only");
+            }
+            (SessionService::new(sessions, parts.launcher), None)
+        }
+        (None, Some(windows)) => {
+            info!("serving Windows sessions: each logon is handed to Windows' Remote Desktop service through IronRDP's provider");
+            let sessions = crate::sessions::WindowsSessions::new(windows.config);
+            let service = SessionService::for_windows_sessions(sessions.clone(), parts.launcher);
+            let control = crate::sessions::serve_control_pipe(sessions, windows.pipe, stop_pipe.clone()).context("cannot serve the control pipe")?;
+            (service, Some(control))
+        }
+        (None, None) => unreachable!("one of the two is set above"),
+    };
     if let Some(attention) = parts.attention {
         service.set_attention(attention);
     }
@@ -964,6 +1104,7 @@ pub fn run(options: &ServiceOptions, parts: ServiceParts, host: &dyn ServiceHost
         })
         .context("cannot start the server's thread")?;
     let Ok(Some((addresses, udp))) = ready_rx.recv() else {
+        stop_pipe.store(true, Ordering::SeqCst);
         service.stop(Duration::ZERO);
         let error = match rdp.join() {
             Ok(Err(error)) => error,
@@ -981,6 +1122,9 @@ pub fn run(options: &ServiceOptions, parts: ServiceParts, host: &dyn ServiceHost
             Some(Control::Stop) => break,
             Some(Control::SessionChanged) | None => service.check_sessions(),
         }
+        if let Some(windows) = service.windows_sessions() {
+            windows.expire_unfetched();
+        }
         if rdp.is_finished() {
             failed = Some(anyhow::anyhow!("the server stopped by itself"));
             break;
@@ -988,9 +1132,13 @@ pub fn run(options: &ServiceOptions, parts: ServiceParts, host: &dyn ServiceHost
     }
     host.report_stopping(STOP_WAIT);
     info!("stopping: releasing held keys and ending the screen agent");
+    stop_pipe.store(true, Ordering::SeqCst);
     service.stop(AGENT_GRACE);
     let _ = stop_tx.send(());
     let joined = rdp.join();
+    if let Some(control) = control {
+        let _ = control.join();
+    }
     info!("stopped");
     match (failed, joined) {
         (Some(error), Ok(Err(server))) => Err(error.context(format!("{server:#}"))),

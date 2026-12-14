@@ -35,6 +35,7 @@ pub mod refine;
 pub mod screen;
 pub mod screen_copy;
 pub mod service;
+pub mod sessions;
 pub mod sound;
 mod stats;
 pub mod throttle;
@@ -339,7 +340,9 @@ impl Server {
     /// wildcard pair, an IPv6 listener that cannot be bound (no IPv6 on the machine) is skipped
     /// with a warning; any other bind failure is an error.
     pub async fn bind(config: ServerConfig) -> anyhow::Result<Self> {
-        if matches!(config.authentication, Authentication::SessionUser | Authentication::SessionAccount(_)) && !rmstsc_platform::logon::is_supported() {
+        if matches!(config.authentication, Authentication::SessionUser | Authentication::SessionAccount(_) | Authentication::WindowsSessions(_))
+            && !rmstsc_platform::logon::is_supported()
+        {
             anyhow::bail!("checking the session user's password is not supported on this operating system; this server cannot run here");
         }
         anyhow::ensure!(!config.listen.is_empty(), "no address to listen on");
@@ -400,6 +403,13 @@ impl Server {
             Authentication::FixedForTests { allowed_user, .. } => {
                 Arc::new(auth::FixedValidator { allowed_user: allowed_user.clone() })
             }
+            Authentication::WindowsSessions(handoff) | Authentication::WindowsSessionsForTests { handoff, .. } => {
+                Arc::new(auth::HandoffValidator { handoff: handoff.clone() })
+            }
+        };
+        let handoff = match &config.authentication {
+            Authentication::WindowsSessions(handoff) | Authentication::WindowsSessionsForTests { handoff, .. } => Some(handoff.clone()),
+            _ => None,
         };
 
         let echo = Arc::new(Mutex::new(input::PointerEcho::default()));
@@ -490,7 +500,9 @@ impl Server {
                 resume: match &config.authentication {
                     Authentication::SessionAccount(allowed) | Authentication::SessionAccountForTests { allowed, .. } => Some(allowed.clone()),
                     Authentication::SessionUser | Authentication::FixedForTests { .. } => None,
+                    Authentication::WindowsSessions(_) | Authentication::WindowsSessionsForTests { .. } => None,
                 },
+                handoff: handoff.clone(),
                 throttle: throttle.clone(),
                 stats: stats.clone(),
                 injector,
@@ -502,9 +514,17 @@ impl Server {
             // yet). `Queue` would leave that client hanging until the dead session times out.
             .with_connection_policy(ConnectionPolicy::Preempt)
             .with_credential_validator(Some(validator))
-            .with_auto_reconnect_cookie(Some(ServerAutoReconnect { logon_id, random_bits }));
+            // No cookie when logons are handed to Windows: a cookie would skip that logon.
+            .with_auto_reconnect_cookie(handoff.is_none().then_some(ServerAutoReconnect { logon_id, random_bits }));
         let builder = match udp_port {
             Some(port) => builder.with_udp_transport(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))),
+            None => builder,
+        };
+        // In Windows sessions the session's display is made at the size the client asks for
+        // (Windows gets it with the client's data, the display driver from its size file), so the
+        // connection starts at that size too; the display changes it if it turns out otherwise.
+        let builder = match &handoff {
+            Some(_) => builder.with_honor_client_desktop_size(Some(ironrdp_server::DesktopSize { width: 3840, height: 2400 })),
             None => builder,
         };
         let mut rdp = builder.build();
@@ -519,7 +539,7 @@ impl Server {
         rdp.enable_heartbeat(ironrdp_server::heartbeat::HeartbeatConfig::default());
 
         match &config.authentication {
-            Authentication::SessionUser | Authentication::SessionAccount(_) => {
+            Authentication::SessionUser | Authentication::SessionAccount(_) | Authentication::WindowsSessions(_) => {
                 // The OS checks the password inside CredSSP (Windows: Negotiate); checked above
                 // that there is a provider.
                 if let Some(backend) = rmstsc_platform::logon::credssp_backend() {
@@ -527,7 +547,9 @@ impl Server {
                     rdp.set_credssp_backend(backend);
                 }
             }
-            Authentication::FixedForTests { accounts, .. } | Authentication::SessionAccountForTests { accounts, .. } => {
+            Authentication::FixedForTests { accounts, .. }
+            | Authentication::SessionAccountForTests { accounts, .. }
+            | Authentication::WindowsSessionsForTests { accounts, .. } => {
                 // Not `set_credentials`, which logs the credentials it is given at debug level.
                 rdp.set_credential_list(accounts.clone());
             }

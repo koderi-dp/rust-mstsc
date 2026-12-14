@@ -27,18 +27,18 @@ use crate::link::{CLIPBOARD_CAPABILITIES, UserAgentServer};
 use crate::pattern::PatternScreen;
 use crate::input::InputSink as _;
 
-const WIDTH: u16 = 320;
-const HEIGHT: u16 = 240;
+pub(crate) const WIDTH: u16 = 320;
+pub(crate) const HEIGHT: u16 = 240;
 
-fn sid(n: u8) -> Sid {
+pub(crate) fn sid(n: u8) -> Sid {
     Sid::from_bytes(vec![1, 2, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, n, 0, 0, 0]).unwrap()
 }
 
-fn alice() -> SessionUser {
+pub(crate) fn alice() -> SessionUser {
     SessionUser { sid: sid(1), name: "MACHINE\\alice".into() }
 }
 
-fn bob() -> SessionUser {
+pub(crate) fn bob() -> SessionUser {
     SessionUser { sid: sid(2), name: "MACHINE\\bob".into() }
 }
 
@@ -75,8 +75,8 @@ struct FakeAgent {
 
 /// Starts agents as threads: each serves the shared test pattern and puts input into the shared
 /// sink.
-struct FakeLauncher {
-    screen: Arc<PatternScreen>,
+pub(crate) struct FakeLauncher {
+    pub(crate) screen: Arc<PatternScreen>,
     sink: Arc<Mutex<RecordingSink>>,
     agents: Mutex<Vec<FakeAgent>>,
     /// Makes each agent's loop instead of the test pattern's.
@@ -94,7 +94,7 @@ struct FakeLauncher {
 type RawUserAgents = std::sync::mpsc::Sender<(Streams, Arc<AtomicBool>)>;
 
 impl FakeLauncher {
-    fn new() -> Arc<Self> {
+    pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             screen: Arc::new(PatternScreen::new(WIDTH, HEIGHT)),
             sink: Arc::default(),
@@ -122,7 +122,7 @@ impl FakeLauncher {
     }
 
     /// The sessions and accounts user agents were started in and as, in order.
-    fn user_starts(&self) -> Vec<(u32, Sid)> {
+    pub(crate) fn user_starts(&self) -> Vec<(u32, Sid)> {
         self.user_agents.lock().unwrap().iter().map(|a| (a.session, a.user.clone().unwrap())).collect()
     }
 
@@ -140,15 +140,15 @@ impl FakeLauncher {
     }
 
     /// The sessions agents were started in, in order.
-    fn starts(&self) -> Vec<u32> {
+    pub(crate) fn starts(&self) -> Vec<u32> {
         self.agents.lock().unwrap().iter().map(|a| a.session).collect()
     }
 
-    fn done(&self, n: usize) -> bool {
+    pub(crate) fn done(&self, n: usize) -> bool {
         self.agents.lock().unwrap()[n].done.load(Ordering::SeqCst)
     }
 
-    fn killed(&self, n: usize) -> bool {
+    pub(crate) fn killed(&self, n: usize) -> bool {
         self.agents.lock().unwrap()[n].killed.load(Ordering::SeqCst)
     }
 
@@ -264,11 +264,11 @@ impl AccountChecker for FakeChecker {
     }
 }
 
-fn creds(user: &str) -> Credentials {
+pub(crate) fn creds(user: &str) -> Credentials {
     Credentials { username: user.to_owned(), password: "right".to_owned(), domain: None }
 }
 
-fn block_on<F: std::future::Future>(future: F) -> F::Output {
+pub(crate) fn block_on<F: std::future::Future>(future: F) -> F::Output {
     tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(future)
 }
 
@@ -284,7 +284,7 @@ fn logon_from(service: &Arc<SessionService>, checker: &FakeChecker, user: &str, 
 
 /// Waits until the picture has been still long enough for the sharp pass to be done, so that no
 /// change of quality step makes a key frame afterwards.
-fn hold_still(session: &mut Session, screen: &PatternScreen) {
+pub(crate) fn hold_still(session: &mut Session, screen: &PatternScreen) {
     screen.motion().store(false, Ordering::SeqCst);
     let mut last = (session.frames(), Instant::now());
     session.wait("the still picture is sent (the sharp pass done)", true, |s| {
@@ -811,7 +811,7 @@ fn without_a_session_source_the_service_serves_nothing_and_stops_when_asked() {
     let options = ServiceOptions::new(dir.clone());
     let running = {
         let (host, launcher) = (host.clone(), launcher.clone());
-        std::thread::spawn(move || run(&options, ServiceParts { sessions: None, launcher, attention: None }, &*host))
+        std::thread::spawn(move || run(&options, ServiceParts { serve: Serve::Nothing, launcher, attention: None }, &*host))
     };
     wait_until("running is reported", Duration::from_secs(5), || host.reports.lock().unwrap().contains(&"running"));
     controls.send(Control::Stop).unwrap();
@@ -837,7 +837,7 @@ fn the_service_loop_starts_the_server_follows_sessions_and_stops() {
     options.addresses = vec![std::net::IpAddr::from([127, 0, 0, 1])];
     let running = {
         let (host, launcher, sessions) = (host.clone(), launcher.clone(), sessions.clone());
-        std::thread::spawn(move || run(&options, ServiceParts { sessions: Some(sessions), launcher, attention: None }, &*host))
+        std::thread::spawn(move || run(&options, ServiceParts { serve: Serve::SessionOf(sessions), launcher, attention: None }, &*host))
     };
     wait_until("running is reported", Duration::from_secs(20), || host.reports.lock().unwrap().contains(&"running"));
     assert!(fingerprint(&dir).unwrap().is_some(), "the certificate was made in the data directory");
@@ -1055,10 +1055,10 @@ mod system_tests {
 
 /// The service's server on 127.0.0.1 with the test's accounts (CredSSP checks "right" for alice
 /// and bob itself, the service decides which of them is let in), the bitmap path, no UDP.
-struct ServiceServer {
-    addr: std::net::SocketAddr,
-    sha256: [u8; 32],
-    stats: Arc<crate::ServerStats>,
+pub(crate) struct ServiceServer {
+    pub(crate) addr: std::net::SocketAddr,
+    pub(crate) sha256: [u8; 32],
+    pub(crate) stats: Arc<crate::ServerStats>,
     dir: PathBuf,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
 }
@@ -1071,6 +1071,16 @@ impl Drop for ServiceServer {
 }
 
 fn spawn_service_server(service: &Arc<SessionService>, name: &str) -> ServiceServer {
+    let authentication = Authentication::SessionAccountForTests {
+        accounts: vec![creds("alice"), creds("bob")],
+        sids: vec![("alice".into(), sid(1)), ("bob".into(), sid(2))],
+        allowed: service.clone(),
+    };
+    spawn_server_with(service, name, authentication)
+}
+
+/// As [`spawn_service_server`], with the logon checked by `authentication`.
+pub(crate) fn spawn_server_with(service: &Arc<SessionService>, name: &str, authentication: Authentication) -> ServiceServer {
     let dir = std::env::temp_dir().join(format!("rmstsc-service-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let mut options = ServiceOptions::new(dir.clone());
@@ -1079,11 +1089,7 @@ fn spawn_service_server(service: &Arc<SessionService>, name: &str) -> ServiceSer
     options.h264 = false;
     options.udp = false;
     let mut config = service.server_config(&options);
-    config.authentication = Authentication::SessionAccountForTests {
-        accounts: vec![creds("alice"), creds("bob")],
-        sids: vec![("alice".into(), sid(1)), ("bob".into(), sid(2))],
-        allowed: service.clone(),
-    };
+    config.authentication = authentication;
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let service = service.clone();
@@ -1105,7 +1111,7 @@ fn spawn_service_server(service: &Arc<SessionService>, name: &str) -> ServiceSer
 
 /// Our client (the supervisor, which resumes with the cookie on its own after a drop), pinning
 /// the server's certificate.
-fn start_client(addr: std::net::SocketAddr, user: &str, pin: [u8; 32]) -> (tokio::sync::mpsc::Receiver<rmstsc_session::SessionEvent>, tokio_util::sync::CancellationToken) {
+pub(crate) fn start_client(addr: std::net::SocketAddr, user: &str, pin: [u8; 32]) -> (tokio::sync::mpsc::Receiver<rmstsc_session::SessionEvent>, tokio_util::sync::CancellationToken) {
     start_client_with(addr, user, pin, None)
 }
 
@@ -1116,12 +1122,23 @@ fn start_client_with(
     pin: [u8; 32],
     sound: Option<rmstsc_session::SoundHandlerFactory>,
 ) -> (tokio::sync::mpsc::Receiver<rmstsc_session::SessionEvent>, tokio_util::sync::CancellationToken) {
+    start_client_as(addr, user, "right", pin, sound)
+}
+
+/// As [`start_client_with`], with the password `password`.
+pub(crate) fn start_client_as(
+    addr: std::net::SocketAddr,
+    user: &str,
+    password: &str,
+    pin: [u8; 32],
+    sound: Option<rmstsc_session::SoundHandlerFactory>,
+) -> (tokio::sync::mpsc::Receiver<rmstsc_session::SessionEvent>, tokio_util::sync::CancellationToken) {
     let target = rmstsc_session::Target {
         host: addr.ip().to_string(),
         port: addr.port(),
         username: user.to_owned(),
         domain: None,
-        password: rmstsc_session::Secret::new("right".to_owned()),
+        password: rmstsc_session::Secret::new(password.to_owned()),
         width: WIDTH,
         height: HEIGHT,
         accept_invalid_certificate: false,
@@ -1148,7 +1165,7 @@ fn start_client_with(
     (rx, close)
 }
 
-async fn wait_for_event(rx: &mut tokio::sync::mpsc::Receiver<rmstsc_session::SessionEvent>, what: impl Fn(&rmstsc_session::SessionEvent) -> bool) {
+pub(crate) async fn wait_for_event(rx: &mut tokio::sync::mpsc::Receiver<rmstsc_session::SessionEvent>, what: impl Fn(&rmstsc_session::SessionEvent) -> bool) {
     while let Some(event) = rx.recv().await {
         if what(&event) {
             return;
@@ -1249,7 +1266,7 @@ fn after_an_account_change_the_cookie_is_cleared_and_a_resumed_session_is_not_ke
 
 /// The client's connection, as the server's clipboard channel makes it: a share of the user
 /// agent's clipboard, its backend brought up as the channel does.
-fn client_share(service: &SessionService, client: &ClientEnd) -> (Box<dyn crate::ClipboardShare>, Box<dyn ironrdp_cliprdr::backend::CliprdrBackend>) {
+pub(crate) fn client_share(service: &SessionService, client: &ClientEnd) -> (Box<dyn crate::ClipboardShare>, Box<dyn ironrdp_cliprdr::backend::CliprdrBackend>) {
     use crate::ClipboardAccess as _;
     let share = service.user_agent().clipboard().share(Box::new(client.clone())).unwrap();
     let mut backend = share.backend();

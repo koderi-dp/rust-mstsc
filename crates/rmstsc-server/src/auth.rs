@@ -55,6 +55,15 @@ pub enum Authentication {
     /// the account let in is decided as under [`Authentication::SessionAccount`], each user name
     /// standing for the SID `sids` gives it. Never built from a command line.
     SessionAccountForTests { accounts: Vec<Credentials>, sids: Vec<(String, Sid)>, allowed: Arc<dyn AllowedAccount> },
+    /// Real Windows sessions (plan 6, stage 2): the OS checks the password inside CredSSP, as
+    /// under [`Authentication::SessionUser`], and every logon it lets in is handed to Windows
+    /// (`crate::sessions::LogonHandoff`), which decides whether the account may log on and in
+    /// which session. A refused password never reaches Windows' logon. The server issues no
+    /// reconnect cookie in this mode (a cookie would skip the logon Windows needs).
+    WindowsSessions(Arc<dyn crate::sessions::LogonHandoff>),
+    /// For tests only: as [`Authentication::WindowsSessions`], but CredSSP checks the client
+    /// against `accounts` itself (no OS involved). Never built from a command line.
+    WindowsSessionsForTests { accounts: Vec<Credentials>, handoff: Arc<dyn crate::sessions::LogonHandoff> },
 }
 
 impl core::fmt::Debug for Authentication {
@@ -62,6 +71,8 @@ impl core::fmt::Debug for Authentication {
         match self {
             Self::SessionUser => f.write_str("SessionUser"),
             Self::SessionAccount(_) => f.write_str("SessionAccount(..)"),
+            Self::WindowsSessions(_) => f.write_str("WindowsSessions(..)"),
+            Self::WindowsSessionsForTests { accounts, .. } => f.debug_struct("WindowsSessionsForTests").field("accounts", accounts).finish_non_exhaustive(),
             Self::SessionAccountForTests { accounts, sids, .. } => {
                 f.debug_struct("SessionAccountForTests").field("accounts", accounts).field("sids", sids).finish_non_exhaustive()
             }
@@ -272,6 +283,42 @@ impl<C: AccountChecker> CredentialValidator for AllowedAccountValidator<C> {
         origin: CredentialOrigin,
     ) -> Result<CredentialDecision, CredentialValidationError> {
         validate_allowed_account(&self.allowed, &self.checker, credentials, origin).await
+    }
+}
+
+/// Hands every logon CredSSP authenticated to Windows (`crate::sessions::LogonHandoff`); only
+/// credentials CredSSP delegated count.
+pub(crate) struct HandoffValidator {
+    pub handoff: Arc<dyn crate::sessions::LogonHandoff>,
+}
+
+#[async_trait::async_trait]
+impl CredentialValidator for HandoffValidator {
+    async fn validate(&self, _credentials: &Credentials) -> Result<CredentialDecision, CredentialValidationError> {
+        Ok(CredentialDecision::Reject)
+    }
+
+    async fn validate_received(
+        &self,
+        credentials: &Credentials,
+        origin: CredentialOrigin,
+    ) -> Result<CredentialDecision, CredentialValidationError> {
+        if origin != CredentialOrigin::CredSspDelegated {
+            warn!("logon refused: the credentials did not come through CredSSP");
+            return Ok(CredentialDecision::Reject);
+        }
+        // Our copy, wiped when dropped (the server's own copy is not ours to wipe).
+        let delegated = crate::sessions::DelegatedCredentials::new(&credentials.username, credentials.domain.as_deref().unwrap_or(""), &credentials.password);
+        let handoff = self.handoff.clone();
+        // Looking the account up and announcing the logon may block.
+        match tokio::task::spawn_blocking(move || handoff.delegated(delegated)).await.map_err(CredentialValidationError::new)? {
+            Ok(()) => Ok(CredentialDecision::Accept),
+            Err(error) => {
+                // The handoff's errors name no user.
+                info!(%error, "logon refused: it cannot be handed to Windows");
+                Ok(CredentialDecision::Reject)
+            }
+        }
     }
 }
 

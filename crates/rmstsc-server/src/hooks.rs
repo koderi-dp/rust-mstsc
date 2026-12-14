@@ -22,9 +22,47 @@ pub(crate) struct Hooks {
     pub injector: Option<SharedInput>,
     /// Which connection carries the session, for ending it when the client is stuck.
     pub connections: Arc<Connections>,
+    /// Real Windows sessions: told of each logon's client, its data, and the end of its
+    /// connection (see `crate::sessions`).
+    pub handoff: Option<Arc<dyn crate::sessions::LogonHandoff>>,
 }
 
 impl ConnectionHandler for Hooks {
+    /// Refuses nothing; tells the Windows sessions whose logon comes next.
+    fn logon_refusal(&mut self, peer: SocketAddr) -> Option<ironrdp_server::NStatusCode> {
+        if let Some(handoff) = &self.handoff {
+            handoff.before_logon(peer);
+        }
+        None
+    }
+
+    fn on_client_session_config(
+        &mut self,
+        flags: ironrdp_pdu::rdp::client_info::ClientInfoFlags,
+        performance_flags: ironrdp_pdu::rdp::client_info::PerformanceFlags,
+        keyboard_layout: u32,
+        keyboard_type: ironrdp_pdu::gcc::KeyboardType,
+        keyboard_subtype: u32,
+        keyboard_functional_keys_count: u32,
+        ime_file_name: &str,
+        desktop_size: ironrdp_server::DesktopSize,
+    ) -> ironrdp_server::ServerResult<()> {
+        if let Some(handoff) = &self.handoff {
+            handoff.client_data(crate::sessions::ClientData {
+                flags: flags.bits(),
+                performance_flags: performance_flags.bits(),
+                keyboard_layout,
+                keyboard_type: keyboard_type.into(),
+                keyboard_subtype,
+                keyboard_function_keys: keyboard_functional_keys_count,
+                ime_file_name: ime_file_name.to_owned(),
+                desktop_width: desktop_size.width,
+                desktop_height: desktop_size.height,
+            });
+        }
+        Ok(())
+    }
+
     fn on_authenticated(&mut self, success: bool, _reason: Option<&str>) {
         // The reason is left out of the log: it comes from the authentication crates, whose
         // messages are not audited for what they may contain.
@@ -70,6 +108,9 @@ impl ConnectionHandler for Hooks {
             "connection ended"
         );
         crate::input::release_all(self.injector.as_ref());
+        if let Some(handoff) = &self.handoff {
+            handoff.connection_ended(peer);
+        }
         PostConnectionAction::Continue
     }
 }
@@ -106,6 +147,7 @@ mod tests {
             stats,
             injector: None,
             connections,
+            handoff: None,
         };
         let mut info = ConnectionInfo::new(0x409, ironrdp_pdu::gcc::KeyboardType::IBM_ENHANCED, String::new());
         info.peer_addr = Some(peer);

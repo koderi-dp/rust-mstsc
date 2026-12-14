@@ -23,6 +23,10 @@ ironrdp-svc.workspace = true
 # The clipboard channel's backend interface (task 5), and the sound channel's formats and handler.
 ironrdp-cliprdr.workspace = true
 ironrdp-rdpsnd.workspace = true
+# The control pipe to IronRDP's TermService protocol provider (plan 6, `sessions`).
+ironrdp-wtsprotocol-ipc.workspace = true
+# The credentials handed to the provider are wiped when dropped.
+zeroize = "1"
 # H.264 encoded on the CPU (task 3), built from the bundled OpenH264 sources (BSD-2-Clause) with the
 # C++ compiler the MSVC toolchain already has; no assembly without NASM. A build from source carries
 # no patent licence from Cisco (that covers only Cisco's own binaries). Task 4 replaces it on Windows

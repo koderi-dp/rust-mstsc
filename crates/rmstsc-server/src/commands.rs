@@ -10,13 +10,17 @@ use std::time::Duration;
 use anyhow::Context as _;
 use rmstsc_platform::service::{ServiceContext, ServiceControl};
 use rmstsc_server::service::install::{InstallOptions, ThisMachine, UninstallOptions};
-use rmstsc_server::service::{self, ConsoleSession, Control, PipeLauncher, SERVICE_NAME, SERVICE_PORT, ServiceHost, ServiceOptions, ServiceParts};
+use rmstsc_server::service::{
+    self, ConsoleSession, Control, PipeLauncher, SERVICE_NAME, SERVICE_PORT, Serve, ServiceHost, ServiceOptions, ServiceParts, WindowsSessionsParts,
+};
+use rmstsc_server::sessions::{PlatformControlPipe, WindowsSessionsConfig};
 use tracing::error;
 
 #[derive(clap::Subcommand, Debug)]
 pub enum Command {
     /// Run as the Windows service. The service manager starts this (see `install`); it is not
-    /// started by hand.
+    /// started by hand. Each logon is handed to Windows' Remote Desktop service, through IronRDP's
+    /// protocol provider registered as a listener, and gets a Windows session of its own.
     Service(ServiceArgs),
     /// Register the service with the service manager, from an elevated prompt: automatic start,
     /// restarted on failure, its data directory readable by SYSTEM and Administrators only. The
@@ -59,7 +63,8 @@ pub struct ServiceArgs {
     #[arg(long)]
     no_udp: bool,
     /// Development only (plan 6, stage 1): serve the session attached to the console, and let in
-    /// only the account logged on there. Not a product.
+    /// only the account logged on there, instead of handing each logon to Windows' Remote Desktop
+    /// service as a Windows session of its own (the default). Not a product.
     #[arg(long, hide = true)]
     dev_console_session: bool,
 }
@@ -242,8 +247,15 @@ fn run_service(args: ServiceArgs) -> anyhow::Result<()> {
     let program = std::env::current_exe().context("cannot tell this program's path")?;
     let main = Box::new(move |context: ServiceContext| -> anyhow::Result<()> {
         service::log::init(&data_dir, "service.log").with_context(|| format!("cannot write the log in {}", data_dir.display()))?;
+        let serve = if options.console_session {
+            Serve::SessionOf(Arc::new(ConsoleSession))
+        } else {
+            // Made before anything else, so that a pipe someone else holds fails the start.
+            let pipe = PlatformControlPipe::create().context("cannot make the control pipe for Windows' Remote Desktop service")?;
+            Serve::WindowsSessions(WindowsSessionsParts { config: WindowsSessionsConfig::platform(Some(options.port)), pipe: Arc::new(pipe) })
+        };
         let parts = ServiceParts {
-            sessions: options.console_session.then(|| Arc::new(ConsoleSession) as Arc<dyn service::SessionSource>),
+            serve,
             launcher: Arc::new(PipeLauncher::new(program, Some(data_dir.clone()))),
             attention: Some(Arc::new(rmstsc_server::attention::PlatformAttention)),
         };
