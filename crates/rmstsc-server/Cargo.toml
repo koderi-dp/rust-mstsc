@@ -50,6 +50,9 @@ getrandom = "0.3"
 # The computer name for the certificate; already in the lock file.
 gethostname = "=1.1.0"
 async-trait = "0.1"
+# The own transport (plan 7): QUIC with rustls on aws-lc-rs only; its TLS configuration is built
+# here by hand (`certificate`), never by quinn's convenience constructors.
+quinn.workspace = true
 tokio = { workspace = true, features = ["signal"] }
 tracing.workspace = true
 tracing-subscriber = "0.3"

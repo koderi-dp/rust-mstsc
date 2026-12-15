@@ -15,6 +15,8 @@ const KEY_FILE: &str = "server-key.pem";
 /// The certificate and what the server needs from it.
 pub struct Identity {
     pub acceptor: TlsAcceptor,
+    /// The same certificate for QUIC's TLS 1.3 (the own transport, plan 7).
+    pub quic: Arc<rustls::ServerConfig>,
     /// The certificate's public key, which CredSSP binds the logon to.
     pub public_key: Vec<u8>,
     /// SHA-256 over the certificate's DER bytes, as the client shows and pins it.
@@ -51,7 +53,8 @@ pub fn load_or_create(dir: &Path) -> anyhow::Result<Identity> {
     let leaf = identity.certs.first().context("the certificate file holds no certificate")?;
     let sha256: [u8; 32] = sha2::Sha256::digest(leaf.as_ref()).into();
     let acceptor = tls_acceptor(&identity)?;
-    Ok(Identity { acceptor, public_key: identity.pub_key.clone(), sha256, created, cert_path })
+    let quic = Arc::new(quic_tls(&identity)?);
+    Ok(Identity { acceptor, quic, public_key: identity.pub_key.clone(), sha256, created, cert_path })
 }
 
 /// The SHA-256 of the certificate kept in `dir`, without making one: `None` when there is none
@@ -84,6 +87,23 @@ fn tls_acceptor(identity: &TlsIdentityCtx) -> anyhow::Result<TlsAcceptor> {
         .with_single_cert(identity.certs.clone(), identity.priv_key.clone_key())
         .context("the certificate and its key do not fit together")?;
     Ok(TlsAcceptor::from(Arc::new(config)))
+}
+
+/// QUIC's TLS: 1.3 only (QUIC has no other), aws-lc-rs named, the application protocol
+/// [`crate::quic::ALPN`] and nothing else, no client certificates, no key log, and no early data
+/// (set here, not left to a default): a logon must never be replayable. Never `quinn`'s
+/// convenience constructors, which pick a provider themselves and accept 0-RTT.
+fn quic_tls(identity: &TlsIdentityCtx) -> anyhow::Result<rustls::ServerConfig> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .context("TLS 1.3 for QUIC")?
+        .with_no_client_auth()
+        .with_single_cert(identity.certs.clone(), identity.priv_key.clone_key())
+        .context("the certificate and its key do not fit together")?;
+    config.alpn_protocols = vec![crate::quic::ALPN.to_vec()];
+    config.max_early_data_size = 0;
+    Ok(config)
 }
 
 /// An RSA 2048 key (what Windows' own RDP certificate uses, so every client takes it) and a
@@ -153,6 +173,19 @@ mod tests {
         let second = load_or_create(&dir).expect("second run");
         assert!(second.created);
         assert_ne!(first.sha256, second.sha256);
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn quic_gets_the_same_certificate_with_tls_1_3_our_protocol_name_and_no_early_data() {
+        let dir = temp_dir("quic");
+        let identity = load_or_create(&dir).expect("first run");
+        let quic = &identity.quic;
+        assert_eq!(quic.max_early_data_size, 0, "no 0-RTT: a logon must never be replayable");
+        assert_eq!(quic.alpn_protocols, vec![b"rmstsc/1".to_vec()]);
+        assert!(!quic.key_log.will_log("CLIENT_RANDOM"), "no key log");
+        // What QUIC needs of it: TLS 1.3 with the provider named.
+        assert!(quinn::crypto::rustls::QuicServerConfig::try_from(quic.clone()).is_ok());
         drop(std::fs::remove_dir_all(&dir));
     }
 

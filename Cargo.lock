@@ -5220,6 +5220,7 @@ dependencies = [
  "ironrdp-svc",
  "ironrdp-wtsprotocol-ipc",
  "openh264",
+ "quinn",
  "rcgen",
  "rmstsc-chaos",
  "rmstsc-platform",

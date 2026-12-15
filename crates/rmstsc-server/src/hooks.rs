@@ -82,8 +82,10 @@ impl ConnectionHandler for Hooks {
         {
             throttle.succeeded(peer.ip());
         }
-        self.connections.session_started(info.peer_addr);
+        // The connection is found by its tag: another one can have the same address and port.
+        self.connections.session_started_tagged(info.tag, info.peer_addr);
         info!(peer = ?info.peer_addr, resumed = info.auto_reconnect, "session started");
+        let mut refused = false;
         // A verified cookie may have skipped the logon check: the session goes on only if the
         // account it was issued to still owns the served session.
         if info.auto_reconnect
@@ -91,6 +93,7 @@ impl ConnectionHandler for Hooks {
             && !resume.may_resume()
         {
             warn!(peer = ?info.peer_addr, "a session resumed with the reconnect cookie is ended: its account does not own the served session");
+            refused = true;
             if let Some(kill) = self.connections.current() {
                 kill.kill(crate::liveness::Ended::ByService);
             }
@@ -98,9 +101,16 @@ impl ConnectionHandler for Hooks {
         // In Windows sessions: the logon handed to Windows, or the dropped link it rejoins.
         if let Some(handoff) = &self.handoff
             && !handoff.session_started(info.peer_addr, info.auto_reconnect)
-            && let Some(kill) = self.connections.current()
         {
-            kill.kill(crate::liveness::Ended::ByService);
+            refused = true;
+            if let Some(kill) = self.connections.current() {
+                kill.kill(crate::liveness::Ended::ByService);
+            }
+        }
+        // The logon is accepted: a QUIC connection with this tag (and only it) is no longer held
+        // to what a connection may do before its logon.
+        if !refused {
+            self.connections.logged_on(info.tag);
         }
         // A client that replaced another starts with nothing held.
         crate::input::release_all(self.injector.as_ref());
@@ -111,6 +121,7 @@ impl ConnectionHandler for Hooks {
     /// the client closed its socket in order ([`closed_by_the_client`]); otherwise the link
     /// dropped (the OS gave up on it, a reset, the stall watch).
     fn on_disconnected(&mut self, peer: SocketAddr, duration: Duration, error: Option<&ServerError>) -> PostConnectionAction {
+        ServerStats::bump(&self.stats.connections_ended);
         info!(
             %peer,
             seconds = duration.as_secs(),
@@ -197,6 +208,78 @@ mod tests {
         // Wrapped in another error, as the connector's read wraps rustls' end of stream.
         let wrapped = ServerError::io("read", Error::other(Error::new(ErrorKind::UnexpectedEof, "peer closed connection without sending TLS close_notify")));
         assert!(closed_by_the_client(&wrapped));
+    }
+
+    fn hooks(connections: Arc<Connections>) -> Hooks {
+        Hooks {
+            resume: None,
+            throttle: Arc::new(Mutex::new(LogonThrottle::new(crate::ThrottlePolicy::default()))),
+            stats: Arc::new(ServerStats::default()),
+            injector: None,
+            connections,
+            handoff: None,
+        }
+    }
+
+    fn logon(hooks: &mut Hooks, tag: u64, peer: SocketAddr) {
+        let mut info = ConnectionInfo::new(0x409, ironrdp_pdu::gcc::KeyboardType::IBM_ENHANCED, String::new());
+        info.peer_addr = Some(peer);
+        info.tag = tag;
+        hooks.on_connection_info(&info);
+    }
+
+    /// Plan 7: a TCP session logged on, and a QUIC connection from the same address with the same
+    /// port number waiting before its logon. The TCP logon does not let the QUIC connection go;
+    /// only its own logon, found by its tag, does. (The kill switch of the session is found by the
+    /// tag too.)
+    #[test]
+    fn a_quic_connection_is_never_unlocked_by_another_connections_logon() {
+        let stats = Arc::new(ServerStats::default());
+        let connections = Arc::new(Connections::default());
+        let peer: SocketAddr = "10.0.0.9:50000".parse().unwrap();
+        let (tcp, quic) = (Arc::new(KillSwitch::new(stats.clone())), Arc::new(KillSwitch::new(stats)));
+        connections.opened_tagged(peer, 1, &tcp);
+        let link = Arc::new(crate::quic::LinkState::new(2));
+        connections.quic_opened(&link);
+        connections.opened_tagged(peer, 2, &quic);
+        link.handed();
+        let mut hooks = hooks(connections.clone());
+
+        logon(&mut hooks, 1, peer);
+        assert_eq!(link.phase(), crate::quic::Phase::Handed, "still held to the limits");
+        assert!(Arc::ptr_eq(&connections.current().unwrap(), &tcp), "the TCP connection carries the session");
+        // An untagged logon from that address does not reach it either.
+        logon(&mut hooks, 0, peer);
+        assert_eq!(link.phase(), crate::quic::Phase::Handed);
+
+        logon(&mut hooks, 2, peer);
+        assert_eq!(link.phase(), crate::quic::Phase::LoggedOn);
+        assert!(Arc::ptr_eq(&connections.current().unwrap(), &quic));
+    }
+
+    #[test]
+    fn a_quic_connection_whose_logon_the_service_refuses_stays_locked() {
+        struct Refuse;
+        impl crate::sessions::LogonHandoff for Refuse {
+            fn delegated(&self, _credentials: crate::sessions::DelegatedCredentials) -> std::io::Result<()> {
+                Ok(())
+            }
+
+            fn session_started(&self, _peer: Option<SocketAddr>, _resumed: bool) -> bool {
+                false
+            }
+        }
+        let stats = Arc::new(ServerStats::default());
+        let connections = Arc::new(Connections::default());
+        let peer: SocketAddr = "10.0.0.9:50000".parse().unwrap();
+        let kill = Arc::new(KillSwitch::new(stats));
+        let link = Arc::new(crate::quic::LinkState::new(5));
+        connections.quic_opened(&link);
+        connections.opened_tagged(peer, 5, &kill);
+        let mut hooks = Hooks { handoff: Some(Arc::new(Refuse)), ..hooks(connections) };
+        logon(&mut hooks, 5, peer);
+        assert_eq!(kill.ended(), Some(Ended::ByService));
+        assert_ne!(link.phase(), crate::quic::Phase::LoggedOn);
     }
 
     #[test]

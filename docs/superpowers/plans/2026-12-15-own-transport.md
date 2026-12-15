@@ -706,20 +706,20 @@ flags on the wire for a supplied stream, a connector that returns an error, a re
 `certificate.rs`, `main.rs`, `service.rs`, `service/install.rs`); `rmstsc-platform`
 (`install.rs`, the firewall rule's name and port).
 
-- [ ] The endpoint on its own thread, with the server's certificate, `rmstsc/1`, early data
+- [x] The endpoint on its own thread, with the server's certificate, `rmstsc/1`, early data
   off (set explicitly), migration on, keep-alive 1 s, idle time 75 s, datagrams off.
-- [ ] The limits of recommendation 9: Retry for every unvalidated address; connections not
+- [x] The limits of recommendation 9: Retry for every unvalidated address; connections not
   yet logged on limited in all and per address; 5 s for the handshake, 5 s to open the session
   stream, the logon's own deadline; one stream and nothing else before the logon.
-- [ ] A connection is handed to IronRDP, and counted by the logon throttle, only when its
+- [x] A connection is handed to IronRDP, and counted by the logon throttle, only when its
   session stream is opened; a handshake that is closed again counts nothing.
-- [ ] The connection source returns TCP and QUIC connections as one boxed stream type, each
+- [x] The connection source returns TCP and QUIC connections as one boxed stream type, each
   through the address policy and the logon throttle; cancel safety as the fork's trait demands
   (accepted connections wait in the source's own queue).
-- [ ] When the logon is accepted the connection with that tag is marked; when the RDP session
+- [x] When the logon is accepted the connection with that tag is marked; when the RDP session
   ends, for any reason, the QUIC connection is ended as "Ending" in the design says, and a
   closed QUIC connection ends the RDP session.
-- [ ] `--quic-port`, `--no-own-transport`; while decision 5 stands, `--own-transport` turns it
+- [x] `--quic-port`, `--no-own-transport`; while decision 5 stands, `--own-transport` turns it
   on. `install --firewall` adds `rmstsc-server-QUIC-In` to its record and `uninstall` removes
   exactly it.
 - [ ] RDP's UDP side channel is not offered on a connection that came by QUIC.
@@ -747,6 +747,41 @@ flags on the wire for a supplied stream, a connector that returns an error, a re
 - `plain_tcp_clients_are_served_as_before` (the existing tests, untouched, are this).
 
 **Done:** `just check`, `just test`, `just e2e` pass; the new tests pass on Linux in CI.
+
+Done 2026-12-15 on the laptop (ARM64). `rmstsc-server`'s module `quic`: the endpoint on the
+thread `rmstsc-quic` with a runtime of its own; QUIC's TLS built by hand in `certificate.rs` from
+the server's certificate (TLS 1.3, aws-lc-rs named, `rmstsc/1`, `max_early_data_size = 0`);
+migration on, keep-alive 1 s, idle time 75 s, no datagrams, and before the logon room for one
+stream more of each kind, which closes the connection (with no room a peer's extra stream would
+wait unseen). `QuicLimits`: 5 s, 5 s, a logon within 90 s of the hand-over (IronRDP's 60 s for
+negotiation and authentication plus its 30 s for the rest, private constants there), 16 waiting
+in all and 2 per address (IPv6 per /64); a Retry for every address not yet validated. The
+connection source yields `GuardedStream<Transport>`, an enum of a TCP connection and a QUIC
+session stream rather than a box, through the address policy and the throttle as before. Every
+connection gets a tag from one count; `Connections` finds the session's kill switch and the
+QUIC connection by tag (by address only for tag 0, which this server never gives), and the
+hooks let the QUIC connection with the logon's tag go once the cookie and hand-off checks pass.
+The ending runs when IronRDP shuts the stream down (it does so after a deliberate end and lets
+go of the stream only later) or drops it: finish, at most 1 s for the acknowledgement, then a
+close with a `CloseCode`, defined once in `quic/mod.rs` (0 the session ended, 1 to 4 the
+service's `EndReason`s, 5 ended by the server, 6 the client stalled, 16 refused, 17 no session
+stream, 18 logon timed out, 19 an unexpected stream, 32 the server stopping). A read on a
+connection the client closed fails as an end of stream, as TCP's orderly close does, and an
+idle time-out as a time-out. A QUIC connection has the kill switch but no bound on a stuck write
+(section 8's rule is task 6). Flags `--own-transport`, `--no-own-transport` and `--quic-port` on
+plan 5's server and on the service; `install --firewall` adds `rmstsc-server-QUIC-In` (UDP, the
+QUIC port, like the other two rules) when the service's options turn the own transport on, and
+`uninstall --firewall` removes it by name; `rmstsc-platform` needed no change. `rmstsc-session`
+got `IronRdpEngine::new_with_stream_connector`, which the tests use and task 5 will. Tests: 11
+end to end in `tests/e2e_quic.rs` (added to `just e2e`) and 11 unit tests; each named test was
+seen to fail with the mechanism under it broken (15 breakages, `docs/verification.md`).
+Deviations: `a_quic_connection_is_never_unlocked_by_another_connections_logon` is a unit test of
+the hooks and `Connections`, since our client's TCP source port cannot be chosen; the counters
+of Retries and refusals count datagrams (with the post-quantum key share a client's first flight
+is two). Open: the last box. Over QUIC our client asks for no UDP side channel and none is set
+up (tested), but the server still advertises it in its connection data, and would set one up
+for a client that asked over QUIC: the offer is one setting for the whole server in
+`ironrdp-server`, so turning it off per connection needs a small fork change. Linux in CI.
 
 ### Task 5: The client chooses QUIC and falls back to TCP
 

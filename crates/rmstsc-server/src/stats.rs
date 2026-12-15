@@ -15,6 +15,9 @@ pub struct ServerStats {
     pub logons_failed: AtomicU64,
     /// Sessions that started.
     pub sessions_started: AtomicU64,
+    /// Connections that ended after the server took them on (whatever their end, logged on or
+    /// not).
+    pub connections_ended: AtomicU64,
     /// Sessions that started from the reconnect cookie the server had issued.
     pub sessions_resumed_with_cookie: AtomicU64,
     /// Connections ended because a write to the client made no progress for the stall limit.
@@ -29,6 +32,23 @@ pub struct ServerStats {
     /// Sessions the service ended because the account that logged on no longer owns the session
     /// it serves.
     pub sessions_ended_by_service: AtomicU64,
+    /// QUIC: Retries sent to addresses that had not proved themselves yet (one per Initial
+    /// datagram: a client whose first flight is two datagrams gets two).
+    pub quic_retries: AtomicU64,
+    /// QUIC: refusals because enough connections were waiting for their logon (in all or from the
+    /// address); one per Initial datagram, as for Retries.
+    pub quic_refused: AtomicU64,
+    /// QUIC: handshakes that completed.
+    pub quic_handshakes: AtomicU64,
+    /// QUIC: handshakes dropped because they did not complete in time.
+    pub quic_handshakes_timed_out: AtomicU64,
+    /// QUIC: connections closed because they opened no session stream in time.
+    pub quic_no_session_stream: AtomicU64,
+    /// QUIC: connections closed because they opened more than the session stream before their
+    /// logon.
+    pub quic_unexpected_streams: AtomicU64,
+    /// QUIC: connections closed because their logon did not finish in time.
+    pub quic_logons_timed_out: AtomicU64,
     /// Keyboard events received (any kind).
     pub keyboard_events: AtomicU64,
     /// Mouse events received (any kind).

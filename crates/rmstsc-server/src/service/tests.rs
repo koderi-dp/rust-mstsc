@@ -17,7 +17,7 @@ use rmstsc_platform::install::{FirewallRule, Protocol, RegistryKey, RegistryValu
 use rmstsc_platform::logon::AccountCheck;
 use rmstsc_platform::session::{SessionUser, Sid};
 
-use super::install::{self, FIREWALL_TCP_RULE, FIREWALL_UDP_RULE, InstallOptions, InstallTarget, UninstallOptions};
+use super::install::{self, FIREWALL_QUIC_RULE, FIREWALL_TCP_RULE, FIREWALL_UDP_RULE, InstallOptions, InstallTarget, UninstallOptions};
 use super::*;
 use crate::auth::{AccountChecker, AllowedAccount, validate_allowed_account};
 use crate::link::memory::{self, Cut};
@@ -999,6 +999,68 @@ fn install_and_uninstall_write_and_remove_exactly_their_own_entries() {
     let mut machine = before.clone();
     install::install(&mut machine, &InstallOptions { udp: false, ..with_firewall }).unwrap();
     assert!(machine.rules.contains_key(FIREWALL_TCP_RULE) && !machine.rules.contains_key(FIREWALL_UDP_RULE));
+}
+
+/// Plan 7: with the own transport on, `install --firewall` adds the QUIC rule (UDP, the QUIC port,
+/// for this program, Domain and Private networks like the other two) and `uninstall --firewall`
+/// takes exactly it off again, with the others; without the own transport there is none.
+#[test]
+fn install_and_uninstall_write_and_remove_the_quic_rule() {
+    let program = PathBuf::from(r"C:\Program Files\rmstsc\rmstsc-server.exe");
+    let data = PathBuf::from(r"C:\ProgramData\rmstsc-server");
+    let mut machine = FakeMachine::default();
+    machine.rules.insert(
+        "Other-In".into(),
+        FirewallRule { name: "Other-In".into(), program: "other.exe".into(), protocol: Protocol::Udp, port: 4391, any_network: false },
+    );
+    machine.dirs.insert(PathBuf::from(r"C:\ProgramData"));
+    let before = machine.clone();
+    let options = InstallOptions {
+        program: program.clone(),
+        data_dir: data.clone(),
+        service_args: vec!["--port".into(), "3391".into(), "--own-transport".into(), "--dev-console-session".into()],
+        port: 3391,
+        udp: true,
+        firewall: true,
+        any_network: false,
+        allow_ctrl_alt_del: false,
+        display_dir: PathBuf::from(r"C:\ProgramData\IronRDPDisplay"),
+        restart_termservice: false,
+        trust_driver_certificate: false,
+    };
+    let done = install::install(&mut machine, &options).unwrap();
+    let quic = &machine.rules[FIREWALL_QUIC_RULE];
+    assert_eq!((quic.protocol, quic.port, &quic.program, quic.any_network), (Protocol::Udp, 4391, &program, false), "the port plus 1000");
+    assert_eq!(machine.rules.len(), before.rules.len() + 3);
+    assert!(done.iter().any(|line| line.contains(FIREWALL_QUIC_RULE) && line.contains("4391")), "{done:?}");
+
+    let uninstall = UninstallOptions { data_dir: data.clone(), firewall: true, remove_data: false, restart_termservice: false };
+    let done = install::uninstall(&mut machine, &uninstall).unwrap();
+    assert!(done.iter().any(|line| line.contains(FIREWALL_QUIC_RULE)), "{done:?}");
+    assert_eq!(machine.rules, before.rules, "exactly the service's rules are gone; another program's rule on the same port stays");
+
+    // A port of its own; and a refused QUIC rule takes the service and the rules before it off.
+    let mut machine = before.clone();
+    let with_port = InstallOptions {
+        service_args: vec!["--port".into(), "3391".into(), "--own-transport".into(), "--quic-port".into(), "4500".into(), "--dev-console-session".into()],
+        ..options.clone()
+    };
+    install::install(&mut machine, &with_port).unwrap();
+    assert_eq!(machine.rules[FIREWALL_QUIC_RULE].port, 4500);
+    let mut machine = before.clone();
+    machine.refuse_rule = Some(FIREWALL_QUIC_RULE.into());
+    assert!(install::install(&mut machine, &options).is_err());
+    assert_eq!(machine.rules, before.rules, "no rule left behind");
+    assert!(!machine.services.contains_key(SERVICE_NAME));
+
+    // Without the own transport (the default), or with it turned off: no QUIC rule.
+    for args in [vec!["--port", "3391", "--dev-console-session"], vec!["--port", "3391", "--own-transport", "--no-own-transport", "--dev-console-session"]] {
+        let mut machine = before.clone();
+        let off = InstallOptions { service_args: args.into_iter().map(Into::into).collect(), ..options.clone() };
+        install::install(&mut machine, &off).unwrap();
+        assert!(!machine.rules.contains_key(FIREWALL_QUIC_RULE));
+        assert!(machine.rules.contains_key(FIREWALL_TCP_RULE) && machine.rules.contains_key(FIREWALL_UDP_RULE));
+    }
 }
 
 fn sas_install_options(data: &Path, allow_ctrl_alt_del: bool) -> InstallOptions {

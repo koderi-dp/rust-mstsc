@@ -70,6 +70,16 @@ pub struct ServiceArgs {
     /// Do not offer the UDP side channel: everything goes over TCP.
     #[arg(long)]
     no_udp: bool,
+    /// Also take RDP inside QUIC on UDP --quic-port (the own transport). Off by default until it
+    /// has been measured under loss.
+    #[arg(long, conflicts_with = "no_own_transport")]
+    own_transport: bool,
+    /// Do not take QUIC: no UDP port is opened for it (the default for now).
+    #[arg(long)]
+    no_own_transport: bool,
+    /// The UDP port for QUIC. Default: the service's port plus 1000.
+    #[arg(long, value_name = "PORT")]
+    quic_port: Option<u16>,
     /// Development only (plan 6, stage 1): serve the session attached to the console, and let in
     /// only the account logged on there, instead of handing each logon to Windows' Remote Desktop
     /// service as a Windows session of its own (the default). Not a product.
@@ -95,6 +105,8 @@ impl ServiceArgs {
             options.encoder = rmstsc_server::h264::EncoderPreference::Cpu;
         }
         options.udp = !self.no_udp;
+        options.own_transport = self.own_transport && !self.no_own_transport;
+        options.quic_port = self.quic_port;
         options.console_session = self.dev_console_session;
         options
     }
@@ -117,11 +129,17 @@ impl ServiceArgs {
             (self.no_h264, "--no-h264"),
             (self.no_gpu_encode, "--no-gpu-encode"),
             (self.no_udp, "--no-udp"),
+            (self.own_transport, "--own-transport"),
+            (self.no_own_transport, "--no-own-transport"),
             (self.dev_console_session, "--dev-console-session"),
         ] {
             if on {
                 args.push(flag.into());
             }
+        }
+        if let Some(port) = self.quic_port {
+            args.push("--quic-port".into());
+            args.push(port.to_string().into());
         }
         args
     }
@@ -428,6 +446,30 @@ mod tests {
         let cli = Cli::try_parse_from(["rmstsc-server", "recover", "--restart-termservice"]).unwrap();
         assert!(matches!(cli.command, Some(Command::Recover(RecoverArgs { restart_termservice: true }))));
         assert!(Cli::command().render_long_help().to_string().contains("recover"));
+    }
+
+    /// Plan 7: the own transport is off unless asked for (decision 5), on the RDP port plus 1000
+    /// unless --quic-port says otherwise, for plan 5's server and the service alike.
+    #[test]
+    fn the_own_transport_is_off_unless_asked_and_its_options_reach_the_services_command_line() {
+        let cli = Cli::try_parse_from(["rmstsc-server"]).unwrap();
+        assert!(!cli.standalone.own_transport && cli.standalone.quic_port.is_none());
+        let cli = Cli::try_parse_from(["rmstsc-server", "--own-transport", "--quic-port", "5000"]).unwrap();
+        assert!(cli.standalone.own_transport);
+        assert_eq!(cli.standalone.quic_port, Some(5000));
+        assert!(Cli::try_parse_from(["rmstsc-server", "--own-transport", "--no-own-transport"]).is_err(), "one or the other");
+
+        let cli = Cli::try_parse_from(["rmstsc-server", "service"]).unwrap();
+        let Some(Command::Service(args)) = cli.command else { panic!("the service subcommand") };
+        let options = args.options(PathBuf::from("data"));
+        assert!(!options.own_transport, "off by default");
+        let cli = Cli::try_parse_from(["rmstsc-server", "install", "--firewall", "--own-transport", "--quic-port", "4500"]).unwrap();
+        let Some(Command::Install(args)) = cli.command else { panic!("the install subcommand") };
+        let line: Vec<String> = args.service.to_args().iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(line, ["--port", "3391", "--own-transport", "--quic-port", "4500"]);
+        let options = args.service.options(PathBuf::from("data"));
+        assert!(options.own_transport);
+        assert_eq!(options.quic_port, Some(4500));
     }
 
     #[test]

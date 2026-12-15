@@ -809,6 +809,38 @@ Snapdragon laptop (ARM64), toolchain 1.100.1.
 
 Not checked: Linux and Windows x64 (CI, with the pull request).
 
+## Plan 7, task 4: the server listens for QUIC (2026-12-15)
+
+Snapdragon laptop (Windows 11 ARM64), toolchain 1.100.1, loopback only. Our client's engine with
+a stream connector of the test's own that opens the QUIC connection and its session stream
+(`crates/rmstsc-server/tests/e2e_quic.rs`); the limits tried with `quinn` clients and, for the
+Retry, a raw UDP socket that sends a captured client Initial and never answers.
+
+| Check | Result |
+|---|---|
+| `just check` (x64 and ARM64, clippy `-D warnings`) | pass |
+| `just test` | pass; `rmstsc-server` 217 unit tests (6 ignored) and 5 of the program |
+| `just e2e` | pass: 1 and 27 (`rmstsc-session`), 11 (`e2e_quic`, new, about 30 s), 51 (`e2e_server`, 1 ignored, unchanged) |
+| `e2e_quic` alone, three runs | 11 passed each time |
+| The pattern through QUIC | Bitmaps, and H.264 (OpenH264 on the server, our client's Windows decoder); one connector call each; RDP's UDP side channel not set up (the client reports it not asked for) |
+| A wrong password over QUIC | Refused once, never retried; the next attempt from the address held back as over TCP |
+| Before the logon | A second stream of either kind closes the connection (code 19); the server offers no datagrams; a handshake stalled in the client is dropped at 5 s (the test allows 4.9 to 6.5 s); no session stream: closed after 5 s (code 17) and nothing counted against the address; half a logon with 300 ms keep-alives: closed at the logon limit (3 s in the test, code 18) |
+| Retry | A sender that never answers gets a Retry (under 400 bytes, no TLS) for each Initial and nothing else; no handshake is started for it |
+| Limits | The 17th connection at once is refused, and a 3rd from one address; room again once the 16 are closed |
+| Early data | A client that would send it gets no 0-RTT keys from the server |
+| The end of a session | Cut by the server: the QUIC connection closes with code 5; a logoff told to the client: the client stops with "logged off", connects no second time, and the connection closes with code 1; the client closing its QUIC connection ends the server's session |
+| Each new test seen to fail | 15 breakages, one at a time, each caught by its test for its own reason: no Retry, no limit on waiting connections, no handshake limit, extra streams let through, datagrams offered, no session-stream limit, no logon limit, early data allowed, no close code, QUIC past the throttle, a logon letting any QUIC connection go, no QUIC firewall rule, uninstall leaving it, the flag ignored, QUIC never handed to IronRDP |
+
+Found: IronRDP shuts a connection's stream down after a deliberate end (a logoff) but keeps the
+stream a while longer, so the QUIC connection is ended at the shutdown and not only at the drop
+(the logoff test failed until then). With aws-lc-rs's post-quantum key share a client's first
+flight is two datagrams, so a Retry or a refusal goes out twice per connection.
+
+Not checked: Linux and Windows x64 (CI, with the pull request); the service with
+`--own-transport` and its firewall rule on `nuck10` (the install test runs on the fake machine
+only); a real network. The server still advertises RDP's UDP side channel to a connection that
+came by QUIC (turning that off per connection needs a fork change).
+
 ## Hardware inventory
 
 For plans 2, 3, 5 and 8. Reported only; no code uses it yet.

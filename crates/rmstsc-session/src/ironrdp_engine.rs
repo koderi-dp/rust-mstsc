@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use ironrdp_client::config::{
     CapabilitiesV8Flags, CapabilitiesV10Flags, CapabilitiesV81Flags, CapabilitiesV103Flags, CapabilitiesV104Flags,
-    CapabilitySet, ClipboardType, Config, ConfigBuilder, Destination, UdpVersion,
+    CapabilitySet, ClipboardType, Config, ConfigBuilder, Destination, StreamConnector, UdpVersion,
 };
 use ironrdp_client::output_channel::output_channel;
 use ironrdp_client::rdp::{AutoReconnectDecision, DesktopUpdate, RdpClient, RdpInputEvent, RdpOutputEvent};
@@ -350,7 +350,7 @@ pub type SoundHandlerFactory = std::sync::Arc<dyn Fn() -> Box<dyn ironrdp_rdpsnd
 
 impl IronRdpEngine {
     pub fn new(target: &Target) -> anyhow::Result<Self> {
-        Self::build(target, None)
+        Self::build(target, None, None)
     }
 
     /// Asks for the session's audio whatever `target.sound` says, and hands it to handlers made by
@@ -358,10 +358,19 @@ impl IronRdpEngine {
     /// embedder that plays it itself. The audio comes on the `RDPSND` static channel; a server that
     /// offers the dynamic audio channel instead still reaches this computer's speakers.
     pub fn new_with_sound_handler(target: &Target, handler: SoundHandlerFactory) -> anyhow::Result<Self> {
-        Self::build(target, Some(handler))
+        Self::build(target, Some(handler), None)
     }
 
-    fn build(target: &Target, sound_handler: Option<SoundHandlerFactory>) -> anyhow::Result<Self> {
+    /// Connects over the streams `connector` opens instead of TCP, for every connection of every
+    /// run (IronRDP asks it again at each reconnect); where it returns none, by TCP as usual. A
+    /// supplied stream gets no TCP socket options, no link statistics and no UDP side channel.
+    /// For tests that bring their own transport (plan 7); the client's own QUIC connector is to be
+    /// built on it.
+    pub fn new_with_stream_connector(target: &Target, connector: StreamConnector) -> anyhow::Result<Self> {
+        Self::build(target, None, Some(connector))
+    }
+
+    fn build(target: &Target, sound_handler: Option<SoundHandlerFactory>, connector: Option<StreamConnector>) -> anyhow::Result<Self> {
         if target.accept_invalid_certificate {
             tracing::warn!("server certificate validation is DISABLED; the connection is open to man-in-the-middle attacks");
         }
@@ -414,6 +423,9 @@ impl IronRdpEngine {
             // The connection does not wait for the UDP setup; see `Target::udp`.
             .with_concurrent_udp_bootstrap(true)
             .with_clipboard(if target.clipboard.is_some() { ClipboardType::Enable } else { ClipboardType::Disable });
+        if let Some(connector) = connector {
+            builder = builder.with_stream_connector(connector);
+        }
         if let Some(make) = sound_handler {
             // Attached after IronRDP's own `RDPSND` channel, which it replaces (same type).
             builder = builder.with_sound(true).with_static_channel(move |_| Some(ironrdp_rdpsnd::client::Rdpsnd::new(make())));

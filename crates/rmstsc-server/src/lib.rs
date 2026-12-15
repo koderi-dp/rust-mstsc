@@ -31,6 +31,7 @@ pub mod liveness;
 pub mod pattern;
 pub mod pointer;
 pub mod probe;
+pub mod quic;
 pub mod rate;
 pub mod refine;
 pub mod screen;
@@ -63,6 +64,7 @@ pub use rmstsc_platform::power::DisplayState;
 pub use rmstsc_platform::sound::{LoopbackEvent, LoopbackFormat, Packet as SoundPacket, SampleType, SoundError};
 pub use screen::{ScreenAccess, ScreenSource, SourceEvent};
 pub use sound::{SoundAccess, SoundSource};
+pub use quic::QuicLimits;
 pub use stats::ServerStats;
 pub use throttle::ThrottlePolicy;
 
@@ -132,6 +134,27 @@ impl std::fmt::Debug for InjectedSound {
     }
 }
 
+/// The own transport (plan 7): RDP inside QUIC connections, on UDP beside the TCP listeners.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnTransport {
+    /// The UDP addresses QUIC is taken on. An IPv6 address takes IPv6 clients only.
+    pub listen: Vec<SocketAddr>,
+    /// What a connection may do before its logon.
+    pub limits: QuicLimits,
+}
+
+impl OwnTransport {
+    /// QUIC on `listen`, with the plan's limits.
+    pub fn new(listen: Vec<SocketAddr>) -> Self {
+        Self { listen, limits: QuicLimits::default() }
+    }
+
+    /// QUIC on `port` at each of `tcp`'s addresses.
+    pub fn beside(tcp: &[SocketAddr], port: u16) -> Self {
+        Self::new(tcp.iter().map(|addr| SocketAddr::new(addr.ip(), port)).collect())
+    }
+}
+
 /// The service's Ctrl+Alt+Del (see `attention`), for [`ServerConfig::attention`].
 #[derive(Clone)]
 pub struct AttentionHandle(pub Arc<attention::SecureAttention>);
@@ -185,6 +208,9 @@ pub struct ServerConfig {
     /// instead of reaching the machine as keys (the service, plan 6 task 7). `None` (plan 5's
     /// server): every key goes to the machine.
     pub attention: Option<AttentionHandle>,
+    /// The own transport, QUIC (plan 7); `None`, the default while it is measured (decision 5):
+    /// TCP only, no UDP port opened for it.
+    pub own_transport: Option<OwnTransport>,
 }
 
 impl ServerConfig {
@@ -211,6 +237,7 @@ impl ServerConfig {
             injected_sound: None,
             udp: true,
             attention: None,
+            own_transport: None,
         }
     }
 }
@@ -322,6 +349,10 @@ impl SessionEnder {
     /// session not started yet), the connection is cut as by [`SessionEnder::end_current`]. Whether
     /// there was a session.
     pub fn end_current_with(&self, reason: EndReason) -> bool {
+        // A QUIC connection repeats the reason in its close code.
+        if let Some(kill) = self.connections.current() {
+            kill.told(reason);
+        }
         if self.disconnect.disconnect(reason.error_info()).is_err() {
             warn!("the server is gone; the client cannot be told why its session ends");
         }
@@ -393,6 +424,7 @@ pub struct Server {
     shares_clipboard: bool,
     shares_sound: bool,
     udp_port: Option<u16>,
+    quic_addrs: Vec<SocketAddr>,
 }
 
 impl Server {
@@ -426,6 +458,7 @@ impl Server {
         };
 
         let identity = certificate::load_or_create(&config.data_dir)?;
+        let quic_tls = identity.quic.clone();
 
         let mut listeners = Vec::new();
         let mut local_addrs = Vec::new();
@@ -622,7 +655,13 @@ impl Server {
 
         let ender = SessionEnder { connections: connections.clone(), disconnect: rdp.error_info_disconnect_handle() };
         let cookies = CookieControl { handle: rdp.auto_reconnect_cookie_handle(), logon_id };
-        let source = listen::Listeners::new(listeners, config.address_policy, throttle, stats.clone(), connections);
+        let mut source = listen::Listeners::new(listeners, config.address_policy, throttle, stats.clone(), connections.clone());
+        let mut quic_addrs = Vec::new();
+        if let Some(own) = &config.own_transport {
+            let endpoints = quic::start(&own.listen, quic_tls, own.limits, config.address_policy, connections, stats.clone())?;
+            quic_addrs = endpoints.addrs().to_vec();
+            source = source.with_quic(endpoints);
+        }
         Ok(Self {
             ender,
             cookies,
@@ -637,7 +676,13 @@ impl Server {
             shares_clipboard,
             shares_sound,
             udp_port,
+            quic_addrs,
         })
+    }
+
+    /// The UDP addresses QUIC is taken on (the own transport); empty when it is off.
+    pub fn quic_addrs(&self) -> &[SocketAddr] {
+        &self.quic_addrs
     }
 
     /// The port on which the UDP side channel is offered, if it is.
@@ -699,7 +744,7 @@ impl Server {
 
     /// Serves clients until the future is dropped or a fatal error occurs.
     pub async fn run(mut self) -> anyhow::Result<()> {
-        info!(addresses = ?self.local_addrs, "listening");
+        info!(addresses = ?self.local_addrs, quic = ?self.quic_addrs, "listening");
         self.rdp.serve(&mut self.source).await.context("the server stopped")
     }
 }
