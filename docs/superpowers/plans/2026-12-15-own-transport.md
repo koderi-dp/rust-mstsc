@@ -669,13 +669,13 @@ Linux in CI.
 **Fork:** `crates/ironrdp-client` (`config.rs`, `rdp.rs`), `crates/ironrdp-server`
 (`server.rs`). **Here:** the pin in `Cargo.toml`, `CLAUDE.md`'s pin sentence. Two commits.
 
-- [ ] `ConfigBuilder::with_stream_connector(connector)`: called where `connect_direct` opens
+- [x] `ConfigBuilder::with_stream_connector(connector)`: called where `connect_direct` opens
   the TCP socket, with the destination; returns a boxed stream and the local address to report,
   or none. With a stream: no TCP hook, no UDP side channel, the rest of the connection
   unchanged (RDP's TLS on the stream, CredSSP, redirection refused with a clear error since
   the stream cannot be re-aimed). With none: exactly today's path.
-- [ ] Called once per connection made inside `run()`, the cookie reconnect included.
-- [ ] Second commit, server: `ConnectionInfo::tag`, the value the connection's source gave it
+- [x] Called once per connection made inside `run()`, the cookie reconnect included.
+- [x] Second commit, server: `ConnectionInfo::tag`, the value the connection's source gave it
   (`IncomingConnection::tag`), 0 as today when none was given.
 
 **Failing tests first** (in the fork, `cargo +1.100.1 test -p ironrdp-client --lib --features rustls`):
@@ -689,6 +689,16 @@ the second logs on).
 
 **Done:** the fork's tests pass; pushed to the fork's working branch; pinned here; `just check`,
 `just test` and `just e2e` unchanged and green.
+
+Done 2026-12-15. Fork commits `8aa1fd0b` (client: `ConfigBuilder::with_stream_connector`,
+`SuppliedStream`) and `c3ce5810` (server: `ConnectionInfo::tag`), pushed to
+`rmstsc/tcp-stream-hook`; pinned here at `c3ce5810`. A redirection asks the connector again
+with the new destination, so the embedder decides. In the fork: client 40 tests, server 40,
+the end-to-end suite 779, each new test seen to fail with the code under it broken; clippy
+there reports findings only on lines this work did not touch. Here with the new pin: `just
+check`, `just test` and `just e2e` (27 and 51) pass. Not covered by a test: the multitransport
+flags on the wire for a supplied stream, a connector that returns an error, a real QUIC stream
+(the next two pieces of work).
 
 ### Task 4: The server listens for QUIC
 

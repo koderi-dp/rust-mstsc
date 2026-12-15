@@ -794,6 +794,21 @@ Found, for the tasks that follow:
 Not checked: Windows x64 and Linux (CI runs them with the pull request); a rebind across real
 interfaces (Wi-Fi to cable), which is plan 7's pause-and-resume hand check.
 
+## Plan 7: UDP faults for tests, and the two fork changes (2026-12-15)
+
+Snapdragon laptop (ARM64), toolchain 1.100.1.
+
+| Check | Result |
+|---|---|
+| `rmstsc_chaos::udp::UdpChaos`, its own tests | 12 pass in about 3 s; each seen to fail with the code under it broken. The rate limit measured 1.000 and 1.003 of the value set |
+| A UDP socket's receive error after a closed peer port (Windows) | Counted, the relay keeps forwarding (2 errors in the test, both directions still work) |
+| The gate's tests through the new relay | 7 pass, three runs |
+| The seven end-to-end tests of RDP's UDP channel through the new relay | Pass, assertions unchanged |
+| Fork: a client session over a supplied stream (`8aa1fd0b`), the tag of the connection that logged on (`c3ce5810`) | In the fork: client 40 tests, server 40, end-to-end suite 779 pass |
+| With the pin at `c3ce5810`: `just check`, `just test`, `just e2e` | Pass (end to end: 1, 27 and 51 tests, 1 ignored) |
+
+Not checked: Linux and Windows x64 (CI, with the pull request).
+
 ## Hardware inventory
 
 For plans 2, 3, 5 and 8. Reported only; no code uses it yet.
