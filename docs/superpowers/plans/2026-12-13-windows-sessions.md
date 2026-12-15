@@ -1,5 +1,13 @@
 # Server on Real Windows Sessions Implementation Plan (plan 6)
 
+**State (2026-12-15): done on its branch.** What was built and tried is in
+`docs/verification.md` (the sections named "Plan 6"); what is left to check by hand and the
+limits are in `CLAUDE.md`, "State and next". The task texts below are the plan as written
+before the work, not a record of it; where they differ, the code and those two files are right.
+Decisions taken along the way: the grace period after a dropped link is 60 s, the port is 3391,
+both rules of decision 9 are in `CLAUDE.md`, the driver is signed with our own certificate
+that `install --trust-driver-certificate` trusts on the machine.
+
 > **Status: draft for approval (2026-12-13). No product code has been written.** The user chose
 > real Windows sessions as the goal and approved gate 2, which was run on 2026-12-13 and passed
 > (see "Gate 2: results"); everything it installed on `nuck10` was removed again. **The user

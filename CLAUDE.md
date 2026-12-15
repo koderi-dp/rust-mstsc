@@ -34,7 +34,7 @@ Crates under `crates/`:
 | `rmstsc-render` | wgpu renderer: the desktop texture, scaling and dimming in a shader. |
 | `rmstsc-platform` | OS adapters, one module per OS plus fallbacks: saved passwords, clipboard, system keys, fonts, accent colour; for the server: screen capture, input injection, the account check, display power, the GPU encoder, sound capture, the server clipboard. The only crate that may contain `unsafe`. |
 | `rmstsc-gui` | Windowed client: winit window, egui overlay (dialog, reconnect card, toolbar). |
-| `rmstsc-server` | Standalone server (plan 5): shares the session it runs in; OS-agnostic core on `ironrdp-server`, end-to-end tests with our client. |
+| `rmstsc-server` | The server. As a Windows service (plan 6) it gives each logon a Windows session of its own through Windows' Remote Desktop service, with helper processes in the session for the screen, input, clipboard and sound; run directly (plan 5) it shares the session it runs in. OS-agnostic core on `ironrdp-server`, end-to-end tests with our client. |
 
 ## Verify
 
@@ -67,6 +67,12 @@ just e2e     # end-to-end client and server tests (host architecture only)
   account check, display power, encoder, clipboard and sound are interfaces,
   implemented in `rmstsc-platform` (the encoder in the fork's
   `ironrdp-egfx-native`). Only Windows is implemented.
+- For a Windows session the service hands the user's plaintext password to Windows' Remote
+  Desktop service, because the documented interface takes it that way. It is fetched once,
+  wiped after use, and stays out of logs, arguments and files as before.
+- The fork's `server/termsrv` (the protocol provider and the display driver, which run inside
+  Windows' Remote Desktop service and a driver host) is a second place where `unsafe` is
+  allowed. What we change or add there follows our rule: a `// SAFETY:` comment and a test.
 - No general log-level option: the debug output of the authentication and
   connection crates is not audited for secrets. `--log-graphics` raises only
   `ironrdp_egfx` to debug.
@@ -205,3 +211,25 @@ client, rotation, the missing UDP firewall rule, lock screen and UAC, more
 than one monitor, mstsc with H.264, `--no-gpu-encode`, rate control on a
 congested link. Open: AVC444 (coloured thin text), no bandwidth figure for
 rate control while graphics go over UDP, a Linux implementation.
+
+Plan 6 (server on real Windows sessions,
+`docs/superpowers/plans/2026-12-13-windows-sessions.md`) is done on its branch (2026-12-15).
+`rmstsc-server install` registers a service, a listener of Windows' Remote Desktop service
+(`RMSTSC-Tcp`, port 3391), IronRDP's protocol provider and its display driver; `uninstall`
+removes exactly those, `recover` only the listener. Each logon becomes a Windows session of
+its own; a logon of an account that has a session, at the console too, takes that session
+over and the console goes to the sign-in screen. Verified on `nuck10` with our client
+(`docs/verification.md`): install and uninstall against a snapshot, the picture (H.264 from
+the GPU, UDP), sound heard, clipboard text, image and file both ways, the lifecycle (leave,
+drop, grace period, takeover, logoff with its reason shown by the client), the pause of
+clipboard and sound while the session is locked. The driver is signed with our own
+certificate, which `install --trust-driver-certificate` trusts on the machine; `just
+windows-sessions-package` builds the folder to install. Still to check by hand: a session
+started at a physical keyboard taken over, the monitor during a takeover, unlocking through
+the client and sharing resuming in the same connection, a UAC prompt, Ctrl+Alt+End, sound
+delay, a real paste in Explorer, mstsc as the client, and plan 5's list above. Limits: a
+session Windows' own Remote Desktop has joined cannot be joined through ours, and the other
+way round, until it is logged off; a client closed while unread data is in its socket may be
+taken for a dropped link (the session then waits out the 60 s grace period). Later: an Inno
+Setup installer, a signature for other people's machines, proposing the fork's changes
+upstream.

@@ -725,6 +725,40 @@ Not checked: by hand with Explorer and a real paste, a folder or several files, 
 a copy on the laptop after switching away from the client and back, the clipboard while the
 lock screen or a UAC prompt is in front (not wired yet).
 
+## Plan 6: the last parts together (2026-12-15)
+
+The folder built by `just windows-sessions-package` (the program, the provider and the display
+driver of fork commit `1849c7f6`, the driver signed with `CN=rmstsc driver signing`) installed
+on `nuck10` with `install --firewall --trust-driver-certificate --restart-termservice`; the
+window client on the laptop, logons as `test`.
+
+| Check | Result |
+|---|---|
+| The hardened driver | Accepted by `pnputil`, loaded, the session's picture as before (H.264 from Intel Quick Sync, UDP in use) |
+| The driver's log | Not written: the file left by the earlier driver (`C:\ProgramData\IronRDP\Idd\ironrdp-idd-debug.log`, 264,274 bytes) had the same size after three logons |
+| One user agent per logon | One started at each of three logons (two or three before); the sound capture opened 6 to 7 s after the logon, logged once ("the sound can be captured again lasted_s=7.0") |
+| Text from the session to the laptop | Pass |
+| The session locked (`LockWorkStation` started in it) | The service logs "the secure desktop is in front: the user's clipboard and sound are paused" 1.5 s after the lock |
+| A text copied in the session while locked | Did not reach the laptop (its clipboard kept the text fetched before the lock) |
+| The session logged off (`logoff <id>` by the administrator) | The service ends the client's connection with "LoggedOff"; the client logs `session ended ... end=ServerClosed(LoggedOff)` and keeps its window open with its message |
+| Uninstall | The machine the same as the snapshot in all eleven comparisons; `test`'s session 2 back at the console |
+
+Seen, not fixed:
+
+- At a logoff the user agent dies with the session and the service starts another, which lives
+  a second or two until the service hears of the logoff (one warning, "the agent ended before
+  it connected", exit code 0xC0000142).
+- At the pause the laptop's clipboard is not emptied if it already fetched the text; nothing
+  new arrives.
+- `Start-Process logoff.exe` inside the locked session did not log it off (not looked into;
+  the administrator's `logoff` did).
+- The earlier driver's log file stays on `nuck10`; nothing of ours removes it.
+
+Not checked: the client's message on screen (the log line and the tests only), unlocking
+through the client and the sharing going on in the same connection, a UAC prompt,
+Ctrl+Alt+End, the sound stopping and returning around a lock by ear, the driver's log turned
+on, the ARM64 driver loaded anywhere.
+
 ## Hardware inventory
 
 For plans 2, 3, 5 and 8. Reported only; no code uses it yet.
