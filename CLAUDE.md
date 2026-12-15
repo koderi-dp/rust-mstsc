@@ -87,6 +87,12 @@ just e2e     # end-to-end client and server tests (host architecture only)
   is a deliberate task. A change to IronRDP is made in a clone of the fork,
   tested there, pushed, and then pinned here. Keep each change small enough
   to propose upstream.
+- One checkout, one branch per plan (decided 2026-12-15). Work in the main checkout, not in a
+  git worktree, with one session at a time. A plan starts with `git switch -c <plan-branch>
+  master`; its commits are pushed to that branch; it reaches `master` by one pull request at
+  the end. Nothing is committed straight to `master`. Reasons: a worktree's long path broke a C
+  dependency's build and every worktree grew its own build folder; `master` stays whole and CI
+  runs once per plan.
 - Do not weaken or delete tests to make them pass. Fix bugs with a failing
   test first.
 
@@ -174,7 +180,7 @@ just e2e     # end-to-end client and server tests (host architecture only)
 Plan 1 (nine tasks, two review fix passes) is merged into `master`
 (2026-12-09). It is verified on x64, on native ARM64, and against a real
 Windows host, including a 75 s Wi-Fi drop with one reconnect
-(`docs/verification.md`). Start each new plan on its own branch from `master`.
+(`docs/verification.md`). Each new plan gets its own branch from `master` (see "Rules").
 
 Plan 2 (windowed client, `docs/superpowers/plans/2026-12-09-windowed-client.md`)
 is merged into `master` (2026-12-10) and verified on Windows ARM64
