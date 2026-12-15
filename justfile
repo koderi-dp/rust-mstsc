@@ -91,3 +91,72 @@ system-test filter="system_tests::":
 # Run the windowed client, for example: just gui <host> --user <name>
 gui *args:
     cargo run -p rmstsc-gui -- {{args}}
+
+# The parts a Windows-sessions install needs besides the program (plan 6): IronRDP's protocol
+# provider and its display driver, built for x64 from a clone of our fork. The clone must be
+# clean and at the commit this workspace pins, so what is installed is what was reviewed.
+ironrdp_clone := env("RMSTSC_IRONRDP_CLONE", "C:/src/irdp-ph")
+# SHA-1 thumbprint of the code-signing certificate the driver is signed with. It is looked up in
+# the current user's certificate store; its private key never leaves this machine.
+driver_cert := env("RMSTSC_DRIVER_CERT", "")
+package_dir := "target/windows-sessions"
+
+[windows]
+[script("C:/Program Files/Git/bin/bash.exe", "-euo", "pipefail")]
+_pinned-clone:
+    clone='{{ironrdp_clone}}'
+    pin=$(grep -m1 -o 'Iron-rdp", rev = "[0-9a-f]*"' Cargo.toml | grep -o '[0-9a-f]\{40\}')
+    [ -n "$pin" ] || { echo "error: no pinned IronRDP commit found in Cargo.toml" >&2; exit 1; }
+    git -C "$clone" rev-parse --git-dir >/dev/null 2>&1 || { echo "error: $clone is not a clone of the fork (set RMSTSC_IRONRDP_CLONE)" >&2; exit 1; }
+    head=$(git -C "$clone" rev-parse HEAD)
+    [ "$head" = "$pin" ] || { echo "error: $clone is at $head, this workspace pins $pin (git -C $clone checkout $pin)" >&2; exit 1; }
+    [ -z "$(git -C "$clone" status --porcelain)" ] || { echo "error: $clone has changes that are not committed" >&2; exit 1; }
+
+# IronRDP's protocol provider for x64, to target/windows-sessions.
+[windows]
+[script("C:/Program Files/Git/bin/bash.exe", "-euo", "pipefail")]
+provider: _pinned-clone
+    clone='{{ironrdp_clone}}'; out='{{package_dir}}'; target=x86_64-pc-windows-msvc
+    (cd "$clone" && env -u CARGO_TARGET_DIR cargo build --locked --release --target $target -p ironrdp-wtsprotocol-provider)
+    mkdir -p "$out"
+    cp "$clone/target/$target/release/ironrdp_wtsprotocol_provider.dll" "$out/"
+    echo "provider: $out/ironrdp_wtsprotocol_provider.dll"
+
+# Needs the Windows Driver Kit (Inf2Cat) and the Windows SDK (signtool). IRONRDP_IDD_LINK=1
+# matters: without it the build is a stub that never registers with the driver framework. The
+# certificate's public part is put beside the package for `install --trust-driver-certificate`.
+# IronRDP's display driver for x64, signed with RMSTSC_DRIVER_CERT, to target/windows-sessions/driver.
+[windows]
+[script("C:/Program Files/Git/bin/bash.exe", "-euo", "pipefail")]
+driver: _pinned-clone
+    clone='{{ironrdp_clone}}'; out='{{package_dir}}/driver'; target=x86_64-pc-windows-msvc; cert='{{driver_cert}}'
+    [ -n "$cert" ] || { echo "error: set RMSTSC_DRIVER_CERT to the SHA-1 thumbprint of the driver's code-signing certificate" >&2; exit 1; }
+    kits="C:/Program Files (x86)/Windows Kits/10/bin"
+    inf2cat=$(ls -d "$kits"/10.*/x86/Inf2Cat.exe 2>/dev/null | sort | tail -1)
+    [ -n "$inf2cat" ] || { echo "error: Inf2Cat.exe not found under $kits (winget install Microsoft.WindowsWDK.10.0.26100)" >&2; exit 1; }
+    case "${PROCESSOR_ARCHITECTURE:-}" in ARM64) host=arm64 ;; *) host=x64 ;; esac
+    signtool="$(dirname "$(dirname "$inf2cat")")/$host/signtool.exe"
+    [ -f "$signtool" ] || { echo "error: $signtool not found (the Windows SDK's signing tools)" >&2; exit 1; }
+    (cd "$clone" && IRONRDP_IDD_LINK=1 env -u CARGO_TARGET_DIR cargo build --locked --release --target $target -p ironrdp-idd)
+    rm -rf "$out"; mkdir -p "$out"
+    cp "$clone/target/$target/release/ironrdp_idd.dll" "$out/IronRdpIdd.dll"
+    cp "$clone/server/termsrv/crates/ironrdp-idd/IronRdpIdd.inf" "$out/"
+    win=$(cygpath -w "$out")
+    # Git Bash would turn the tools' /options into paths.
+    export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'
+    "$signtool" sign /fd sha256 /sha1 "$cert" "$win\\IronRdpIdd.dll"
+    "$inf2cat" "/driver:$win" /os:10_X64
+    "$signtool" sign /fd sha256 /sha1 "$cert" "$win\\ironrdpidd.cat"
+    powershell.exe -NoProfile -Command "Export-Certificate -Cert Cert:\\CurrentUser\\My\\$cert -FilePath '$win\\rmstsc-driver.cer' -Type CERT | Out-Null"
+    echo "driver package: $out"; ls "$out"
+
+# The program, the provider beside it and the signed driver package in `driver`, for x64.
+# Everything `rmstsc-server install` expects, in target/windows-sessions.
+[windows]
+[script("C:/Program Files/Git/bin/bash.exe", "-euo", "pipefail")]
+windows-sessions-package: provider driver
+    target=x86_64-pc-windows-msvc
+    exe=$(cargo build --release --target $target -p rmstsc-server --message-format=json | grep '"reason":"compiler-artifact"' | grep -o '"executable":"[^"]*rmstsc-server[^"]*"' | tail -1 | sed 's/^"executable":"//; s/"$//; s/\\\\/\//g')
+    [ -n "$exe" ] || { echo "error: cargo named no rmstsc-server executable" >&2; exit 1; }
+    cp "$exe" '{{package_dir}}/'
+    echo "package: {{package_dir}}"; ls -R '{{package_dir}}'
