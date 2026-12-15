@@ -24,7 +24,7 @@ check:
 
 test:
     cargo test --workspace --exclude rmstsc-session --exclude rmstsc-server
-    cargo test -p rmstsc-session --lib --test supervisor --test framebuffer
+    cargo test -p rmstsc-session --lib --test supervisor --test framebuffer --test quic_gate
     cargo test -p rmstsc-server --lib --bins
 
 e2e:

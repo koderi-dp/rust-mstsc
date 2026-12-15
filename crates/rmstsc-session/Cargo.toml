@@ -48,7 +48,9 @@ rmstsc-chaos = { path = "../rmstsc-chaos" }
 # unification would make the client advertise in tests although it cannot decode it, so the test
 # server's picture never arrived. Real Windows servers do not use QOI.
 ironrdp-server = { workspace = true, default-features = false, features = ["helper", "rayon", "rustls-aws-lc-rs"] }
-rcgen = { version = "0.14", features = ["pem"] }
+# `aws_lc_rs` for the RSA key the QUIC gate makes as the server's certificate does (ring cannot
+# make RSA keys); already on in the workspace through rmstsc-server.
+rcgen = { version = "0.14", features = ["pem", "aws_lc_rs"] }
 async-trait = "0.1"
 # Tests only: enumerates every Set Error Info code.
 num-traits = "0.2"
@@ -56,6 +58,10 @@ ironrdp-graphics.workspace = true
 ironrdp-input.workspace = true
 ironrdp-dvc.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+# Tests only for now (the gate in `tests/quic_gate.rs`): QUIC, and rustls to build its
+# configurations by hand with aws-lc-rs named (the version and features rmstsc-server uses).
+quinn.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 # The Windows decoder's shared GPU pictures, made from handles of a test.

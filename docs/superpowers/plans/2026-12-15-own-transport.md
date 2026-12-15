@@ -601,11 +601,11 @@ From `docs/verification.md`, with what this plan must reach. "Now" is the measur
 
 **Crates:** workspace `Cargo.toml`; a new test file in `rmstsc-session` (`tests/quic_gate.rs`).
 
-- [ ] Add `quinn` with `default-features = false`, features `rustls-aws-lc-rs` and
+- [x] Add `quinn` with `default-features = false`, features `rustls-aws-lc-rs` and
   `runtime-tokio`. `cargo tree -e features -i ring` and `-i rustls` show that no build of ours
   enables `ring` for rustls and that there is one rustls. (`ring` itself is in the lock file
   already; what matters is that no rustls configuration of ours is built from it.)
-- [ ] `just check` passes for x64 and ARM64.
+- [x] `just check` passes for x64 and ARM64.
 
 **Failing tests first** (loopback, no product code):
 
@@ -629,6 +629,12 @@ From `docs/verification.md`, with what this plan must reach. "Now" is the measur
 loopback and the idle CPU of a connection with a 1 s keep-alive are recorded in
 `docs/verification.md`. **If the provider cannot be made single, or ARM64 does not build, stop
 and report**: the alternatives table is then reopened.
+
+Done 2026-12-15 on the laptop (ARM64): passed. Results in `docs/verification.md`, "Plan 7, gate".
+`quinn` is a test-only dependency of `rmstsc-session` until the client's connector exists. The
+priority test gives the busy streams a head start, because streams of equal priority share
+strictly in turn and a newcomer of 1 MB would otherwise finish "first" either way. Open: Windows
+x64 and Linux in CI.
 
 ### Task 2: UDP faults in the chaos proxy
 

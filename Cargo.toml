@@ -39,6 +39,10 @@ ironrdp-wtsprotocol-ipc = { git = "https://github.com/koderi-dp/Iron-rdp", rev =
 tokio ={ version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
 tokio-util = "0.7"
 tracing = "0.1"
+# The own transport (plan 7): QUIC with rustls on aws-lc-rs only. Without default features, which
+# select `ring`, the platform verifier and 0-RTT-accepting convenience constructors; our TLS
+# configurations are built by hand with the provider named. Already in the lock file through reqwest.
+quinn = { version = "0.11.12", default-features = false, features = ["rustls-aws-lc-rs", "runtime-tokio"] }
 # Windowed client (plan 2). Exact versions: egui 0.38 (needs Rust 1.95+) brings wgpu 30.0.2 and
 # winit 0.30.13. Upgrades are deliberate tasks.
 winit = "=0.30.13"

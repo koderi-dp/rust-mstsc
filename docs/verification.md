@@ -759,6 +759,41 @@ through the client and the sharing going on in the same connection, a UAC prompt
 Ctrl+Alt+End, the sound stopping and returning around a lock by ear, the driver's log turned
 on, the ARM64 driver loaded anywhere.
 
+## Plan 7, gate: `quinn` in our build (2026-12-15)
+
+The question before any product code of plan 7
+(`docs/superpowers/plans/2026-12-15-own-transport.md`): does `quinn` work in our build, with the
+TLS provider we have, and do the things the design leans on. Snapdragon laptop (Windows 11
+ARM64), toolchain 1.100.1. `quinn` 0.11.12 as a test-only dependency of `rmstsc-session`, without
+default features, with `rustls-aws-lc-rs` and `runtime-tokio`. Tests in
+`crates/rmstsc-session/tests/quic_gate.rs`; each was seen to fail with one thing broken.
+
+| Check | Result |
+|---|---|
+| `just check` (x64 and ARM64, clippy `-D warnings`) | pass |
+| `just test` | pass; the gate's 7 tests are part of it now (about 9 s) |
+| `cargo test -p rmstsc-session --test quic_gate`, four runs | 7 passed each time |
+| One TLS provider | `cargo tree -e features`, both Windows targets: one `rustls` (0.23.48) with aws-lc-rs and no `ring` feature; `quinn-proto` with `rustls-aws-lc-rs` only. Before this change `quinn` was in the lock file but not built (reqwest's HTTP/3 is off). `ring` the crate is built only for `rcgen` in tests, as before |
+| Handshake with the server's kind of certificate (RSA 2048, self-signed) accepted by its SHA-256 only, protocol name `rmstsc/1` | Pass; a wrong fingerprint fails on both sides |
+| No process default provider needed | Pass: both configurations built by hand with aws-lc-rs named; an IronRDP session in the same process before and after. With `ring` added to rustls on purpose, IronRDP's thread panics ("Could not automatically determine the process-level CryptoProvider"), as `CLAUDE.md` warns |
+| Early data | With `max_early_data_size = 0` on the server a resumed client is not offered 0-RTT at all. With quinn's default the same client's early data is accepted, so the setting must be explicit |
+| A stream of higher priority | Through a 5 Mbit/s relay, 1 MB at a higher priority is complete while three busy streams gained about 0.02 MB each; at equal priority they gained about 1 MB each |
+| Streams of equal priority | Share evenly (1,197,870 and 1,162,591 bytes in 4 s) |
+| A rebind of the client from `127.0.0.1` to `127.0.0.2` during a transfer | The transfer completes and the server sees the new address; with migration off on the server the connection times out |
+| A silent peer, idle time 3 s | Open at 2 s, timed out at 3.0 s on both sides; with a 500 ms keep-alive and a working link, still open after 6 s |
+| Handshake time on loopback (full handshake, median of 20) | 1.3 ms release, 6.0 ms debug |
+| CPU of an idle connected pair with a 1 s keep-alive each way, 10 s | Release: below what the method resolves (under about 30 ms); debug: about 110 ms. About 21 datagrams a side |
+
+Found, for the tasks that follow:
+
+- A stream holds at most about 1.25 MB ahead of what the receiver has read (the receiver's
+  per-stream window), so a large paste keeps that much queued.
+- IronRDP's client installs rustls' process default provider at its first connection. Harmless
+  while only aws-lc-rs is compiled in.
+
+Not checked: Windows x64 and Linux (CI runs them with the pull request); a rebind across real
+interfaces (Wi-Fi to cable), which is plan 7's pause-and-resume hand check.
+
 ## Hardware inventory
 
 For plans 2, 3, 5 and 8. Reported only; no code uses it yet.
