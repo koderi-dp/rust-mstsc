@@ -70,4 +70,14 @@ unsafe_code = "forbid"
 [workspace.lints.clippy]
 unwrap_used = "deny"
 
+# Development and test builds keep only what a backtrace needs (file and line) for our crates and
+# no debug information for dependencies. Full debug information made `target` several times
+# larger (decided 2026-12-15, after it reached 360 GB). For a debugger session with variables,
+# set `debug = true` here for a while. Release builds are unchanged.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 # TEMPORARY: builds against the local fork clone (../Iron-rdp); remove after the fork is pushed and re-pinned.

@@ -92,10 +92,30 @@ system-test filter="system_tests::":
 gui *args:
     cargo run -p rmstsc-gui -- {{args}}
 
+# Cargo never removes old build output, so `target` only grows (it reached 360 GB once). This
+# deletes what was not used for `days` days in every worktree of this repository and in the fork's
+# clones. Needs `cargo install cargo-sweep`. `just sweep 0 --dry-run` shows what a full sweep
+# would free without deleting.
+ironrdp_work_clone := env("RMSTSC_IRONRDP_WORK_CLONE", "C:/source/projects/Iron-rdp")
+
+sweep days="3" *flags:
+    #!/usr/bin/env bash
+    set -eu
+    cargo sweep --version >/dev/null 2>&1 || { echo "error: cargo-sweep is not installed (cargo install cargo-sweep --locked)" >&2; exit 1; }
+    {
+      git worktree list --porcelain | sed -n 's/^worktree //p'
+      echo "{{ironrdp_clone}}"
+      echo "{{ironrdp_work_clone}}"
+    } | while IFS= read -r dir; do
+      [ -d "$dir/target" ] || continue
+      echo "== $dir"
+      cargo sweep --time {{days}} {{flags}} "$dir"
+    done
+
 # The parts a Windows-sessions install needs besides the program (plan 6): IronRDP's protocol
 # provider and its display driver, built for x64 from a clone of our fork. The clone must be
 # clean and at the commit this workspace pins, so what is installed is what was reviewed.
-ironrdp_clone := env("RMSTSC_IRONRDP_CLONE", "C:/src/irdp-ph")
+ironrdp_clone := env("RMSTSC_IRONRDP_CLONE", "C:/source/projects/irdp-ph")
 # SHA-1 thumbprint of the code-signing certificate the driver is signed with. It is looked up in
 # the current user's certificate store; its private key never leaves this machine.
 driver_cert := env("RMSTSC_DRIVER_CERT", "")
