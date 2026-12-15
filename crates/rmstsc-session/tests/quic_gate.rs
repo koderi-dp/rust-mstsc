@@ -7,12 +7,13 @@
 mod support;
 
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use quinn::crypto::rustls::{HandshakeData, QuicClientConfig, QuicServerConfig};
 use quinn::{ClientConfig, Connection, ConnectionError, Endpoint, IdleTimeout, ServerConfig, TransportConfig};
+use rmstsc_chaos::UdpChaos;
 use rmstsc_resilience::{Backoff, Limits, ReconnectController};
 use rmstsc_session::{IronRdpEngine, SessionEvent, Supervisor};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -20,7 +21,6 @@ use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use sha2::Digest as _;
-use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, timeout};
 use tokio_util::sync::CancellationToken;
@@ -166,96 +166,16 @@ async fn limit<F: std::future::Future>(f: F) -> F::Output {
     timeout(Duration::from_secs(60), f).await.expect("test timed out")
 }
 
-// A small rate-limiting UDP relay between one client and one upstream address. Each direction has
-// its own bounded queue (what does not fit is dropped, as a router's queue does) and is paced to
-// `RATE`. It can go silent: it then forwards nothing and closes nothing, as a dead link does.
-// Private to this file; `rmstsc-chaos`'s UDP relay (plan 7, task 2) will replace it.
+/// The relay's rate limit each way: about 5 Mbit/s.
+const RATE: u64 = 5_000_000;
+/// The relay's queue each way, in time at `RATE`: what would wait longer is dropped, as a
+/// router's queue does.
+const QUEUE: Duration = Duration::from_millis(50);
 
-/// About 5 Mbit/s, in bytes per second.
-const RATE: f64 = 5_000_000.0 / 8.0;
-/// About 50 ms of packets at `RATE`.
-const QUEUE: usize = 32;
-/// How far behind the pacer may fall before it forgets the debt: covers the timer's coarseness
-/// (Windows' default timer ticks every 15.6 ms) without letting idle time turn into a long burst.
-const BURST: Duration = Duration::from_millis(20);
-
-struct Relay {
-    addr: SocketAddr,
-    silent: Arc<AtomicBool>,
-    _tasks: tokio::task::JoinSet<()>,
-}
-
-impl Relay {
-    async fn start(upstream: SocketAddr) -> Relay {
-        let front = Arc::new(UdpSocket::bind(localhost()).await.unwrap());
-        let back = Arc::new(UdpSocket::bind(localhost()).await.unwrap());
-        let addr = front.local_addr().unwrap();
-        let silent = Arc::new(AtomicBool::new(false));
-        let client = Arc::new(Mutex::new(None));
-        let upstream = Arc::new(Mutex::new(Some(upstream)));
-        let (up_tx, up_rx) = mpsc::channel(QUEUE);
-        let (down_tx, down_rx) = mpsc::channel(QUEUE);
-        let mut tasks = tokio::task::JoinSet::new();
-        tasks.spawn(receive(front.clone(), Some(client.clone()), up_tx, silent.clone()));
-        tasks.spawn(receive(back.clone(), None, down_tx, silent.clone()));
-        tasks.spawn(paced(up_rx, back, upstream, silent.clone()));
-        tasks.spawn(paced(down_rx, front, client, silent.clone()));
-        Relay { addr, silent, _tasks: tasks }
-    }
-
-    fn go_silent(&self) {
-        self.silent.store(true, Ordering::SeqCst);
-    }
-}
-
-async fn receive(
-    socket: Arc<UdpSocket>,
-    remember: Option<Arc<Mutex<Option<SocketAddr>>>>,
-    queue: mpsc::Sender<Vec<u8>>,
-    silent: Arc<AtomicBool>,
-) {
-    let mut buf = vec![0u8; 65536];
-    loop {
-        // Windows reports an earlier send's ICMP "port unreachable" as an error of a later
-        // receive; that is not a reason to stop relaying.
-        let Ok((n, from)) = socket.recv_from(&mut buf).await else { continue };
-        if let Some(remember) = &remember {
-            *remember.lock().unwrap() = Some(from);
-        }
-        if !silent.load(Ordering::SeqCst) {
-            // A full queue drops the packet.
-            drop(queue.try_send(buf[..n].to_vec()));
-        }
-    }
-}
-
-async fn paced(
-    mut queue: mpsc::Receiver<Vec<u8>>,
-    socket: Arc<UdpSocket>,
-    to: Arc<Mutex<Option<SocketAddr>>>,
-    silent: Arc<AtomicBool>,
-) {
-    let mut next = Instant::now();
-    while let Some(packet) = queue.recv().await {
-        if next > Instant::now() {
-            tokio::time::sleep_until(next).await;
-        }
-        let now = Instant::now();
-        let floor = now.checked_sub(BURST).unwrap_or(now);
-        next = next.max(floor) + Duration::from_secs_f64(packet.len() as f64 / RATE);
-        if silent.load(Ordering::SeqCst) {
-            continue;
-        }
-        let to = *to.lock().unwrap();
-        if let Some(to) = to {
-            drop(socket.send_to(&packet, to).await);
-        }
-    }
-}
-
-/// A server, a client and a connection between them through a relay.
+/// A server, a client and a connection between them through `rmstsc-chaos`'s UDP relay, limited
+/// to `RATE` each way with a `QUEUE` of queue.
 struct Rig {
-    relay: Relay,
+    relay: UdpChaos,
     _server: Endpoint,
     _client: Endpoint,
     client: Connection,
@@ -264,9 +184,10 @@ struct Rig {
 
 async fn rig(transport: impl Fn() -> TransportConfig) -> Rig {
     let server = Endpoint::server(server_config(0, transport()), localhost()).unwrap();
-    let relay = Relay::start(server.local_addr().unwrap()).await;
+    let relay = UdpChaos::start(server.local_addr().unwrap()).await.unwrap();
+    relay.set_rate_limit(Some(RATE), QUEUE);
     let client = Endpoint::client(localhost()).unwrap();
-    let (c, s) = handshake(&server, &client, pinned_client(transport()), relay.addr).await;
+    let (c, s) = handshake(&server, &client, pinned_client(transport()), relay.addr()).await;
     Rig { relay, _server: server, _client: client, client: c.unwrap(), server: s.unwrap() }
 }
 
@@ -571,7 +492,7 @@ async fn silent_peer() {
     // Let the packets that follow a handshake settle, so neither side has data in flight.
     tokio::time::sleep(Duration::from_millis(500)).await;
     let start = Instant::now();
-    r.relay.go_silent();
+    r.relay.set_silence(true);
     // Each side sends once into the silence: its idle timer restarts now (the first
     // ack-eliciting packet since the last one received), not at the last packet before.
     for connection in [&r.client, &r.server] {

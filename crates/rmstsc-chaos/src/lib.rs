@@ -3,6 +3,13 @@
 //! `ChaosProxy` listens on a loopback port and forwards every connection to an
 //! upstream address, with switches to kill, refuse, blackhole or hold traffic. It can move to another
 //! upstream for new connections, and records what each client sent.
+//!
+//! `UdpChaos` (module `udp`) does the same for datagrams: a relay between one client and one
+//! upstream address with loss, bursts, delay, a rate limit, silence and a change of address.
+
+pub mod udp;
+
+pub use udp::{Dropped, Flow, UdpChaos, UdpCounters};
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -124,7 +131,7 @@ impl Drop for ChaosProxy {
     }
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 

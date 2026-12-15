@@ -640,13 +640,13 @@ x64 and Linux in CI.
 
 **Crate:** `rmstsc-chaos` (new module `udp.rs`; `lib.rs` exports).
 
-- [ ] `UdpChaos::start(upstream)`: relays datagrams between the client and one upstream
+- [x] `UdpChaos::start(upstream)`: relays datagrams between the client and one upstream
   address; `addr()`. Faults, each settable while running: loss in percent, a burst (drop
   everything for a duration), delay each way, a rate limit with a queue bounded in time (what would wait longer is dropped), silence both
   ways (nothing is forwarded and nothing is closed), and `change_address()`: the relay goes on
   from a new upstream-facing socket, so the server sees the client at a new address.
-- [ ] Counters: datagrams and bytes each way, dropped.
-- [ ] The small relay in `e2e_server.rs` is replaced by it.
+- [x] Counters: datagrams and bytes each way, dropped.
+- [x] The small relay in `e2e_server.rs` is replaced by it.
 
 **Failing tests first:** `loss_drops_the_share_asked_for` (seeded), `delay_is_added_each_way`,
 `the_rate_limit_holds_within_a_tenth`, `silence_forwards_nothing_and_closes_nothing`,
@@ -654,6 +654,13 @@ x64 and Linux in CI.
 
 **Done:** `just test` passes on Windows and Linux; the existing UDP end-to-end test passes
 through the new relay.
+
+Done 2026-12-15 on the laptop: `rmstsc_chaos::udp::UdpChaos` (also `start_at` for a given port,
+`set_seed`, `upstream_facing_addr`, counters by cause). 12 tests of its own, each seen to fail
+with the code under it broken; a receive error on a UDP socket (Windows reports a closed peer
+port that way) is counted and does not stop the relay. The gate's tests and the seven
+end-to-end tests of RDP's UDP channel run through it with their assertions unchanged. Open:
+Linux in CI.
 
 ## Stage 1: the session inside QUIC
 
