@@ -609,10 +609,21 @@ pub(crate) fn is_logon_failure(kind: LogonErrorNotificationType) -> bool {
 /// Deliberate server-side endings (logoff, administrative disconnect, replaced by another
 /// connection, session timeouts, access/licensing/policy denials, broker decisions) are final.
 /// Out-of-memory, crashed session components, shutdown/reboot and RDP protocol or stack errors
-/// are transient or recoverable by reconnecting, so they count as a lost transport.
+/// are transient or recoverable by reconnecting, so they count as a lost transport. A final
+/// ending keeps its reason; codes without a group of their own keep their number.
 pub(crate) fn classify_error_info(info: ErrorInfo) -> SessionEnd {
     use ProtocolIndependentCode as P;
+    use rmstsc_resilience::ServerEndReason as Why;
     match info {
+        ErrorInfo::ProtocolIndependentCode(P::LogoffByUser | P::RpcInitiatedLogoff) => SessionEnd::ServerClosed(Why::LoggedOff),
+        ErrorInfo::ProtocolIndependentCode(P::RpcInitiatedDisconnect | P::RpcInitiatedDisconnectByuser) => {
+            SessionEnd::ServerClosed(Why::Disconnected)
+        }
+        ErrorInfo::ProtocolIndependentCode(P::DisconnectedByOtherconnection) => SessionEnd::ServerClosed(Why::Replaced),
+        ErrorInfo::ProtocolIndependentCode(P::ServerDeniedConnection | P::ServerInsufficientPrivileges | P::ServerFreshCredentialsRequired) => {
+            SessionEnd::ServerClosed(Why::LogonRefused)
+        }
+        ErrorInfo::ProtocolIndependentCode(P::IdleTimeout | P::LogonTimeout) => SessionEnd::ServerClosed(Why::TimedOut),
         ErrorInfo::ProtocolIndependentCode(
             P::OutOfMemory
             | P::CloseStackOnDriverNotReady
@@ -625,9 +636,10 @@ pub(crate) fn classify_error_info(info: ErrorInfo) -> SessionEnd {
             | P::ServerReboot,
         )
         | ErrorInfo::RdpSpecificCode(_) => SessionEnd::TransportLost,
-        ErrorInfo::ProtocolIndependentCode(_)
-        | ErrorInfo::ProtocolIndependentLicensingCode(_)
-        | ErrorInfo::ProtocolIndependentConnectionBrokerCode(_) => SessionEnd::ServerClosed,
+        ErrorInfo::ProtocolIndependentCode(code) => SessionEnd::ServerClosed(Why::Other(Some(code.as_u32()))),
+        // Fieldless enums whose discriminants are the protocol's codes.
+        ErrorInfo::ProtocolIndependentLicensingCode(code) => SessionEnd::ServerClosed(Why::Other(Some(code as u32))),
+        ErrorInfo::ProtocolIndependentConnectionBrokerCode(code) => SessionEnd::ServerClosed(Why::Other(Some(code as u32))),
     }
 }
 
@@ -637,9 +649,10 @@ pub(crate) fn classify_error_info(info: ErrorInfo) -> SessionEnd {
 pub(crate) fn classify_termination(result: &Result<GracefulDisconnectReason, impl Sized>) -> SessionEnd {
     match result {
         Ok(GracefulDisconnectReason::UserInitiated) => SessionEnd::UserClosed,
-        Ok(GracefulDisconnectReason::ServerInitiated) => SessionEnd::ServerClosed,
+        Ok(GracefulDisconnectReason::ServerInitiated | GracefulDisconnectReason::Other(_)) => {
+            SessionEnd::ServerClosed(rmstsc_resilience::ServerEndReason::Other(None))
+        }
         Ok(GracefulDisconnectReason::ErrorInfo(info)) => classify_error_info(*info),
-        Ok(GracefulDisconnectReason::Other(_)) => SessionEnd::ServerClosed,
         Err(_) => SessionEnd::TransportLost,
     }
 }
@@ -1477,8 +1490,9 @@ mod tests {
     #[test] fn terminations_are_classified() {
         use ironrdp_session::GracefulDisconnectReason as R;
         assert_eq!(classify_termination(&Ok::<_, ()>(R::UserInitiated)), SessionEnd::UserClosed);
-        assert_eq!(classify_termination(&Ok::<_, ()>(R::ServerInitiated)), SessionEnd::ServerClosed);
-        assert_eq!(classify_termination(&Ok::<_, ()>(R::Other("x".into()))), SessionEnd::ServerClosed);
+        let unexplained = SessionEnd::ServerClosed(rmstsc_resilience::ServerEndReason::Other(None));
+        assert_eq!(classify_termination(&Ok::<_, ()>(R::ServerInitiated)), unexplained);
+        assert_eq!(classify_termination(&Ok::<_, ()>(R::Other("x".into()))), unexplained);
         assert_eq!(classify_termination(&Err::<R, _>(())), SessionEnd::TransportLost);
     }
     #[test] fn logon_error_events_end_the_run_only_for_failures() {
@@ -1527,7 +1541,7 @@ mod tests {
         let user = RdpOutputEvent::Terminated(Ok(R::UserInitiated));
         assert!(matches!(map_output_event(user), Action::End(SessionEnd::UserClosed)));
         let server = RdpOutputEvent::Terminated(Ok(R::ServerInitiated));
-        assert!(matches!(map_output_event(server), Action::End(SessionEnd::ServerClosed)));
+        assert!(matches!(map_output_event(server), Action::End(SessionEnd::ServerClosed(rmstsc_resilience::ServerEndReason::Other(None)))));
         let image = RdpOutputEvent::Image {
             buffer: vec![0; 6],
             width: core::num::NonZeroU16::new(3).unwrap(),
@@ -1554,23 +1568,25 @@ mod tests {
             ErrorInfo as E, ProtocolIndependentCode as P, ProtocolIndependentLicensingCode as L, RdpSpecificCode as S,
         };
         use ironrdp_session::GracefulDisconnectReason as R;
+        use rmstsc_resilience::ServerEndReason as Why;
         let ended = |info: E| classify_termination(&Ok::<_, ()>(R::ErrorInfo(info)));
-        // Deliberate, final: logoff, admin action, replaced, timeouts, denials, licensing.
-        for info in [
-            E::ProtocolIndependentCode(P::LogoffByUser),
-            E::ProtocolIndependentCode(P::RpcInitiatedLogoff),
-            E::ProtocolIndependentCode(P::RpcInitiatedDisconnect),
-            E::ProtocolIndependentCode(P::RpcInitiatedDisconnectByuser),
-            E::ProtocolIndependentCode(P::DisconnectedByOtherconnection),
-            E::ProtocolIndependentCode(P::IdleTimeout),
-            E::ProtocolIndependentCode(P::LogonTimeout),
-            E::ProtocolIndependentCode(P::ServerDeniedConnection),
-            E::ProtocolIndependentCode(P::ServerInsufficientPrivileges),
-            E::ProtocolIndependentCode(P::ServerFreshCredentialsRequired),
-            E::ProtocolIndependentLicensingCode(L::NoLicense),
-            E::ProtocolIndependentLicensingCode(L::NoLicenseServer),
+        // Deliberate, final: logoff, admin action, replaced, timeouts, denials, licensing; each
+        // keeps its reason.
+        for (info, why) in [
+            (E::ProtocolIndependentCode(P::LogoffByUser), Why::LoggedOff),
+            (E::ProtocolIndependentCode(P::RpcInitiatedLogoff), Why::LoggedOff),
+            (E::ProtocolIndependentCode(P::RpcInitiatedDisconnect), Why::Disconnected),
+            (E::ProtocolIndependentCode(P::RpcInitiatedDisconnectByuser), Why::Disconnected),
+            (E::ProtocolIndependentCode(P::DisconnectedByOtherconnection), Why::Replaced),
+            (E::ProtocolIndependentCode(P::IdleTimeout), Why::TimedOut),
+            (E::ProtocolIndependentCode(P::LogonTimeout), Why::TimedOut),
+            (E::ProtocolIndependentCode(P::ServerDeniedConnection), Why::LogonRefused),
+            (E::ProtocolIndependentCode(P::ServerInsufficientPrivileges), Why::LogonRefused),
+            (E::ProtocolIndependentCode(P::ServerFreshCredentialsRequired), Why::LogonRefused),
+            (E::ProtocolIndependentLicensingCode(L::NoLicense), Why::Other(Some(0x102))),
+            (E::ProtocolIndependentLicensingCode(L::NoLicenseServer), Why::Other(Some(0x101))),
         ] {
-            assert_eq!(ended(info), SessionEnd::ServerClosed, "{info:?}");
+            assert_eq!(ended(info), SessionEnd::ServerClosed(why), "{info:?}");
         }
         // Transient server-side trouble: retry.
         for info in [
@@ -1585,9 +1601,23 @@ mod tests {
         ] {
             assert_eq!(ended(info), SessionEnd::TransportLost, "{info:?}");
         }
-        // Other MCS disconnect reasons and a bare MCS provider disconnect stay final.
-        assert_eq!(classify_termination(&Ok::<_, ()>(R::Other("who knows".into()))), SessionEnd::ServerClosed);
-        assert_eq!(classify_termination(&Ok::<_, ()>(R::ServerInitiated)), SessionEnd::ServerClosed);
+        // Other MCS disconnect reasons and a bare MCS provider disconnect stay final, without a code.
+        assert_eq!(classify_termination(&Ok::<_, ()>(R::Other("who knows".into()))), SessionEnd::ServerClosed(Why::Other(None)));
+        assert_eq!(classify_termination(&Ok::<_, ()>(R::ServerInitiated)), SessionEnd::ServerClosed(Why::Other(None)));
+    }
+    #[test] fn every_final_error_info_code_is_kept_as_its_own_code_or_a_named_reason() {
+        use ironrdp_pdu::rdp::server_error_info::ErrorInfo as E;
+        use num_traits::FromPrimitive as _;
+        use rmstsc_resilience::ServerEndReason as Why;
+        for code in 0..0x2000u32 {
+            let Some(info) = E::from_u32(code) else { continue };
+            match classify_error_info(info) {
+                SessionEnd::TransportLost => {}
+                SessionEnd::ServerClosed(Why::Other(kept)) => assert_eq!(kept, Some(code), "{info:?}"),
+                SessionEnd::ServerClosed(_) => {}
+                other => panic!("code {code:#x} ({info:?}) became {other:?}"),
+            }
+        }
     }
     #[test] fn every_decodable_error_info_code_is_classified_consistently() {
         use ironrdp_pdu::rdp::server_error_info::ErrorInfo as E;
@@ -1607,7 +1637,7 @@ mod tests {
         let reboot = RdpOutputEvent::Terminated(Ok(R::ErrorInfo(E::ProtocolIndependentCode(P::ServerReboot))));
         assert!(matches!(map_output_event(reboot), Action::End(SessionEnd::TransportLost)));
         let logoff = RdpOutputEvent::Terminated(Ok(R::ErrorInfo(E::ProtocolIndependentCode(P::LogoffByUser))));
-        assert!(matches!(map_output_event(logoff), Action::End(SessionEnd::ServerClosed)));
+        assert!(matches!(map_output_event(logoff), Action::End(SessionEnd::ServerClosed(rmstsc_resilience::ServerEndReason::LoggedOff))));
         // `map_output_event` logs the reason with `Debug`, which must name the code.
         let reason = format!("{:?}", R::ErrorInfo(E::ProtocolIndependentCode(P::LogoffByUser)));
         assert!(reason.contains("LogoffByUser"), "{reason}");

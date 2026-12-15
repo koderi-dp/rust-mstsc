@@ -188,6 +188,19 @@ mod tests {
         assert!(matches!(c.on_end(SessionEnd::TransportLost, t0 + s(60), 0.0), Decision::RetryAfter { attempt: 1, .. }));
         assert_eq!(c.on_end(rejected, t0 + s(61), 0.0), Decision::Stop(StopReason::CertificateRejected));
     }
+    #[test] fn a_server_ending_is_never_retried_and_keeps_its_reason() {
+        use crate::ServerEndReason as R;
+        for reason in [R::LoggedOff, R::Disconnected, R::Replaced, R::LogonRefused, R::TimedOut, R::Other(Some(0x102)), R::Other(None)] {
+            let (mut c, t0) = ctl();
+            assert_eq!(c.on_end(SessionEnd::ServerClosed(reason), t0, 0.0), Decision::Stop(StopReason::ServerClosed(reason)));
+            // Also after a connection and a reconnect.
+            let (mut c, t0) = ctl();
+            c.on_connected(t0);
+            assert!(matches!(c.on_end(SessionEnd::TransportLost, t0 + s(60), 0.0), Decision::RetryAfter { attempt: 1, .. }));
+            c.on_connected(t0 + s(61));
+            assert_eq!(c.on_end(SessionEnd::ServerClosed(reason), t0 + s(62), 0.0), Decision::Stop(StopReason::ServerClosed(reason)));
+        }
+    }
     #[test] fn delay_never_exceeds_fifteen_seconds() {
         let (mut c, t0) = ctl();
         c.on_connected(t0);

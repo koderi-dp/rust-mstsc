@@ -71,9 +71,10 @@ pub fn maximise_to_fullscreen(session: bool, maximised: bool, fullscreen: bool) 
     session && maximised && !fullscreen
 }
 
-/// Why the session stopped, in plain words for the dialog.
-pub fn stop_message(reason: StopReason) -> &'static str {
-    match reason {
+/// Why the session stopped, in plain words for the dialog. A server's deliberate ending says why,
+/// as far as the server told (`ServerEndReason`'s sentence).
+pub fn stop_message(reason: StopReason) -> String {
+    let text = match reason {
         StopReason::UserClosed => "Disconnected.",
         StopReason::AuthFailed => "Wrong user name or password.",
         StopReason::NegotiationFailed => {
@@ -81,16 +82,17 @@ pub fn stop_message(reason: StopReason) -> &'static str {
         }
         StopReason::ConnectRejected => "The remote computer refused the connection.",
         StopReason::CertificateRejected => "The remote computer's certificate was not accepted.",
-        StopReason::ServerClosed => "The remote computer ended the session.",
+        StopReason::ServerClosed(why) => return why.to_string(),
         StopReason::AttemptsExhausted | StopReason::OutageTooLong => "Couldn't reconnect to the computer.",
-    }
+    };
+    text.to_owned()
 }
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use std::time::{Duration, Instant};
 
-    use rmstsc_resilience::StopReason;
+    use rmstsc_resilience::{ServerEndReason, StopReason};
 
     use super::*;
 
@@ -118,9 +120,21 @@ mod tests {
         assert_eq!(stop_message(StopReason::AuthFailed), "Wrong user name or password.");
         assert_eq!(stop_message(StopReason::AttemptsExhausted), "Couldn't reconnect to the computer.");
         assert_eq!(stop_message(StopReason::OutageTooLong), "Couldn't reconnect to the computer.");
-        assert_eq!(stop_message(StopReason::ServerClosed), "The remote computer ended the session.");
+        assert_eq!(stop_message(StopReason::ServerClosed(ServerEndReason::Other(None))), "The remote computer ended the session.");
         assert!(stop_message(StopReason::NegotiationFailed).contains("certificate"));
         assert_eq!(stop_message(StopReason::CertificateRejected), "The remote computer's certificate was not accepted.");
+    }
+
+    #[test]
+    fn a_servers_ending_says_why() {
+        use ServerEndReason as R;
+        let said = |why| stop_message(StopReason::ServerClosed(why));
+        assert_eq!(said(R::LoggedOff), "You were logged off from the remote computer.");
+        assert_eq!(said(R::Disconnected), "An administrator or Windows disconnected the session.");
+        assert_eq!(said(R::Replaced), "Another connection took over the session.");
+        assert_eq!(said(R::LogonRefused), "The remote computer refused the logon.");
+        assert_eq!(said(R::TimedOut), "The session timed out on the remote computer.");
+        assert_eq!(said(R::Other(Some(0x0000_0102))), "The remote computer ended the session (code 0x00000102).");
     }
 
     #[test]

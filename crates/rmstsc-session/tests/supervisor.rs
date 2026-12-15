@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rmstsc_resilience::{Backoff, ConnectFailure, Limits, ReconnectController, SessionEnd};
+use rmstsc_resilience::{Backoff, ConnectFailure, Limits, ReconnectController, ServerEndReason, SessionEnd};
 use rmstsc_resilience::StopReason;
 use rmstsc_session::{DisplayReset, Engine, EngineEvent, InputHandle, NetworkChanges, PointerEvent, RetryNow, SessionEvent, SessionInput, Supervisor, input_channel};
 use tokio::sync::mpsc;
@@ -320,9 +320,31 @@ async fn close_during_backoff_stops_without_new_attempt() {
 
 #[tokio::test(start_paused = true)]
 async fn server_close_stops() {
-    let mut h = setup(vec![vec![Step::Connected, Step::Ended(SessionEnd::ServerClosed)]]);
+    let mut h = setup(vec![vec![Step::Connected, Step::Ended(SessionEnd::ServerClosed(ServerEndReason::LoggedOff))]]);
     let labels = collect(&mut h, None).await;
-    assert_eq!(labels, ["connecting:0", "connected", "stopped:ServerClosed"]);
+    assert_eq!(labels, ["connecting:0", "connected", "stopped:ServerClosed(LoggedOff)"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_ending_keeps_its_reason_and_is_not_retried_also_after_a_reconnect() {
+    use ServerEndReason as R;
+    for reason in [R::LoggedOff, R::Disconnected, R::Replaced, R::LogonRefused, R::TimedOut, R::Other(Some(0x102)), R::Other(None)] {
+        let mut h = setup(vec![
+            vec![Step::Connected, Step::Wait(s(60)), Step::Ended(SessionEnd::TransportLost)],
+            vec![Step::Connected, Step::Ended(SessionEnd::ServerClosed(reason))],
+        ]);
+        let mut stopped = None;
+        while let Some(e) = h.rx.recv().await {
+            if let SessionEvent::Stopped(r) = e {
+                stopped = Some(r);
+            }
+        }
+        assert_eq!(stopped, Some(StopReason::ServerClosed(reason)), "the window is told why");
+        #[allow(clippy::unwrap_used)]
+        let returned = (&mut h.task).await.unwrap();
+        assert_eq!(returned, StopReason::ServerClosed(reason), "the supervisor's outcome says why");
+        assert_eq!(h.starts.load(Ordering::SeqCst), 2, "no attempt after the server's ending: {reason:?}");
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -512,12 +534,12 @@ async fn slow_consumer_does_not_block_control_events() {
     // The consumer reads nothing while the engine floods frames. Frames are dropped when the
     // channel is nearly full, so the supervisor still reaches its stop decision and can deliver
     // the control events (a blocked supervisor would, for example, answer a reconnect prompt too late).
-    let mut h = setup(vec![vec![Step::Connected, Step::Frames(10_000), Step::Ended(SessionEnd::ServerClosed)]]);
+    let mut h = setup(vec![vec![Step::Connected, Step::Frames(10_000), Step::Ended(SessionEnd::ServerClosed(ServerEndReason::Replaced))]]);
     let reason = tokio::time::timeout(s(5), &mut h.task)
         .await
         .expect("supervisor blocked on a slow frame consumer")
         .expect("supervisor task panicked");
-    assert_eq!(reason, StopReason::ServerClosed);
+    assert_eq!(reason, StopReason::ServerClosed(ServerEndReason::Replaced));
     let mut labels = Vec::new();
     let mut frames = 0usize;
     while let Some(e) = h.rx.recv().await {
@@ -526,7 +548,7 @@ async fn slow_consumer_does_not_block_control_events() {
             None => frames += 1,
         }
     }
-    assert_eq!(labels, ["connecting:0", "connected", "stopped:ServerClosed"]);
+    assert_eq!(labels, ["connecting:0", "connected", "stopped:ServerClosed(Replaced)"]);
     assert!(frames < 10_000, "frames must be dropped when the consumer is slow, got {frames}");
 }
 

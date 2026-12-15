@@ -29,6 +29,28 @@ fn metrics_records_outage_duration() {
     assert_eq!(m.first_connect_ms, Some(400));
     assert_eq!(m.outages_ms, vec![2500]);
     assert_eq!(m.stop_reason.as_deref(), Some("UserClosed"));
+    assert_eq!(m.server_end_reason, None, "only a server's ending has a reason");
+    assert_eq!(m.server_end_message, None);
+}
+
+#[test]
+fn metrics_say_why_the_server_ended_the_session() {
+    use rmstsc_resilience::ServerEndReason as R;
+    let mut m = Metrics::default();
+    m.record(&SessionEvent::Connected, ms(400));
+    m.record(&SessionEvent::Stopped(StopReason::ServerClosed(R::LoggedOff)), ms(1_000));
+    // `stop_reason` keeps its earlier value; the reason is a field of its own.
+    assert_eq!(m.stop_reason.as_deref(), Some("ServerClosed"));
+    assert_eq!(m.server_end_reason.as_deref(), Some("LoggedOff"));
+    assert_eq!(m.server_end_message.as_deref(), Some("You were logged off from the remote computer."));
+    let json = serde_json::to_value(&m).unwrap();
+    assert_eq!(json["stop_reason"], "ServerClosed");
+    assert_eq!(json["server_end_reason"], "LoggedOff");
+
+    let mut m = Metrics::default();
+    m.record(&SessionEvent::Stopped(StopReason::ServerClosed(R::Other(Some(0x102)))), ms(1_000));
+    assert_eq!(m.server_end_reason.as_deref(), Some("Other"));
+    assert_eq!(m.server_end_message.as_deref(), Some("The remote computer ended the session (code 0x00000102)."));
 }
 
 fn link(round_trip_ms: u64, bytes_in: u64, bytes_out: u64) -> LinkStats {

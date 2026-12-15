@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use rmstsc_resilience::StopReason;
 use rmstsc_session::{LinkStats, SessionEvent};
 
 #[derive(Default, serde::Serialize, Debug, PartialEq)]
@@ -10,7 +11,13 @@ pub struct Metrics {
     pub first_connect_ms: Option<u64>,
     /// Time from `Reconnecting` to the next `Connected` (or to `Stopped` if none came). Only outages of an established session count.
     pub outages_ms: Vec<u64>,
+    /// Why the run stopped: `StopReason`'s name (`ServerClosed` for every ending by the server).
     pub stop_reason: Option<String>,
+    /// For `ServerClosed`: which of the server's reasons (`LoggedOff`, `Disconnected`, `Replaced`,
+    /// `LogonRefused`, `TimedOut`, `Other`).
+    pub server_end_reason: Option<String>,
+    /// For `ServerClosed`: the reason in one sentence, with the server's code for `Other`.
+    pub server_end_message: Option<String>,
     /// The smallest and the latest round-trip time TCP measured, sampled once a second.
     pub round_trip_ms_min: Option<f64>,
     pub round_trip_ms_last: Option<f64>,
@@ -73,7 +80,13 @@ impl Metrics {
             }
             SessionEvent::FrameReady => self.frames += 1,
             SessionEvent::Stopped(reason) => {
-                self.stop_reason = Some(format!("{reason:?}"));
+                if let StopReason::ServerClosed(why) = reason {
+                    self.stop_reason = Some("ServerClosed".to_owned());
+                    self.server_end_reason = Some(why.name().to_owned());
+                    self.server_end_message = Some(why.to_string());
+                } else {
+                    self.stop_reason = Some(format!("{reason:?}"));
+                }
                 // An outage still open at the end counts up to the stop.
                 if let Some(start) = self.outage_started.take() {
                     self.outages_ms.push(millis(elapsed_since_start.saturating_sub(start)));
