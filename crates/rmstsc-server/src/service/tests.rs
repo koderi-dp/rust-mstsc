@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use ironrdp_server::{CredentialDecision, CredentialOrigin, Credentials};
 use rmstsc_platform::inject::Input;
-use rmstsc_platform::install::{FirewallRule, Protocol, ServiceSpec};
+use rmstsc_platform::install::{FirewallRule, Protocol, RegistryKey, RegistryValue, RegistryWrite, ServiceSpec};
 use rmstsc_platform::logon::AccountCheck;
 use rmstsc_platform::session::{SessionUser, Sid};
 
@@ -534,6 +534,97 @@ struct FakeMachine {
     refuse_sas: bool,
     /// What the text files written hold.
     contents: BTreeMap<PathBuf, String>,
+    /// Binary files (the driver's certificate).
+    bytes: BTreeMap<PathBuf, Vec<u8>>,
+    /// A file whose writing is refused.
+    refuse_write: Option<PathBuf>,
+    /// Directories with the display driver's access list.
+    display_dirs: BTreeSet<PathBuf>,
+    /// The registry under `HKEY_LOCAL_MACHINE`: each key's full path and its values.
+    registry: BTreeMap<String, BTreeMap<String, RegistryValue>>,
+    /// A key whose creation is refused (nothing is left of it, as on Windows).
+    refuse_key: Option<String>,
+    /// Every value written, in order: the key's full path and the value's name (not part of the
+    /// machine's state: [`FakeMachine::snapshot`] clears it).
+    registry_writes: Vec<(String, String, RegistryValue)>,
+    /// The driver store: published name to original name.
+    drivers: BTreeMap<String, String>,
+    /// Device instance ids.
+    devices: BTreeSet<String>,
+    /// pnputil refuses to add a package.
+    refuse_driver: bool,
+    /// pnputil refuses to remove a package (a session uses it).
+    refuse_driver_removal: bool,
+    /// The local machine's certificate stores: thumbprints by store.
+    cert_stores: BTreeMap<String, BTreeSet<[u8; 20]>>,
+    /// How often TermService was restarted (cleared by [`FakeMachine::snapshot`]).
+    termservice_restarts: usize,
+}
+
+impl FakeMachine {
+    /// The machine's state, without the logs of what was done to it.
+    fn snapshot(&self) -> Self {
+        Self { registry_writes: Vec::new(), termservice_restarts: 0, sas_writes: 0, ..self.clone() }
+    }
+
+    /// A tree of the flat registry from `path` down.
+    fn tree(&self, path: &str) -> RegistryKey {
+        let mut key = RegistryKey { values: self.registry[path].clone(), subkeys: BTreeMap::new() };
+        let prefix = format!("{path}\\");
+        for child in self.registry.keys() {
+            if let Some(rest) = child.strip_prefix(&prefix)
+                && !rest.contains('\\')
+            {
+                key.subkeys.insert(rest.to_owned(), self.tree(child));
+            }
+        }
+        key
+    }
+
+    fn put_key(&mut self, path: &str, values: &[(&str, RegistryValue)]) {
+        self.registry.insert(path.to_owned(), values.iter().map(|(n, v)| ((*n).to_owned(), v.clone())).collect());
+    }
+
+    /// A Windows machine with Remote Desktop, the program and its files where install expects
+    /// them, a driver store and certificate stores with something of Windows' own in each.
+    fn windows() -> Self {
+        let mut machine = Self::default();
+        let dir = PathBuf::from(PROGRAM_DIR);
+        machine.files.insert(dir.join("rmstsc-server.exe"));
+        machine.files.insert(dir.join(install::PROVIDER_DLL));
+        for file in install::DRIVER_FILES {
+            machine.files.insert(dir.join(install::DRIVER_DIR).join(file));
+        }
+        machine.dirs.insert(PathBuf::from(r"C:\ProgramData"));
+        let ws = WINSTATIONS;
+        machine.put_key(ws, &[("Flags", RegistryValue::Dword(1)), ("DefaultSecurity", RegistryValue::Other { kind: 3, data: vec![1, 0, 20, 128] })]);
+        machine.put_key(&format!(r"{ws}\Console"), &[("fEnableWinStation", RegistryValue::Dword(1))]);
+        machine.put_key(
+            &format!(r"{ws}\RDP-Tcp"),
+            &[
+                ("fEnableWinStation", RegistryValue::Dword(1)),
+                ("LoadableProtocol_Object", RegistryValue::String("{5828227c-20cf-4408-b73f-73ab70b8849f}".into())),
+                ("PdClass", RegistryValue::Dword(2)),
+                ("PdClass1", RegistryValue::Dword(11)),
+                ("PdDLL", RegistryValue::String("tdtcp".into())),
+                ("PdFlag", RegistryValue::Dword(0x4e)),
+                ("PdName", RegistryValue::String("tcp".into())),
+                ("PortNumber", RegistryValue::Dword(3389)),
+                ("Security", RegistryValue::Other { kind: 3, data: vec![1, 0, 4, 128, 20] }),
+                ("WebSocketListenerPort", RegistryValue::Dword(3387)),
+            ],
+        );
+        machine.put_key(&format!(r"{ws}\RDP-Tcp\TSMMRemotingAllowedApps"), &[]);
+        machine.put_key(&format!(r"{ws}\RDP-Tcp\VideoRemotingWindowNames"), &[("chrome.exe", RegistryValue::Dword(1))]);
+        machine.put_key(r"SOFTWARE\Classes\CLSID", &[]);
+        machine.put_key(r"SOFTWARE\Classes\CLSID\{00000000-0000-0000-0000-000000000001}", &[("", RegistryValue::String("Other".into()))]);
+        machine.drivers.insert("oem3.inf".into(), "prnms001.inf".into());
+        machine.devices.insert(r"SWD\REMOTEDISPLAYENUM\RDPIDD_INDIRECTDISPLAY&SESSIONID_0001".into());
+        for store in install::CERTIFICATE_STORES {
+            machine.cert_stores.insert(store.to_owned(), BTreeSet::from([[7u8; 20]]));
+        }
+        machine
+    }
 }
 
 impl InstallTarget for FakeMachine {
@@ -603,8 +694,123 @@ impl InstallTarget for FakeMachine {
     }
 
     fn write_file(&mut self, path: &Path, contents: &str) -> io::Result<()> {
+        if self.refuse_write.as_deref() == Some(path) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "refused"));
+        }
         self.files.insert(path.to_owned());
         self.contents.insert(path.to_owned(), contents.to_owned());
+        Ok(())
+    }
+
+    fn read_bytes(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
+        Ok(self.bytes.get(path).cloned())
+    }
+
+    fn file_exists(&self, path: &Path) -> io::Result<bool> {
+        Ok(self.files.contains(path))
+    }
+
+    fn dir_exists(&self, path: &Path) -> io::Result<bool> {
+        Ok(self.dirs.contains(path))
+    }
+
+    fn create_display_dir(&mut self, path: &Path) -> io::Result<()> {
+        self.dirs.insert(path.to_owned());
+        self.display_dirs.insert(path.to_owned());
+        Ok(())
+    }
+
+    fn remove_dir_tree(&mut self, path: &Path) -> io::Result<bool> {
+        let found = self.dirs.remove(path);
+        self.display_dirs.remove(path);
+        self.private_dirs.remove(path);
+        self.dirs.retain(|d| !d.starts_with(path));
+        self.files.retain(|f| !f.starts_with(path));
+        self.contents.retain(|f, _| !f.starts_with(path));
+        Ok(found)
+    }
+
+    fn registry_key(&self, path: &str) -> io::Result<Option<RegistryKey>> {
+        Ok(self.registry.contains_key(path).then(|| self.tree(path)))
+    }
+
+    fn create_registry_key(&mut self, path: &str, writes: &[RegistryWrite]) -> io::Result<()> {
+        if self.registry.contains_key(path) {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "exists"));
+        }
+        if self.refuse_key.as_deref() == Some(path) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "refused"));
+        }
+        self.registry.insert(path.to_owned(), BTreeMap::new());
+        let full = |subkey: &str| if subkey.is_empty() { path.to_owned() } else { format!("{path}\\{subkey}") };
+        for write in writes {
+            match write {
+                RegistryWrite::Key { subkey } => {
+                    self.registry.entry(full(subkey)).or_default();
+                }
+                RegistryWrite::Value { subkey, name, value } => {
+                    self.registry.entry(full(subkey)).or_default().insert(name.clone(), value.clone());
+                    self.registry_writes.push((full(subkey), name.clone(), value.clone()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn delete_registry_key(&mut self, path: &str) -> io::Result<bool> {
+        let found = self.registry.remove(path).is_some();
+        let prefix = format!("{path}\\");
+        self.registry.retain(|k, _| !k.starts_with(&prefix));
+        Ok(found)
+    }
+
+    fn driver_packages(&self, original_name: &str) -> io::Result<Vec<String>> {
+        Ok(self.drivers.iter().filter(|(_, o)| o.eq_ignore_ascii_case(original_name)).map(|(p, _)| p.clone()).collect())
+    }
+
+    fn add_driver_package(&mut self, inf: &Path) -> io::Result<String> {
+        if self.refuse_driver {
+            return Err(io::Error::other("pnputil refused the driver package: the third-party INF does not contain digital signature information"));
+        }
+        let name = format!("oem{}.inf", 10 + self.drivers.len());
+        self.drivers.insert(name.clone(), inf.file_name().unwrap().to_string_lossy().to_ascii_lowercase());
+        Ok(name)
+    }
+
+    fn remove_devices(&mut self, prefix: &str) -> io::Result<Vec<String>> {
+        let ours: Vec<String> = self.devices.iter().filter(|d| d.to_ascii_lowercase().starts_with(&prefix.to_ascii_lowercase())).cloned().collect();
+        for device in &ours {
+            self.devices.remove(device);
+        }
+        Ok(ours)
+    }
+
+    fn delete_driver_package(&mut self, published_name: &str) -> io::Result<()> {
+        if self.refuse_driver_removal {
+            return Err(io::Error::other("pnputil: one or more devices are presently installed using the specified INF"));
+        }
+        self.drivers.remove(published_name).map(drop).ok_or_else(|| io::Error::other("no such package"))
+    }
+
+    fn certificate_in_store(&self, store: &str, sha1: &[u8; 20]) -> io::Result<bool> {
+        Ok(self.cert_stores.get(store).is_some_and(|s| s.contains(sha1)))
+    }
+
+    fn add_certificate(&mut self, store: &str, der: &[u8]) -> io::Result<()> {
+        use sha1::Digest as _;
+        let sha1: [u8; 20] = sha1::Sha1::digest(der).into();
+        if !self.cert_stores.entry(store.to_owned()).or_default().insert(sha1) {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "there already"));
+        }
+        Ok(())
+    }
+
+    fn remove_certificate(&mut self, store: &str, sha1: &[u8; 20]) -> io::Result<bool> {
+        Ok(self.cert_stores.get_mut(store).is_some_and(|s| s.remove(sha1)))
+    }
+
+    fn restart_termservice(&mut self) -> io::Result<()> {
+        self.termservice_restarts += 1;
         Ok(())
     }
 }
@@ -633,6 +839,9 @@ fn install_and_uninstall_write_and_remove_exactly_their_own_entries() {
         firewall: false,
         any_network: false,
         allow_ctrl_alt_del: false,
+        display_dir: PathBuf::from(r"C:\ProgramData\IronRDPDisplay"),
+        restart_termservice: false,
+        trust_driver_certificate: false,
     };
 
     // Without --firewall: the data directory and the service, nothing else.
@@ -657,7 +866,7 @@ fn install_and_uninstall_write_and_remove_exactly_their_own_entries() {
 
     // Uninstall: the service goes; the data directory (and the certificate in it) stays.
     machine.files.insert(data.join("server-cert.pem"));
-    let uninstall = UninstallOptions { data_dir: data.clone(), firewall: false, remove_data: false };
+    let uninstall = UninstallOptions { data_dir: data.clone(), firewall: false, remove_data: false, restart_termservice: false };
     install::uninstall(&mut machine, &uninstall).unwrap();
     let mut kept = expected.clone();
     kept.services.remove(SERVICE_NAME);
@@ -677,7 +886,7 @@ fn install_and_uninstall_write_and_remove_exactly_their_own_entries() {
         machine.files.insert(data.join(file));
     }
     machine.files.insert(data.join("notes.txt"));
-    let everything = UninstallOptions { data_dir: data.clone(), firewall: true, remove_data: true };
+    let everything = UninstallOptions { data_dir: data.clone(), firewall: true, remove_data: true, restart_termservice: false };
     install::uninstall(&mut machine, &everything).unwrap();
     let mut left = before.clone();
     left.dirs.insert(data.clone());
@@ -705,7 +914,7 @@ fn install_and_uninstall_write_and_remove_exactly_their_own_entries() {
 
 fn sas_install_options(data: &Path, allow_ctrl_alt_del: bool) -> InstallOptions {
     InstallOptions {
-        program: PathBuf::from(r"C:\Program Files\rmstsc\rmstsc-server.exe"),
+        program: PathBuf::from(PROGRAM_DIR).join("rmstsc-server.exe"),
         data_dir: data.to_owned(),
         service_args: Vec::new(),
         port: 3391,
@@ -713,6 +922,9 @@ fn sas_install_options(data: &Path, allow_ctrl_alt_del: bool) -> InstallOptions 
         firewall: false,
         any_network: false,
         allow_ctrl_alt_del,
+        display_dir: PathBuf::from(r"C:\ProgramData\IronRDPDisplay"),
+        restart_termservice: false,
+        trust_driver_certificate: false,
     }
 }
 
@@ -720,11 +932,11 @@ fn sas_install_options(data: &Path, allow_ctrl_alt_del: bool) -> InstallOptions 
 fn install_sets_the_ctrl_alt_del_policy_only_when_asked_and_uninstall_restores_it_exactly() {
     let data = PathBuf::from(r"C:\ProgramData\rmstsc-server");
     let record = data.join(install::SAS_POLICY_RECORD);
-    let uninstall = UninstallOptions { data_dir: data.clone(), firewall: false, remove_data: false };
+    let uninstall = UninstallOptions { data_dir: data.clone(), firewall: false, remove_data: false, restart_termservice: false };
 
     // Without the flag: the policy is neither written nor recorded, by install or uninstall.
     for before in [None, Some(0), Some(2)] {
-        let mut machine = FakeMachine { sas_policy: before, ..FakeMachine::default() };
+        let mut machine = FakeMachine { sas_policy: before, ..FakeMachine::windows() };
         install::install(&mut machine, &sas_install_options(&data, false)).unwrap();
         assert_eq!((machine.sas_policy, machine.sas_writes), (before, 0), "untouched without --allow-ctrl-alt-del");
         assert!(!machine.files.contains(&record), "nothing recorded");
@@ -736,7 +948,7 @@ fn install_sets_the_ctrl_alt_del_policy_only_when_asked_and_uninstall_restores_i
     // ease of access programs where they were allowed); uninstall puts back exactly the value,
     // or no value, and removes the record.
     for (before, set, recorded) in [(None, 1, "absent\n"), (Some(0), 1, "value 0\n"), (Some(2), 3, "value 2\n")] {
-        let mut machine = FakeMachine { sas_policy: before, ..FakeMachine::default() };
+        let mut machine = FakeMachine { sas_policy: before, ..FakeMachine::windows() };
         let done = install::install(&mut machine, &sas_install_options(&data, true)).unwrap();
         assert_eq!(machine.sas_policy, Some(set), "{before:?}: services allowed");
         assert_eq!(machine.contents.get(&record).map(String::as_str), Some(recorded), "{before:?}: the previous value is recorded");
@@ -748,7 +960,7 @@ fn install_sets_the_ctrl_alt_del_policy_only_when_asked_and_uninstall_restores_i
     }
 
     // Already allowing services: recorded, not written; uninstall writes the same value back.
-    let mut machine = FakeMachine { sas_policy: Some(3), ..FakeMachine::default() };
+    let mut machine = FakeMachine { sas_policy: Some(3), ..FakeMachine::windows() };
     install::install(&mut machine, &sas_install_options(&data, true)).unwrap();
     assert_eq!((machine.sas_policy, machine.sas_writes), (Some(3), 0));
     assert_eq!(machine.contents.get(&record).map(String::as_str), Some("value 3\n"));
@@ -757,7 +969,7 @@ fn install_sets_the_ctrl_alt_del_policy_only_when_asked_and_uninstall_restores_i
 
     // A record from an earlier install that was never uninstalled is kept: it holds the value
     // from before rmstsc touched the policy.
-    let mut machine = FakeMachine { sas_policy: Some(1), ..FakeMachine::default() };
+    let mut machine = FakeMachine { sas_policy: Some(1), ..FakeMachine::windows() };
     machine.write_file(&record, "absent\n").unwrap();
     install::install(&mut machine, &sas_install_options(&data, true)).unwrap();
     assert_eq!(machine.contents.get(&record).map(String::as_str), Some("absent\n"));
@@ -765,17 +977,424 @@ fn install_sets_the_ctrl_alt_del_policy_only_when_asked_and_uninstall_restores_i
     assert_eq!(machine.sas_policy, None, "back to absent");
 
     // A policy that cannot be written: the install is undone, record and service included.
-    let mut machine = FakeMachine { sas_policy: None, refuse_sas: true, ..FakeMachine::default() };
+    let mut machine = FakeMachine { sas_policy: None, refuse_sas: true, ..FakeMachine::windows() };
     assert!(install::install(&mut machine, &sas_install_options(&data, true)).is_err());
     assert!(machine.services.is_empty(), "no service left behind");
     assert!(!machine.files.contains(&record), "no record left behind");
     assert_eq!(machine.sas_policy, None);
 
     // A record that is not one: uninstall refuses to guess and leaves the policy alone.
-    let mut machine = FakeMachine { sas_policy: Some(1), ..FakeMachine::default() };
+    let mut machine = FakeMachine { sas_policy: Some(1), ..FakeMachine::windows() };
     machine.write_file(&record, "something else").unwrap();
     assert!(install::uninstall(&mut machine, &uninstall).is_err());
     assert_eq!((machine.sas_policy, machine.sas_writes), (Some(1), 0));
+}
+
+/// Where the program and its files are on the fake Windows machine.
+const PROGRAM_DIR: &str = r"C:\Program Files\rmstsc";
+const WINSTATIONS: &str = r"SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations";
+const DATA_DIR: &str = r"C:\ProgramData\rmstsc-server";
+
+fn listener_key() -> String {
+    format!(r"{WINSTATIONS}\{}", install::LISTENER_NAME)
+}
+
+fn clsid_key() -> String {
+    format!(r"SOFTWARE\Classes\CLSID\{}", install::PROVIDER_CLSID)
+}
+
+/// Install for Windows sessions (the default), on port 3391.
+fn sessions_options() -> InstallOptions {
+    InstallOptions {
+        program: PathBuf::from(PROGRAM_DIR).join("rmstsc-server.exe"),
+        data_dir: PathBuf::from(DATA_DIR),
+        service_args: vec!["--port".into(), "3391".into()],
+        port: 3391,
+        udp: true,
+        firewall: false,
+        any_network: false,
+        allow_ctrl_alt_del: false,
+        display_dir: PathBuf::from(r"C:\ProgramData\IronRDPDisplay"),
+        restart_termservice: false,
+        trust_driver_certificate: false,
+    }
+}
+
+fn uninstall_everything() -> UninstallOptions {
+    UninstallOptions { data_dir: PathBuf::from(DATA_DIR), firewall: true, remove_data: true, restart_termservice: false }
+}
+
+fn certificate_path() -> PathBuf {
+    PathBuf::from(PROGRAM_DIR).join(install::DRIVER_DIR).join(install::DRIVER_CERTIFICATE)
+}
+
+/// A self-signed certificate with these extended key usages; its DER and PEM.
+fn certificate(usages: Vec<rcgen::ExtendedKeyUsagePurpose>) -> (Vec<u8>, String) {
+    let mut params = rcgen::CertificateParams::new(Vec::new()).unwrap();
+    params.distinguished_name.push(rcgen::DnType::CommonName, "rmstsc driver test");
+    params.extended_key_usages = usages;
+    let key = rcgen::KeyPair::generate().unwrap();
+    let certificate = params.self_signed(&key).unwrap();
+    (certificate.der().to_vec(), certificate.pem())
+}
+
+fn code_signing_certificate() -> (Vec<u8>, String) {
+    certificate(vec![rcgen::ExtendedKeyUsagePurpose::CodeSigning])
+}
+
+fn thumbprint(der: &[u8]) -> [u8; 20] {
+    use sha1::Digest as _;
+    sha1::Sha1::digest(der).into()
+}
+
+#[test]
+fn install_refuses_the_built_in_listeners_and_their_ports() {
+    for name in ["RDP-Tcp", "rdp-tcp", "Console", "CONSOLE", "", r"WinStations\RMSTSC-Tcp"] {
+        assert!(install::check_listener_name(name).is_err(), "{name:?} refused");
+    }
+    install::check_listener_name(install::LISTENER_NAME).unwrap();
+
+    let refused = |machine: &mut FakeMachine, options: &InstallOptions, says: &str| {
+        let before = machine.snapshot();
+        let error = format!("{:#}", install::install(machine, options).unwrap_err());
+        assert!(error.contains(says), "{says:?} in {error}");
+        assert_eq!(machine.snapshot(), before, "nothing changed: {error}");
+    };
+    // Windows' own port, and another listener's.
+    refused(&mut FakeMachine::windows(), &InstallOptions { port: 3389, ..sessions_options() }, "3389");
+    let mut machine = FakeMachine::windows();
+    machine.put_key(&format!(r"{WINSTATIONS}\Other-Tcp"), &[("PortNumber", RegistryValue::Dword(3391))]);
+    refused(&mut machine, &sessions_options(), "Other-Tcp");
+    // Our listener or our class there already (made by something else, or left over).
+    let mut machine = FakeMachine::windows();
+    machine.put_key(&listener_key(), &[("PortNumber", RegistryValue::Dword(4000))]);
+    refused(&mut machine, &InstallOptions { port: 4001, ..sessions_options() }, "exists already");
+    let mut machine = FakeMachine::windows();
+    machine.put_key(&clsid_key(), &[]);
+    refused(&mut machine, &sessions_options(), "exists already");
+    // The driver package in the store already: not ours to remove later.
+    let mut machine = FakeMachine::windows();
+    machine.drivers.insert("oem9.inf".into(), "ironrdpidd.inf".into());
+    refused(&mut machine, &sessions_options(), "oem9.inf");
+    // A missing file is named.
+    for missing in [PathBuf::from(PROGRAM_DIR).join(install::PROVIDER_DLL), PathBuf::from(PROGRAM_DIR).join(r"driver\IronRdpIdd.cat")] {
+        let mut machine = FakeMachine::windows();
+        machine.files.remove(&missing);
+        refused(&mut machine, &sessions_options(), &missing.display().to_string());
+    }
+    // A record of an earlier install that uninstall did not finish.
+    let mut machine = FakeMachine::windows();
+    machine.dirs.insert(PathBuf::from(DATA_DIR));
+    machine.write_file(&PathBuf::from(DATA_DIR).join(install::SESSIONS_RECORD), "left over").unwrap();
+    refused(&mut machine, &sessions_options(), "earlier install");
+}
+
+#[test]
+fn install_adds_the_windows_sessions_parts() {
+    let mut machine = FakeMachine::windows();
+    let done = install::install(&mut machine, &sessions_options()).unwrap();
+    // The class points at the provider beside the program, where it stays.
+    let dll = PathBuf::from(PROGRAM_DIR).join(install::PROVIDER_DLL).display().to_string();
+    let class = machine.tree(&clsid_key());
+    assert_eq!(class.value(""), Some(&RegistryValue::String("IronRDP WTS Protocol Manager".into())));
+    let server = class.subkey("InprocServer32").unwrap();
+    assert_eq!(server.value(""), Some(&RegistryValue::String(dll)));
+    assert_eq!(server.value("ThreadingModel"), Some(&RegistryValue::String("Both".into())));
+    // The listener: RDP-Tcp's values and subkeys, ours on top.
+    let rdp = machine.tree(&format!(r"{WINSTATIONS}\RDP-Tcp"));
+    let listener = machine.tree(&listener_key());
+    for (name, value) in [
+        ("LoadableProtocol_Object", RegistryValue::String(install::PROVIDER_CLSID.into())),
+        ("PortNumber", RegistryValue::Dword(3391)),
+        ("PdClass", RegistryValue::Dword(0)),
+        ("PdDLL", RegistryValue::String(String::new())),
+        ("PdName", RegistryValue::String(String::new())),
+        ("PdFlag", RegistryValue::Dword(0)),
+        ("fEnableWinStation", RegistryValue::Dword(1)),
+    ] {
+        assert_eq!(listener.value(name), Some(&value), "{name}");
+    }
+    for name in ["PdClass1", "Security", "WebSocketListenerPort"] {
+        assert_eq!(listener.value(name), rdp.value(name), "{name} copied");
+    }
+    assert_eq!(listener.values.len(), rdp.values.len());
+    assert_eq!(listener.subkeys, rdp.subkeys, "subkeys copied");
+    assert_eq!(rdp.value("PortNumber"), Some(&RegistryValue::Dword(3389)), "Windows' own listener untouched");
+    // The display directory, the driver package, and the record that names them.
+    assert!(machine.display_dirs.contains(Path::new(r"C:\ProgramData\IronRDPDisplay")));
+    assert_eq!(machine.driver_packages("ironrdpidd.inf").unwrap(), ["oem11.inf"]);
+    let record = install::SessionsRecord::parse(&machine.contents[&PathBuf::from(DATA_DIR).join(install::SESSIONS_RECORD)]).unwrap();
+    assert_eq!(record.listener.as_deref(), Some(install::LISTENER_NAME));
+    assert_eq!(record.clsid.as_deref(), Some(install::PROVIDER_CLSID));
+    assert_eq!(record.display_dir, Some((PathBuf::from(r"C:\ProgramData\IronRDPDisplay"), true)));
+    assert_eq!(record.driver, Some(("ironrdpidd.inf".into(), Some("oem11.inf".into()))));
+    assert_eq!(record.certificate, None, "no certificate without the flag");
+    assert_eq!(install::SessionsRecord::parse(&record.to_text()).unwrap(), record, "the record reads back");
+    // Not restarted unless asked.
+    assert_eq!(machine.termservice_restarts, 0);
+    assert!(done.iter().any(|l| l.contains("oem11.inf")), "{done:?}");
+
+    let mut machine = FakeMachine::windows();
+    let done = install::install(&mut machine, &InstallOptions { restart_termservice: true, ..sessions_options() }).unwrap();
+    assert_eq!(machine.termservice_restarts, 1);
+    assert!(done.last().unwrap().contains("restarted TermService"), "{done:?}");
+}
+
+#[test]
+fn uninstall_restores_what_install_changed_and_touches_nothing_else() {
+    let mut machine = FakeMachine::windows();
+    let before = machine.snapshot();
+    install::install(&mut machine, &InstallOptions { firewall: true, ..sessions_options() }).unwrap();
+    // A session made a device on the driver, and the service its files.
+    machine.devices.insert(r"SWD\REMOTEDISPLAYENUM\IRONRDPIDD&SESSIONID_0002".into());
+    machine.files.insert(PathBuf::from(DATA_DIR).join("service.log"));
+    let done = install::uninstall(&mut machine, &uninstall_everything()).unwrap();
+    assert_eq!(machine.snapshot(), before, "the machine as it was: {done:?}");
+    assert!(done.iter().any(|l| l.contains("keeps the provider loaded until it next restarts")), "{done:?}");
+    assert_eq!(machine.termservice_restarts, 0, "not restarted unless asked");
+
+    // A display directory that was there before stays.
+    let mut machine = FakeMachine::windows();
+    machine.dirs.insert(PathBuf::from(r"C:\ProgramData\IronRDPDisplay"));
+    let before = machine.snapshot();
+    install::install(&mut machine, &sessions_options()).unwrap();
+    assert!(machine.display_dirs.is_empty(), "its access list is left alone");
+    install::uninstall(&mut machine, &uninstall_everything()).unwrap();
+    assert_eq!(machine.snapshot(), before);
+
+    // A driver package a session still uses: reported, the rest removed, the record kept with the
+    // driver; after TermService restarted, uninstall again finishes.
+    let mut machine = FakeMachine::windows();
+    let before = machine.snapshot();
+    install::install(&mut machine, &sessions_options()).unwrap();
+    machine.refuse_driver_removal = true;
+    let done = install::uninstall(&mut machine, &uninstall_everything()).unwrap();
+    assert!(done.iter().any(|l| l.starts_with("could NOT remove the display driver package")), "{done:?}");
+    assert!(!machine.registry.contains_key(&listener_key()) && !machine.registry.contains_key(&clsid_key()), "the rest is gone");
+    let record = install::SessionsRecord::parse(&machine.contents[&PathBuf::from(DATA_DIR).join(install::SESSIONS_RECORD)]).unwrap();
+    assert_eq!(record, install::SessionsRecord { driver: Some(("ironrdpidd.inf".into(), Some("oem11.inf".into()))), ..Default::default() });
+    machine.refuse_driver_removal = false;
+    let done = install::uninstall(&mut machine, &UninstallOptions { restart_termservice: true, ..uninstall_everything() }).unwrap();
+    assert_eq!(machine.termservice_restarts, 1);
+    assert_eq!(machine.snapshot(), before, "{done:?}");
+
+    // A listener that no longer loads our provider is not removed.
+    let mut machine = FakeMachine::windows();
+    install::install(&mut machine, &sessions_options()).unwrap();
+    machine.registry.get_mut(&listener_key()).unwrap().insert("LoadableProtocol_Object".into(), RegistryValue::String("{other}".into()));
+    let done = install::uninstall(&mut machine, &uninstall_everything()).unwrap();
+    assert!(machine.registry.contains_key(&listener_key()), "{done:?}");
+    assert!(done.iter().any(|l| l.contains("not ours")), "{done:?}");
+}
+
+#[test]
+fn recover_removes_only_the_listener_registration() {
+    let mut machine = FakeMachine::windows();
+    install::install(&mut machine, &sessions_options()).unwrap();
+    let installed = machine.snapshot();
+    let done = install::recover(&mut machine, false).unwrap();
+    let mut expected = installed.clone();
+    expected.registry.retain(|key, _| !key.starts_with(&listener_key()));
+    assert_eq!(machine.snapshot(), expected, "only the listener (with its subkeys) is gone");
+    assert!(machine.registry.contains_key(&format!(r"{WINSTATIONS}\RDP-Tcp")));
+    assert!(done.iter().any(|l| l.contains("TermService must be restarted")), "{done:?}");
+    assert_eq!(machine.termservice_restarts, 0);
+
+    // Again: nothing there; with the flag, TermService is restarted.
+    let done = install::recover(&mut machine, true).unwrap();
+    assert!(done[0].contains("already gone"), "{done:?}");
+    assert_eq!(machine.termservice_restarts, 1);
+    assert_eq!(machine.snapshot(), expected);
+
+    // A listener of that name that does not load our provider is left alone; needs no service
+    // and no record.
+    let mut machine = FakeMachine::windows();
+    machine.put_key(&listener_key(), &[("LoadableProtocol_Object", RegistryValue::String("{5828227c-20cf-4408-b73f-73ab70b8849f}".into()))]);
+    let before = machine.snapshot();
+    let done = install::recover(&mut machine, false).unwrap();
+    assert_eq!(machine.snapshot(), before, "{done:?}");
+
+    // The rest is still removed by uninstall afterwards.
+    let mut machine = FakeMachine::windows();
+    let before = machine.snapshot();
+    install::install(&mut machine, &sessions_options()).unwrap();
+    install::recover(&mut machine, false).unwrap();
+    install::uninstall(&mut machine, &uninstall_everything()).unwrap();
+    assert_eq!(machine.snapshot(), before);
+}
+
+#[test]
+fn nothing_is_changed_when_the_backup_cannot_be_written() {
+    let mut machine = FakeMachine::windows();
+    machine.refuse_write = Some(PathBuf::from(DATA_DIR).join(install::SESSIONS_RECORD));
+    let before = machine.snapshot();
+    let error = format!("{:#}", install::install(&mut machine, &sessions_options()).unwrap_err());
+    assert!(error.contains("nothing was changed"), "{error}");
+    assert_eq!(machine.snapshot(), before, "not even the data directory");
+}
+
+#[test]
+fn the_listeners_enabling_value_is_written_last() {
+    let mut machine = FakeMachine::windows();
+    install::install(&mut machine, &sessions_options()).unwrap();
+    let listener = listener_key();
+    let writes: Vec<&(String, String, RegistryValue)> = machine.registry_writes.iter().filter(|(key, ..)| key.starts_with(&listener)).collect();
+    let enable = |w: &(String, String, RegistryValue)| w.0 == listener && w.1 == "fEnableWinStation";
+    assert_eq!(writes.first().map(|w| (enable(w), &w.2)), Some((true, &RegistryValue::Dword(0))), "created disabled");
+    assert_eq!(writes.last().map(|w| (enable(w), &w.2)), Some((true, &RegistryValue::Dword(1))), "enabled last");
+    assert_eq!(writes.iter().filter(|w| enable(w)).count(), 2, "enabled once");
+    // Our provider, port and Pd* values are in place before anything copied from RDP-Tcp.
+    let position = |name: &str| writes.iter().position(|w| w.0 == listener && w.1 == name).unwrap();
+    for ours in ["LoadableProtocol_Object", "PortNumber", "PdClass", "PdDLL", "PdName", "PdFlag"] {
+        assert!(position(ours) < position("PdClass1") && position(ours) < position("Security"), "{ours}");
+        assert_eq!(writes.iter().filter(|w| w.0 == listener && w.1 == ours).count(), 1, "{ours} written once, ours");
+    }
+    // The listener key is the last thing install writes.
+    assert!(machine.registry_writes.last().is_some_and(enable));
+}
+
+#[test]
+fn the_console_switch_installs_none_of_the_windows_sessions_parts() {
+    let mut machine = FakeMachine::windows();
+    machine.bytes.insert(certificate_path(), code_signing_certificate().0);
+    let before = machine.snapshot();
+    let console = InstallOptions { service_args: vec!["--port".into(), "3391".into(), "--dev-console-session".into()], ..sessions_options() };
+    assert!(!install::serves_windows_sessions(&console) && install::serves_windows_sessions(&sessions_options()));
+    install::install(&mut machine, &InstallOptions { restart_termservice: true, ..console.clone() }).unwrap();
+    let after = machine.snapshot();
+    assert_eq!((&after.registry, &after.drivers, &after.devices, &after.cert_stores), (&before.registry, &before.drivers, &before.devices, &before.cert_stores));
+    assert!(after.display_dirs.is_empty() && !after.files.contains(&PathBuf::from(DATA_DIR).join(install::SESSIONS_RECORD)));
+    assert_eq!(machine.termservice_restarts, 0, "nothing for TermService to load");
+    // Trusting the certificate with nothing to trust it for: refused.
+    let mut machine = FakeMachine::windows();
+    let before = machine.snapshot();
+    let error = format!("{:#}", install::install(&mut machine, &InstallOptions { trust_driver_certificate: true, ..console }).unwrap_err());
+    assert!(error.contains("nothing to trust"), "{error}");
+    assert_eq!(machine.snapshot(), before);
+}
+
+#[test]
+fn a_step_that_fails_undoes_the_steps_before_it() {
+    let data = PathBuf::from(DATA_DIR);
+    let with_data_dir = |machine: &FakeMachine| {
+        let mut expected = machine.snapshot();
+        expected.dirs.insert(data.clone());
+        expected.private_dirs.insert(data.clone());
+        expected
+    };
+    // pnputil refuses the package: its words are reported, and the class, the directory, the
+    // rules, the service and the record go again (the data directory stays).
+    let mut machine = FakeMachine { refuse_driver: true, ..FakeMachine::windows() };
+    let expected = with_data_dir(&machine);
+    let error = format!("{:#}", install::install(&mut machine, &InstallOptions { firewall: true, ..sessions_options() }).unwrap_err());
+    assert!(error.contains("digital signature"), "pnputil's output: {error}");
+    for removed in ["the service rmstsc-server", "rmstsc-server-TCP-In", "IronRDPDisplay", "CLSID", install::SESSIONS_RECORD] {
+        assert!(error.contains(removed), "{removed} in {error}");
+    }
+    assert_eq!(machine.snapshot(), expected);
+    // The listener refused: the driver package goes again too.
+    let mut machine = FakeMachine { refuse_key: Some(listener_key()), ..FakeMachine::windows() };
+    let expected = with_data_dir(&machine);
+    let error = format!("{:#}", install::install(&mut machine, &sessions_options()).unwrap_err());
+    assert!(error.contains("the driver package oem11.inf"), "{error}");
+    assert_eq!(machine.snapshot(), expected);
+}
+
+#[test]
+fn trusting_the_driver_certificate_adds_it_to_both_stores_and_uninstall_removes_it() {
+    let (der, pem) = code_signing_certificate();
+    let sha1 = thumbprint(&der);
+    for file in [der.clone(), pem.into_bytes()] {
+        let mut machine = FakeMachine::windows();
+        machine.bytes.insert(certificate_path(), file);
+        let before = machine.snapshot();
+        let done = install::install(&mut machine, &InstallOptions { trust_driver_certificate: true, ..sessions_options() }).unwrap();
+        for store in install::CERTIFICATE_STORES {
+            assert!(machine.cert_stores[store].contains(&sha1), "{store}");
+        }
+        assert!(done.iter().any(|l| l.contains("accepts any driver or program signed")), "{done:?}");
+        let record = install::SessionsRecord::parse(&machine.contents[&PathBuf::from(DATA_DIR).join(install::SESSIONS_RECORD)]).unwrap();
+        assert_eq!(record.certificate, Some((sha1, vec![("Root".into(), true), ("TrustedPublisher".into(), true)])));
+        install::uninstall(&mut machine, &uninstall_everything()).unwrap();
+        assert_eq!(machine.snapshot(), before, "removed from both stores");
+    }
+}
+
+#[test]
+fn a_store_that_had_the_certificate_keeps_it() {
+    let (der, _) = code_signing_certificate();
+    let sha1 = thumbprint(&der);
+    let mut machine = FakeMachine::windows();
+    machine.bytes.insert(certificate_path(), der);
+    machine.cert_stores.get_mut("Root").unwrap().insert(sha1);
+    let before = machine.snapshot();
+    install::install(&mut machine, &InstallOptions { trust_driver_certificate: true, ..sessions_options() }).unwrap();
+    let record = install::SessionsRecord::parse(&machine.contents[&PathBuf::from(DATA_DIR).join(install::SESSIONS_RECORD)]).unwrap();
+    assert_eq!(record.certificate, Some((sha1, vec![("Root".into(), false), ("TrustedPublisher".into(), true)])));
+    install::uninstall(&mut machine, &uninstall_everything()).unwrap();
+    assert!(machine.cert_stores["Root"].contains(&sha1), "left where it was before");
+    assert_eq!(machine.snapshot(), before);
+
+    // While the driver package cannot be removed, the certificate stays trusted too.
+    let mut machine = FakeMachine::windows();
+    machine.bytes.insert(certificate_path(), code_signing_certificate().0);
+    install::install(&mut machine, &InstallOptions { trust_driver_certificate: true, ..sessions_options() }).unwrap();
+    machine.refuse_driver_removal = true;
+    install::uninstall(&mut machine, &uninstall_everything()).unwrap();
+    let record = install::SessionsRecord::parse(&machine.contents[&PathBuf::from(DATA_DIR).join(install::SESSIONS_RECORD)]).unwrap();
+    assert!(record.driver.is_some() && record.certificate.is_some(), "{record:?}");
+}
+
+#[test]
+fn a_certificate_not_limited_to_code_signing_or_missing_is_refused() {
+    use rcgen::ExtendedKeyUsagePurpose::{Any, CodeSigning, ServerAuth};
+    let strings = |oids: &[&str]| oids.iter().map(|o| (*o).to_owned()).collect::<Vec<_>>();
+    install::check_code_signing_only(Some(&strings(&[install::CODE_SIGNING]))).unwrap();
+    assert!(install::check_code_signing_only(None).is_err(), "no limit at all");
+    assert!(install::check_code_signing_only(Some(&strings(&[install::CODE_SIGNING, install::SERVER_AUTHENTICATION]))).is_err());
+    assert!(install::check_code_signing_only(Some(&strings(&["1.3.6.1.5.5.7.3.2"]))).is_err(), "client authentication only");
+
+    for (usages, says) in [(vec![], "no extended key usage"), (vec![ServerAuth], "server authentication"), (vec![CodeSigning, ServerAuth], "server authentication"), (vec![CodeSigning, Any], "any key usage")] {
+        let mut machine = FakeMachine::windows();
+        machine.bytes.insert(certificate_path(), certificate(usages).0);
+        let before = machine.snapshot();
+        let error = format!("{:#}", install::install(&mut machine, &InstallOptions { trust_driver_certificate: true, ..sessions_options() }).unwrap_err());
+        assert!(error.contains(says) && error.contains("could pose as any website"), "{error}");
+        assert_eq!(machine.snapshot(), before, "nothing changed");
+    }
+    // Missing, or not a certificate.
+    for file in [None, Some(b"not a certificate".to_vec())] {
+        let mut machine = FakeMachine::windows();
+        if let Some(file) = file {
+            machine.bytes.insert(certificate_path(), file);
+        }
+        let before = machine.snapshot();
+        let error = format!("{:#}", install::install(&mut machine, &InstallOptions { trust_driver_certificate: true, ..sessions_options() }).unwrap_err());
+        assert!(error.contains(install::DRIVER_CERTIFICATE), "{error}");
+        assert_eq!(machine.snapshot(), before, "nothing changed");
+    }
+}
+
+#[test]
+fn without_the_flag_no_certificate_is_touched() {
+    let mut machine = FakeMachine::windows();
+    machine.bytes.insert(certificate_path(), code_signing_certificate().0);
+    let stores = machine.cert_stores.clone();
+    install::install(&mut machine, &sessions_options()).unwrap();
+    assert_eq!(machine.cert_stores, stores);
+    install::uninstall(&mut machine, &uninstall_everything()).unwrap();
+    assert_eq!(machine.cert_stores, stores);
+}
+
+#[test]
+fn a_failure_after_the_certificate_was_added_removes_it_again() {
+    let (der, _) = code_signing_certificate();
+    let mut machine = FakeMachine { refuse_driver: true, ..FakeMachine::windows() };
+    machine.bytes.insert(certificate_path(), der);
+    let stores = machine.cert_stores.clone();
+    let error = format!("{:#}", install::install(&mut machine, &InstallOptions { trust_driver_certificate: true, ..sessions_options() }).unwrap_err());
+    assert!(error.contains("certificate from Root") && error.contains("certificate from TrustedPublisher"), "{error}");
+    assert_eq!(machine.cert_stores, stores);
 }
 
 /// The service manager as the loop sees it: controls the test sends, and what was reported.

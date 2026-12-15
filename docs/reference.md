@@ -168,6 +168,34 @@ Known limits (details and numbers in the plan's task notes):
 
 Running it on the test machine (`nuck10`, which has no keyboard): log on to it with a Remote Desktop client through Windows' own Remote Desktop service, then, from a prompt inside that session (the test machine used the Administrator account), move the session to the physical console with `tscon <session id> /dest:console` (`query session` shows the id). The Remote Desktop client disconnects, and the session keeps running on the machine's display, unlocked: anyone at that display can use it. Start the server inside that session with a scheduled task set to run only when the user is logged on, started over SSH with `schtasks /run /tn <task name>`; a program started from SSH directly runs in session 0 and cannot capture the screen.
 
+### The service: install, uninstall, recover (plan 6)
+
+Run these from an elevated prompt. Put `rmstsc-server.exe` where only administrators can change it (for example under `C:\Program Files`), with `ironrdp_wtsprotocol_provider.dll` beside it and a `driver` folder holding `IronRdpIdd.inf`, `IronRdpIdd.dll` and `IronRdpIdd.cat`.
+
+`rmstsc-server install` puts these on the machine:
+
+- the data directory `%ProgramData%\rmstsc-server`, for SYSTEM and Administrators only;
+- the service `rmstsc-server` (automatic start, LocalSystem, restarted on failure);
+- with `--firewall`: inbound rules `rmstsc-server-TCP-In` and `rmstsc-server-UDP-In` for the service's port;
+- with `--allow-ctrl-alt-del`: the policy `SoftwareSASGeneration`, its old value kept in `sas-policy-before.txt`.
+
+By default the service serves Windows sessions, so install also adds what Windows' Remote Desktop service (TermService) needs. First it writes `windows-sessions-install.txt` to the data directory, naming what it is about to add; if that file cannot be written, nothing is changed. Then:
+
+- the provider's COM class `HKLM\SOFTWARE\Classes\CLSID\{89C7ED1E-25E5-4B15-8F52-AE6DF4A5CEAF}`, pointing at the provider DLL where it is. Do not move or delete the DLL while installed;
+- `C:\ProgramData\IronRDPDisplay` for the display driver, if it is not there yet (SYSTEM and Administrators full control, LOCAL SERVICE and NETWORK SERVICE read). An existing one is left as it is;
+- the driver package, with `pnputil /add-driver IronRdpIdd.inf /install`. Its name in the driver store (`oemNN.inf`) goes into the record;
+- the listener `HKLM\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RMSTSC-Tcp`: a copy of Windows' `RDP-Tcp` with the provider's class, the service's port (3391) and the `Pd*` values cleared. It is written disabled and enabled as the very last value.
+
+Install refuses, and changes nothing, if a file is missing, if `RMSTSC-Tcp` or the class exists already, if the driver package is in the store already, if the port is 3389 or another listener's, or if a record of an earlier install is still there. If a step fails, the steps before it are undone and the error says what was removed again. With the hidden `--dev-console-session` none of these parts are added.
+
+Install does not restart TermService. It says that a restart is needed; the restart ends every Remote Desktop session on the machine. `--restart-termservice` does it, or `Restart-Service TermService -Force`.
+
+`install --trust-driver-certificate` is for a driver signed with your own certificate. It adds `driver\rmstsc-driver.cer` (DER or PEM) to the machine's `Root` and `TrustedPublisher` stores before the driver package, so `pnputil` accepts the package. The machine then accepts any driver or program signed with that certificate's key. Only a certificate limited to code signing is accepted: it must list code signing as an extended key usage, and neither server authentication nor any usage, because a trusted root without that limit could pose as any website. The record names the certificate by its SHA-1 thumbprint and says, per store, whether it was there before. Without the flag no certificate is touched.
+
+`rmstsc-server uninstall` removes the service, then what the record names, in reverse order: the listener (only while it still loads our provider), TermService restarted with `--restart-termservice`, the driver's devices and package, the certificate from the stores install added it to, `C:\ProgramData\IronRDPDisplay` if install made it, the class, and the record. Without `--restart-termservice`, TermService keeps the provider loaded until its next restart, and a driver package a session still uses cannot be removed. Such a failure is reported as a line, the rest goes on, and the record keeps what is left, so `uninstall` can be run again after the restart. Then it restores the Ctrl+Alt+Del policy; with `--firewall` it removes the rules; with `--remove-data` the certificate, the logs and then the data directory if empty.
+
+`rmstsc-server recover` removes only the listener `RMSTSC-Tcp`, and only if it loads our provider. It needs neither the service nor the record. Run it first, over SSH, if remote logons stop working, then restart TermService (or pass `--restart-termservice`). `uninstall` still removes the rest afterwards.
+
 ## Manual check against a real Windows host
 
 1. Start a session with `--metrics metrics.json` and no `--duration`.

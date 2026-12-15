@@ -5175,6 +5175,7 @@ dependencies = [
  "keyring",
  "libc",
  "pollster",
+ "rcgen",
  "socket2",
  "tracing",
  "wgpu",
@@ -5225,6 +5226,7 @@ dependencies = [
  "rmstsc-resilience",
  "rmstsc-session",
  "rustls",
+ "sha1 0.10.7",
  "sha2 0.10.9",
  "socket2",
  "tokio",
@@ -5232,6 +5234,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "x509-cert",
  "zeroize",
 ]
 

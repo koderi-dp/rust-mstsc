@@ -5,7 +5,7 @@
 //! debug output of the authentication crates is not audited for secrets).
 //!
 //! Plan 6 adds subcommands for the service (see `rmstsc_server::service`): `service` (what the
-//! service manager runs), `install` and `uninstall`, `fingerprint`, and the hidden `agent` (the
+//! service manager runs), `install`, `uninstall` and `recover`, `fingerprint`, and the hidden `agent` (the
 //! screen agent the service starts in a session). Without a subcommand the program is plan 5's
 //! server, with the same options and output.
 

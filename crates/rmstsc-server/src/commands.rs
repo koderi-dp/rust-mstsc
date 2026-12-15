@@ -24,10 +24,18 @@ pub enum Command {
     Service(ServiceArgs),
     /// Register the service with the service manager, from an elevated prompt: automatic start,
     /// restarted on failure, its data directory readable by SYSTEM and Administrators only. The
-    /// options are those the service is started with.
+    /// options are those the service is started with. For Windows sessions it also registers
+    /// IronRDP's protocol provider (beside this program) and the listener RMSTSC-Tcp with Windows'
+    /// Remote Desktop service, and adds the display driver package (in `driver` beside this
+    /// program); TermService must then be restarted.
     Install(InstallArgs),
-    /// Remove the service from the service manager, from an elevated prompt.
+    /// Remove the service from the service manager, and what install added for Windows sessions,
+    /// from an elevated prompt.
     Uninstall(UninstallArgs),
+    /// Remove only the listener RMSTSC-Tcp, so that Windows' Remote Desktop service no longer
+    /// loads IronRDP's provider once restarted. Needs neither the service nor its data: the first
+    /// thing to run (over SSH, elevated) if remote logons stop working.
+    Recover(RecoverArgs),
     /// Print the SHA-256 fingerprint of the service's certificate, for comparing with what a
     /// client shows.
     Fingerprint(FingerprintArgs),
@@ -131,6 +139,16 @@ pub struct InstallArgs {
     /// (SoftwareSASGeneration) and records its previous value; uninstall restores it.
     #[arg(long)]
     allow_ctrl_alt_del: bool,
+    /// Restart Windows' Remote Desktop service (TermService) once installed, so it loads the
+    /// provider. This ends every Remote Desktop session on this machine.
+    #[arg(long)]
+    restart_termservice: bool,
+    /// Trust the driver's signing certificate (`driver\rmstsc-driver.cer` beside this program) in
+    /// the machine's Root and TrustedPublisher stores, so the driver package is accepted. Only a
+    /// certificate limited to code signing is accepted; the machine then accepts any driver or
+    /// program signed with its key. Uninstall removes it from the stores it was added to.
+    #[arg(long)]
+    trust_driver_certificate: bool,
 }
 
 #[derive(clap::Args, Debug)]
@@ -146,6 +164,19 @@ pub struct UninstallArgs {
     /// %ProgramData%\rmstsc-server.
     #[arg(long, value_name = "DIR")]
     data_dir: Option<PathBuf>,
+    /// Restart Windows' Remote Desktop service (TermService) once the listener is removed, so it
+    /// unloads the provider and the driver package can go. This ends every Remote Desktop session
+    /// on this machine.
+    #[arg(long)]
+    restart_termservice: bool,
+}
+
+#[derive(clap::Args, Debug)]
+pub struct RecoverArgs {
+    /// Restart Windows' Remote Desktop service (TermService) afterwards. This ends every Remote
+    /// Desktop session on this machine.
+    #[arg(long)]
+    restart_termservice: bool,
 }
 
 #[derive(clap::Args, Debug)]
@@ -185,6 +216,12 @@ pub fn run(command: Command) -> anyhow::Result<()> {
         Command::Service(args) => run_service(args),
         Command::Install(args) => install(args),
         Command::Uninstall(args) => uninstall(args),
+        Command::Recover(args) => {
+            for line in service::install::recover(&mut ThisMachine, args.restart_termservice)? {
+                println!("{line}");
+            }
+            Ok(())
+        }
         Command::Fingerprint(args) => {
             let dir = default_dir(args.data_dir)?;
             match service::fingerprint(&dir)? {
@@ -286,9 +323,23 @@ fn install(args: InstallArgs) -> anyhow::Result<()> {
         firewall: args.firewall,
         any_network: args.service.allow_any_address,
         allow_ctrl_alt_del: args.allow_ctrl_alt_del,
+        display_dir: service::install::display_dir(&rmstsc_platform::install::program_data_dir().unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))),
+        restart_termservice: args.restart_termservice,
+        trust_driver_certificate: args.trust_driver_certificate,
     };
     for line in service::install::install(&mut ThisMachine, &options)? {
         println!("Installed: {line}");
+    }
+    if service::install::serves_windows_sessions(&options) {
+        if let Some(dir) = program.parent() {
+            println!("The provider stays where it is: {}. Do not move or delete it while installed.", dir.join(service::install::PROVIDER_DLL).display());
+        }
+        if !args.restart_termservice {
+            println!(
+                "Windows' Remote Desktop service (TermService) must be restarted before logons on port {} reach the service; the restart ends every Remote Desktop session on this machine. `Restart-Service TermService -Force` does it, or install with --restart-termservice.",
+                options.port
+            );
+        }
     }
     println!("The service runs this file: {}", program.display());
     println!("  Keep it where only administrators can change it (for example under C:\\Program Files).");
@@ -303,7 +354,12 @@ fn install(args: InstallArgs) -> anyhow::Result<()> {
 }
 
 fn uninstall(args: UninstallArgs) -> anyhow::Result<()> {
-    let options = UninstallOptions { data_dir: default_dir(args.data_dir)?, firewall: args.firewall, remove_data: args.remove_data };
+    let options = UninstallOptions {
+        data_dir: default_dir(args.data_dir)?,
+        firewall: args.firewall,
+        remove_data: args.remove_data,
+        restart_termservice: args.restart_termservice,
+    };
     for line in service::install::uninstall(&mut ThisMachine, &options)? {
         println!("{line}");
     }
@@ -354,6 +410,24 @@ mod tests {
         assert!(!with_sas.service.to_args().iter().any(|a| a == "--allow-ctrl-alt-del"), "not a service option");
         let line: Vec<String> = args.service.to_args().iter().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(line, ["--address", "10.0.0.5", "--port", "4001", "--no-udp", "--dev-console-session"]);
+    }
+
+    #[test]
+    fn termservice_is_restarted_and_the_certificate_trusted_only_when_asked() {
+        let cli = Cli::try_parse_from(["rmstsc-server", "install"]).unwrap();
+        let Some(Command::Install(args)) = cli.command else { panic!("the install subcommand") };
+        assert!(!args.restart_termservice && !args.trust_driver_certificate);
+        let cli = Cli::try_parse_from(["rmstsc-server", "install", "--restart-termservice", "--trust-driver-certificate"]).unwrap();
+        let Some(Command::Install(args)) = cli.command else { panic!("the install subcommand") };
+        assert!(args.restart_termservice && args.trust_driver_certificate);
+        assert!(args.service.to_args().iter().all(|a| a != "--restart-termservice" && a != "--trust-driver-certificate"), "not service options");
+        let cli = Cli::try_parse_from(["rmstsc-server", "uninstall", "--restart-termservice"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Uninstall(UninstallArgs { restart_termservice: true, .. }))));
+        let cli = Cli::try_parse_from(["rmstsc-server", "recover"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Recover(RecoverArgs { restart_termservice: false }))));
+        let cli = Cli::try_parse_from(["rmstsc-server", "recover", "--restart-termservice"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Recover(RecoverArgs { restart_termservice: true }))));
+        assert!(Cli::command().render_long_help().to_string().contains("recover"));
     }
 
     #[test]

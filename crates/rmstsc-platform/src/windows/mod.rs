@@ -2,6 +2,7 @@
 
 pub mod accent;
 pub mod capture;
+pub mod cert_store;
 pub mod certificates;
 pub mod clipboard;
 pub mod console;
@@ -17,6 +18,7 @@ pub mod lock_keys;
 pub mod logon;
 pub mod pipe;
 pub mod power;
+pub mod registry;
 pub mod sas;
 pub mod screen_copy;
 pub mod service;

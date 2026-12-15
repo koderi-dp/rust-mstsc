@@ -7,6 +7,11 @@
 //!   DACL (nothing inherited from the parent) with full control for `SYSTEM` and the
 //!   administrators group, inherited by files and folders made in it.
 //! - Firewall rules through `netsh advfirewall firewall`, found by their name.
+//! - The display driver's directory: `D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;LS)
+//!   (A;OICI;0x1200a9;;;NS)`, the private list plus read and execute for the service accounts.
+//! - Driver packages and their devices through `pnputil` (its output is read by its values, not
+//!   its labels, which are localised); a service restarted with its dependents through
+//!   PowerShell's `Restart-Service -Force`.
 
 use std::ffi::OsString;
 use std::io;
@@ -302,8 +307,6 @@ fn netsh_path() -> PathBuf {
 
 /// Runs `netsh advfirewall firewall <args>`; whether it succeeded.
 fn netsh(args: &[OsString]) -> io::Result<bool> {
-    /// `CREATE_NO_WINDOW`: no console flashes up when run from a service.
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let output = std::process::Command::new(netsh_path())
         .args(["advfirewall", "firewall"])
         .args(args)
@@ -356,6 +359,103 @@ pub fn firewall_rule_exists(name: &str) -> io::Result<bool> {
     netsh(&["show".into(), "rule".into(), format!("name={name}").into()])
 }
 
+/// The display driver's directory's access list: full control for `SYSTEM` and the
+/// administrators group, read and execute (`FILE_GENERIC_READ | FILE_GENERIC_EXECUTE`) for
+/// `LOCAL SERVICE` and `NETWORK SERVICE`, protected, inherited by what is made in it.
+const SERVICE_READABLE_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;LS)(A;OICI;0x1200a9;;;NS)";
+
+pub fn create_service_readable_dir(path: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(path)?;
+    set_access_list(path, SERVICE_READABLE_DIR_SDDL)
+}
+
+fn system32(program: &str) -> PathBuf {
+    let root = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+    root.join("System32").join(program)
+}
+
+/// `CREATE_NO_WINDOW`: no console flashes up.
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Runs `pnputil` with `args`; whether it succeeded (0, or 3010: done, a restart completes it) and
+/// what it printed.
+fn pnputil(args: &[OsString]) -> io::Result<(bool, String)> {
+    let output = std::process::Command::new(system32("pnputil.exe"))
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(std::process::Stdio::null())
+        .output()?;
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    Ok((matches!(output.status.code(), Some(0 | 3010)), text))
+}
+
+/// `pnputil`'s output on one line, for an error message.
+fn one_line(output: &str) -> String {
+    output.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" / ")
+}
+
+pub fn add_driver_package(inf: &Path) -> io::Result<String> {
+    let (ok, output) = pnputil(&["/add-driver".into(), inf.as_os_str().to_owned(), "/install".into()])?;
+    if !ok {
+        return Err(io::Error::other(format!("pnputil refused the driver package {}: {}", inf.display(), one_line(&output))));
+    }
+    if let Some(name) = crate::install::parse_published_name(&output) {
+        return Ok(name);
+    }
+    // Not in the output: found by the package's original name.
+    let original = inf.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    match driver_packages(&original)?.as_slice() {
+        [name] => Ok(name.clone()),
+        _ => Err(io::Error::other(format!("pnputil added {} but its published name could not be told: {}", inf.display(), one_line(&output)))),
+    }
+}
+
+pub fn driver_packages(original_name: &str) -> io::Result<Vec<String>> {
+    let (ok, output) = pnputil(&["/enum-drivers".into()])?;
+    if !ok {
+        return Err(io::Error::other(format!("pnputil could not list the driver store: {}", one_line(&output))));
+    }
+    Ok(crate::install::parse_driver_packages(&output, original_name))
+}
+
+pub fn remove_devices(instance_prefix: &str) -> io::Result<Vec<String>> {
+    let (ok, output) = pnputil(&["/enum-devices".into()])?;
+    if !ok {
+        return Err(io::Error::other(format!("pnputil could not list the devices: {}", one_line(&output))));
+    }
+    let mut removed = Vec::new();
+    for id in crate::install::parse_device_ids(&output, instance_prefix) {
+        let (ok, output) = pnputil(&["/remove-device".into(), id.clone().into()])?;
+        if !ok {
+            return Err(io::Error::other(format!("pnputil could not remove the device {id}: {}", one_line(&output))));
+        }
+        removed.push(id);
+    }
+    Ok(removed)
+}
+
+pub fn delete_driver_package(published_name: &str) -> io::Result<()> {
+    let (ok, output) = pnputil(&["/delete-driver".into(), published_name.into(), "/uninstall".into(), "/force".into()])?;
+    if ok { Ok(()) } else { Err(io::Error::other(format!("pnputil could not remove the driver package {published_name}: {}", one_line(&output)))) }
+}
+
+pub fn restart_service_forced(name: &str) -> io::Result<()> {
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "a service name of letters, digits, '-' and '_'"));
+    }
+    let output = std::process::Command::new(system32(r"WindowsPowerShell\v1.0\powershell.exe"))
+        .args(["-NoProfile", "-NonInteractive", "-Command", &format!("Restart-Service -Name '{name}' -Force -ErrorAction Stop")])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(std::process::Stdio::null())
+        .output()?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("could not restart the service {name}: {}", one_line(&String::from_utf8_lossy(&output.stderr)))))
+    }
+}
+
 pub fn remove_firewall_rule(name: &str) -> io::Result<bool> {
     if !firewall_rule_exists(name)? {
         return Ok(false);
@@ -399,6 +499,39 @@ mod tests {
         set_access_list(&dir.join("inner"), &format!("D:P(A;OICI;FA;;;{})", Sid::current_user().expect("this account"))).expect("given back");
         std::fs::remove_dir(dir.join("inner")).expect("removed");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_display_drivers_directory_is_readable_by_the_service_accounts() {
+        let dir = std::env::temp_dir().join(format!("rmstsc-readable-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        create_service_readable_dir(&dir.join("inner")).expect("made");
+        let entries = access_list(&dir.join("inner")).expect("read back");
+        let administrators = Sid::from_bytes(vec![1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 0x02, 0, 0]).expect("well formed");
+        // S-1-5-19 and S-1-5-20.
+        let local_service = Sid::from_bytes(vec![1, 1, 0, 0, 0, 0, 0, 5, 19, 0, 0, 0]).expect("well formed");
+        let network_service = Sid::from_bytes(vec![1, 1, 0, 0, 0, 0, 0, 5, 20, 0, 0, 0]).expect("well formed");
+        let got: Vec<(&Sid, &PipeAccess)> = entries.iter().map(|e| (&e.sid, &e.access)).collect();
+        let read_execute = PipeAccess::Other(0x0012_00a9);
+        assert_eq!(
+            got,
+            vec![
+                (&Sid::local_system(), &PipeAccess::Full),
+                (&administrators, &PipeAccess::Full),
+                (&local_service, &read_execute),
+                (&network_service, &read_execute),
+            ]
+        );
+        set_access_list(&dir.join("inner"), &format!("D:P(A;OICI;FA;;;{})", Sid::current_user().expect("this account"))).expect("given back");
+        std::fs::remove_dir(dir.join("inner")).expect("removed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_service_name_that_is_not_one_is_not_restarted() {
+        for name in ["", "Term Service", "x'; Stop-Computer; '"] {
+            assert_eq!(restart_service_forced(name).err().map(|e| e.kind()), Some(io::ErrorKind::InvalidInput), "{name}");
+        }
     }
 
     #[test]
