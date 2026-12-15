@@ -119,11 +119,15 @@ just e2e     # end-to-end client and server tests (host architecture only)
 - The window must not register for raw keyboard input: `rmstsc-gui` calls
   `listen_device_events(DeviceEvents::Never)`. With winit's default, Windows
   does not call the system-key hook reliably while our window is in front.
-- Build output goes to the checkout's own `target` and nowhere else. Do not set
-  `CARGO_TARGET_DIR` or `--target-dir` to a folder outside the checkout (earlier sessions left
-  `C:\t6`, `C:\t7`, `C:\t8` and `C:\t8b`, 158 GB, behind), and do not make extra clones for a
-  build. Cargo never removes old output: `just sweep` deletes what was not used for three days
-  in this checkout, its worktrees and the fork clone (needs `cargo install cargo-sweep`).
+- Build output goes to the checkout's own `target`. One exception: in a worktree with a long
+  path, a C dependency's build can fail on Windows' path limit (seen in plan 6: `libopus_sys`,
+  CMake's FileTracker, `FTK1011`, building the fork in a worktree). Only then set
+  `CARGO_TARGET_DIR` to `C:/rt/<worktree name>`, say so in the report, and delete that folder
+  when the work is merged. No other folder outside the checkout, and no extra clone or worktree
+  for a build (earlier sessions left `C:\t6`, `C:\t7`, `C:\t8`, `C:\t8b` and `C:\src`,
+  166 GB). Cargo never removes old output: `just sweep` deletes what was not used for three
+  days in this checkout, its worktrees, the fork's clones and `C:/rt` (needs
+  `cargo install cargo-sweep`).
 - A test or script that presses keys system-wide (`SendInput`, `keybd_event`)
   reaches whatever window is in front. Never send Escape that way.
 - IronRDP's `RdpClient::run()` is not `Send`. The adapter runs it on its own

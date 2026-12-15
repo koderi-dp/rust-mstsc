@@ -97,6 +97,7 @@ gui *args:
 # clones. Needs `cargo install cargo-sweep`. `just sweep 0 --dry-run` shows what a full sweep
 # would free without deleting.
 ironrdp_work_clone := env("RMSTSC_IRONRDP_WORK_CLONE", "C:/source/projects/Iron-rdp")
+short_targets := env("RMSTSC_SHORT_TARGETS", "C:/rt")
 
 sweep days="3" *flags:
     #!/usr/bin/env bash
@@ -106,10 +107,20 @@ sweep days="3" *flags:
       git worktree list --porcelain | sed -n 's/^worktree //p'
       echo "{{ironrdp_clone}}"
       echo "{{ironrdp_work_clone}}"
-    } | while IFS= read -r dir; do
+      git -C "{{ironrdp_work_clone}}" worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p'
+    } | sort -u | while IFS= read -r dir; do
       [ -d "$dir/target" ] || continue
       echo "== $dir"
       cargo sweep --time {{days}} {{flags}} "$dir"
+    done
+    # Short build folders for worktrees whose own path is too long (see CLAUDE.md): whole
+    # folders, removed once nothing in them was written for `days` days.
+    for dir in "{{short_targets}}"/*/; do
+      [ -f "$dir/CACHEDIR.TAG" ] || continue
+      if [ -z "$(find "$dir" -maxdepth 2 -mtime -{{days}} -print -quit)" ]; then
+        echo "== $dir: unused for {{days}} days"
+        case " {{flags}} " in *" --dry-run "*|*" -d "*) ;; *) rm -rf -- "$dir" ;; esac
+      fi
     done
 
 # The parts a Windows-sessions install needs besides the program (plan 6): IronRDP's protocol
