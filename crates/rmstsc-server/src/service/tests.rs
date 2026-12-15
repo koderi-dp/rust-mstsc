@@ -1166,7 +1166,7 @@ fn install_refuses_the_built_in_listeners_and_their_ports() {
     machine.drivers.insert("oem9.inf".into(), "ironrdpidd.inf".into());
     refused(&mut machine, &sessions_options(), "oem9.inf");
     // A missing file is named.
-    for missing in [PathBuf::from(PROGRAM_DIR).join(install::PROVIDER_DLL), PathBuf::from(PROGRAM_DIR).join(r"driver\IronRdpIdd.cat")] {
+    for missing in [PathBuf::from(PROGRAM_DIR).join(install::PROVIDER_DLL), PathBuf::from(PROGRAM_DIR).join(install::DRIVER_DIR).join("IronRdpIdd.cat")] {
         let mut machine = FakeMachine::windows();
         machine.files.remove(&missing);
         refused(&mut machine, &sessions_options(), &missing.display().to_string());
