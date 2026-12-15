@@ -693,6 +693,38 @@ without the restart while a session still uses the driver; a failing step in the
 real install (covered by the tests against the fake only); a certificate that is refused;
 install over a leftover of the earlier scripts; `recover` with the service broken.
 
+## Plan 6: the clipboard in a Windows session made through our service (2026-12-15)
+
+The service installed on `nuck10` with its own `install` (the section above), the window client
+on the laptop logged on as `test` into a Windows session of its own. Everything scripted: a
+probe sets or reads the clipboard on the laptop and, started as `test` inside the session, in
+the session. A file's contents are read the way a paste reads them (`FileContents` through the
+clipboard's data object), not through a file path.
+
+| Direction | Text | Image (320 x 200, two colours) | File |
+|---|---|---|---|
+| Laptop to session, copied before connecting | Pass | Pass: same size, both colours | Pass: name, 34,000 bytes, same SHA-256 |
+| Session to laptop, copied during the session | Pass | Pass: same size, both colours | Pass: name, 36,000 bytes, same SHA-256 |
+
+Seen:
+
+- A copy made on the laptop while the client's window stays in front is mostly not announced:
+  text arrived twice, an image and a file never. The same steps against plan 5's server in the
+  console session behave the same (there not even the text), so this is the client's known rule
+  (as in mstsc, local copies made while the window is active are not sent; a script cannot move
+  the activation), not something of Windows sessions.
+- In the session the probe's `SetText`, `SetImage` and `SetFileDropList` often report "Requested
+  Clipboard operation did not succeed" although the copy took effect and arrived. The same with
+  plan 5's server. Likely our clipboard sharing has the clipboard open at the moment .NET checks
+  its own copy; not looked into.
+- The user agent is still started twice at each connection (3 s apart).
+
+Uninstalled afterwards; the machine the same as the snapshot in all eleven comparisons.
+
+Not checked: by hand with Explorer and a real paste, a folder or several files, a large file,
+a copy on the laptop after switching away from the client and back, the clipboard while the
+lock screen or a UAC prompt is in front (not wired yet).
+
 ## Hardware inventory
 
 For plans 2, 3, 5 and 8. Reported only; no code uses it yet.
