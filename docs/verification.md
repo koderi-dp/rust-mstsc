@@ -667,6 +667,32 @@ Not checked: a session started at a physical keyboard (from the code it carries 
 should be joined; `nuck10` has no keyboard), the monitor itself during a takeover, the console
 taking the session back by a local sign-in, another account at the console.
 
+## Plan 6: install, uninstall and recover for Windows sessions (2026-12-15)
+
+`rmstsc-server install` now puts the parts Windows sessions need on the machine itself (commit
+`888675e`); the scripts of the earlier trials are no longer needed. Tried on `nuck10`: the
+program, the pinned provider (`fe366f9a`) and the driver package copied to
+`C:\Program Files\rmstsc-server`, the driver the same build as before, signed again with a new
+certificate (`CN=rmstsc driver signing`, code signing only, RSA 3072, made on the laptop, key
+not exportable, valid until 2031-12-15; SHA-1 `4040800280EDB194DC0D97946C640E14EF40893A`).
+
+| Step | Result |
+|---|---|
+| `install --firewall --trust-driver-certificate --restart-termservice` | Exit 0. Record written first; service, two firewall rules, the provider's class, `C:\ProgramData\IronRDPDisplay`, the certificate in `Root` and `TrustedPublisher`, the driver package (accepted, published as `oem22.inf`), the listener `RMSTSC-Tcp`; TermService restarted |
+| `sc start rmstsc-server` | Running and listening on 3391 at its first start; no "cannot listen" in its log (seen twice with the scripts). 3389 still listens |
+| A logon as `test` from the laptop's window client | Windows' log: session logon succeeded, session 17; the client shows the desktop |
+| `recover` | Removes the listener key only; says TermService must be restarted |
+| `uninstall --firewall --remove-data --restart-termservice` | Exit 0. Listener "already gone"; TermService restarted; the session's display device and the driver package removed; the certificate out of both stores; the directory, the class, the rules, the service's files and the data directory removed |
+| The machine afterwards against a snapshot taken before | The same in all eleven: the `WinStations` and `TermService` registry exports, the provider's class, the driver store's list, services, firewall rules, both certificate stores' thumbprints, the two directories, the Ctrl+Alt+Del policy. `test`'s session 2 back at the console |
+
+The port problem at the first start did not show once; one run does not prove the cause (the
+listener key is now written disabled, with our values, and enabled last).
+
+Not checked: install without `--restart-termservice` followed by a restart by hand; uninstall
+without the restart while a session still uses the driver; a failing step in the middle of a
+real install (covered by the tests against the fake only); a certificate that is refused;
+install over a leftover of the earlier scripts; `recover` with the service broken.
+
 ## Hardware inventory
 
 For plans 2, 3, 5 and 8. Reported only; no code uses it yet.

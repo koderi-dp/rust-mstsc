@@ -1137,6 +1137,8 @@ See "Recommendation" for the seven main ones. Further:
 - Splitting the RDP-facing part of the service into a process with fewer rights.
 - Wiping the credentials `ironrdp-server` itself holds after CredSSP (a fork change).
 - Drives, printers and the other channels the provider can bridge.
+- A packaged installer (Inno Setup): copies the files and runs `rmstsc-server install`,
+  `uninstall` on removal. The careful parts stay in the program.
 
 ## Decisions needed before coding starts (the user)
 
