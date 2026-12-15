@@ -432,8 +432,14 @@ fn an_agent_that_exits_is_started_again_and_the_client_keeps_its_session() {
 
 #[test]
 fn the_user_agent_is_paused_while_the_secure_desktop_is_in_front() {
+    use ironrdp_cliprdr::backend::ClipboardMessage;
+    use ironrdp_cliprdr::pdu::{ClipboardFormat, ClipboardFormatId, FormatDataRequest};
     use rmstsc_platform::session::desktop::InputDesktop;
+    use rmstsc_platform::sound::LoopbackEvent;
+    use crate::SoundAccess as _;
     use crate::link::tests::{DesktopScreen, Desktops};
+    const TEXT: ClipboardFormatId = ClipboardFormatId::CF_UNICODETEXT;
+    const IMAGE: ClipboardFormatId = ClipboardFormatId::CF_DIB;
     let desktops = Desktops::new();
     let launcher = {
         let desktops = desktops.clone();
@@ -441,12 +447,33 @@ fn the_user_agent_is_paused_while_the_secure_desktop_is_in_front() {
     };
     let sessions = FakeSessions::serving(2, Some(alice()));
     let service = SessionService::new(sessions, launcher.clone());
+    service.set_session_ender(|| true);
     assert_eq!(service.desktop_in_front(), None, "no agent yet: nothing known");
     assert!(!service.user_agent_paused());
 
     service.accepted(&alice().sid);
     wait_until("the agent reports the user's desktop", Duration::from_secs(2), || service.desktop_in_front() == Some(InputDesktop::User));
     assert!(!service.user_agent_paused());
+
+    // The client's connection: alice's user agent shares her clipboard and her sound.
+    let clipboard = &launcher.user_clipboard;
+    let client = ClientEnd::default();
+    let (_share, mut backend) = client_share(&service, &client);
+    wait_until("alice's user agent shares her clipboard", Duration::from_secs(5), || clipboard.told(0, &Clip::Ready));
+    clipboard.send(0, ClipboardMessage::SendInitiateCopy(vec![ClipboardFormat::new(TEXT)]));
+    wait_until("alice's offer reaches the client", Duration::from_secs(5), || client.has(&ToClient::Offer(vec![TEXT.0])));
+    let mut sound = service.user_agent().sound().open().unwrap();
+    let audio_within = |sound: &mut Box<dyn crate::SoundSource>, within: Duration| {
+        let end = Instant::now() + within;
+        let mut packets = 0;
+        while Instant::now() < end {
+            if let Ok(LoopbackEvent::Audio(_)) = sound.next(Duration::from_millis(20)) {
+                packets += 1;
+            }
+        }
+        packets
+    };
+    assert!(audio_within(&mut sound, Duration::from_millis(200)) > 0, "her sound passes");
 
     // The capture, as the client's session drives it, notices the lock screen.
     let screen = service.screen();
@@ -457,25 +484,87 @@ fn the_user_agent_is_paused_while_the_secure_desktop_is_in_front() {
     wait_until("paused while the secure desktop is in front", Duration::from_secs(2), || service.user_agent_paused());
     assert_eq!(service.desktop_in_front(), Some(InputDesktop::Secure));
 
+    // Paused: the client loses alice's offer, gets no sound, and no clipboard either way.
+    wait_until("alice's offer is withdrawn", Duration::from_secs(2), || client.has(&ToClient::Offer(Vec::new())));
+    assert_eq!(audio_within(&mut sound, Duration::from_millis(300)), 0, "no sound while paused");
+    let seen = client.got().len();
+    clipboard.send(0, ClipboardMessage::SendInitiateCopy(vec![ClipboardFormat::new(IMAGE)]));
+    std::thread::sleep(Duration::from_millis(200)); // alice's copy crosses her agent's link first
+    backend.on_remote_copy(&[ClipboardFormat::new(TEXT)]);
+    backend.on_format_data_request(FormatDataRequest { format: TEXT });
+    assert_eq!(client.got()[seen..].to_vec(), vec![ToClient::Data(None)], "the client's paste fails at once");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(client.got()[seen..].to_vec(), vec![ToClient::Data(None)], "alice's new offer is held back");
+    assert!(!clipboard.told(0, &Clip::RemoteCopy(vec![TEXT.0])), "the client's offer does not reach alice");
+    assert!(!clipboard.told(0, &Clip::DataRequest(TEXT.0)), "the client's paste does not reach alice");
+
     // A screen saver's desktop is not the secure one.
     desktops.switch_to(InputDesktop::Other("Screen-saver".into()));
     let _ = source.next_event(Duration::from_millis(50));
     wait_until("not paused for a screen saver", Duration::from_secs(2), || service.desktop_in_front() == Some(InputDesktop::Other("Screen-saver".into())));
     assert!(!service.user_agent_paused());
+    // The pause ended: the newest copy (the client's) reaches alice.
+    wait_until("the client's offer reaches alice", Duration::from_secs(2), || clipboard.told(0, &Clip::RemoteCopy(vec![TEXT.0])));
+    assert!(audio_within(&mut sound, Duration::from_millis(300)) > 0, "her sound passes again");
 
     desktops.switch_to(InputDesktop::Secure);
     let _ = source.next_event(Duration::from_millis(50));
     wait_until("paused again", Duration::from_secs(2), || service.user_agent_paused());
+    // Alice copies on the lock screen's other side (held back); her desktop comes back: her
+    // offer is announced again.
+    clipboard.send(0, ClipboardMessage::SendInitiateCopy(vec![ClipboardFormat::new(IMAGE)]));
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!client.has(&ToClient::Offer(vec![IMAGE.0])), "held back while paused");
     desktops.switch_to(InputDesktop::User);
     let _ = source.next_event(Duration::from_millis(50));
     wait_until("resumed on the user's desktop", Duration::from_secs(2), || !service.user_agent_paused());
     assert_eq!(service.desktop_in_front(), Some(InputDesktop::User));
+    wait_until("alice's offer is announced again", Duration::from_secs(2), || client.has(&ToClient::Offer(vec![IMAGE.0])));
+    assert!(audio_within(&mut sound, Duration::from_millis(300)) > 0, "her sound passes again");
 
     // The agent ends: nothing is known until a new one reports.
+    drop(sound);
     drop(source);
     service.stop(AGENT_GRACE);
     assert_eq!(service.desktop_in_front(), None);
     assert!(!service.user_agent_paused());
+}
+
+#[test]
+fn without_a_desktop_report_nothing_is_paused() {
+    use ironrdp_cliprdr::backend::ClipboardMessage;
+    use ironrdp_cliprdr::pdu::{ClipboardFormat, ClipboardFormatId};
+    use rmstsc_platform::sound::LoopbackEvent;
+    use crate::SoundAccess as _;
+    const TEXT: ClipboardFormatId = ClipboardFormatId::CF_UNICODETEXT;
+    // Agents that do not follow the input desktop (plan 5's, and the development switch's).
+    let sessions = FakeSessions::serving(2, Some(alice()));
+    let launcher = FakeLauncher::new();
+    let service = SessionService::new(sessions, launcher.clone());
+    service.set_session_ender(|| true);
+    service.accepted(&alice().sid);
+    let clipboard = &launcher.user_clipboard;
+    let client = ClientEnd::default();
+    let (_share, mut backend) = client_share(&service, &client);
+    let screen = service.screen();
+    let mut source = screen.open().unwrap();
+    let _ = source.next_event(Duration::from_millis(50));
+    wait_until("both agents are linked", Duration::from_secs(5), || service.agent_linked() && clipboard.told(0, &Clip::Ready));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(service.desktop_in_front(), None, "no report");
+    assert!(!service.user_agent_paused());
+    clipboard.send(0, ClipboardMessage::SendInitiateCopy(vec![ClipboardFormat::new(TEXT)]));
+    wait_until("alice's offer reaches the client", Duration::from_secs(5), || client.has(&ToClient::Offer(vec![TEXT.0])));
+    backend.on_remote_copy(&[ClipboardFormat::new(TEXT)]);
+    wait_until("the client's offer reaches alice", Duration::from_secs(5), || clipboard.told(0, &Clip::RemoteCopy(vec![TEXT.0])));
+    let mut sound = service.user_agent().sound().open().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !matches!(sound.next(Duration::from_millis(20)), Ok(LoopbackEvent::Audio(_))) {
+        assert!(Instant::now() < deadline, "her sound passes");
+    }
+    drop(sound);
+    drop(source);
+    service.stop(AGENT_GRACE);
 }
 
 #[test]

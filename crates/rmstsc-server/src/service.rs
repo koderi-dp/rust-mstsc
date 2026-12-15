@@ -39,8 +39,11 @@
 //! - A stop request releases held keys, ends the agents (a goodbye on the link, then, after a
 //!   grace period, by force) and the server, within the time the service manager allows.
 //! - The screen agent follows the desktop that takes the input (the lock screen, UAC, Ctrl+Alt+Del's
-//!   screen are on the secure desktop) and reports it; [`SessionService::user_agent_paused`] says
-//!   whether the secure desktop is in front, for the user agent's clipboard and sound (task 8).
+//!   screen are on the secure desktop) and reports it. While it reports the secure desktop, the
+//!   user agent's clipboard and sound are paused ([`SessionService::user_agent_paused`]; what
+//!   that means: `link::user_service`). The pause follows the reports only: it lasts until an
+//!   agent reports another desktop, and an agent that does not follow the input desktop (the
+//!   development switch's) never pauses anything.
 //! - Ctrl+Alt+Del or Ctrl+Alt+End from the client asks Windows for the secure attention sequence
 //!   from the service itself, if the machine's policy allows services (see `crate::attention`).
 //! - The clipboard and the sound go through a **user agent** (plan 6 task 8), started through the
@@ -637,6 +640,10 @@ impl SessionService {
         let agent = Agent::unlinked(AgentsConnector(agents.clone()));
         let input: SharedInput = Arc::new(Mutex::new(agent.input()));
         let user_agent = UserAgentLink::new();
+        {
+            let user_agent = user_agent.clone();
+            agent.on_desktop(move |desktop| user_agent.set_paused(*desktop == InputDesktop::Secure));
+        }
         let user_agents = UserAgents::new(agents.launcher.clone(), user_agent.clone());
         Arc::new(Self {
             sessions,
@@ -689,11 +696,11 @@ impl SessionService {
         self.agent.desktop_in_front()
     }
 
-    /// Whether the user agent's clipboard and sound are to be paused: while the secure desktop
-    /// (the logon or lock screen, a UAC prompt, Ctrl+Alt+Del's screen) takes the input. The user
-    /// agent (task 8) does not follow this state yet: its clipboard and sound go on meanwhile.
+    /// Whether the user agent's clipboard and sound are paused: since a screen agent reported
+    /// the secure desktop (the logon or lock screen, a UAC prompt, Ctrl+Alt+Del's screen), until
+    /// one reports another desktop.
     pub fn user_agent_paused(&self) -> bool {
-        self.desktop_in_front() == Some(InputDesktop::Secure)
+        self.user_agent.is_paused()
     }
 
     /// Ctrl+Alt+Del and Ctrl+Alt+End from the client ask `sequence` for the secure attention

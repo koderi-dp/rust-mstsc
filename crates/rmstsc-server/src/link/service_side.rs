@@ -71,7 +71,12 @@ struct Shared {
     /// The desktop that takes the input, as the agent last reported it; `None` until it does (an
     /// agent that does not follow the input desktop never does).
     desktop: Mutex<Option<InputDesktop>>,
+    /// Told of each change of the desktop that takes the input, on the reader thread.
+    on_desktop: Option<DesktopHook>,
 }
+
+/// Told of each change of the desktop that takes the input, as an agent reports it.
+pub(crate) type DesktopHook = Arc<dyn Fn(&InputDesktop) + Send + Sync>;
 
 impl Shared {
     /// The link is broken: every waiting request ends at once.
@@ -108,9 +113,15 @@ impl AgentLink {
     /// As [`AgentLink::connect`]; the clipboard and sound messages the agent sends go to
     /// `notices` (without it they end the link, as messages that do not belong).
     pub(crate) fn connect_with(streams: Streams, timeout: Duration, version: u16, notices: Option<Notices>) -> Result<Arc<Self>, LinkError> {
+        Self::connect_hooked(streams, timeout, version, notices, None)
+    }
+
+    /// As [`AgentLink::connect_with`]; each change of the desktop the agent reports goes to
+    /// `on_desktop` as well.
+    fn connect_hooked(streams: Streams, timeout: Duration, version: u16, notices: Option<Notices>, on_desktop: Option<DesktopHook>) -> Result<Arc<Self>, LinkError> {
         let mut notices = notices;
         let Streams { mut reader, mut writer } = streams;
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared { on_desktop, ..Shared::default() });
         let (outgoing, queue) = mpsc::sync_channel::<Vec<u8>>(QUEUE);
         outgoing.try_send(protocol::encode(&Message::Hello { version })).map_err(|_| LinkError::Lost)?;
         let thread_error = |e: io::Error| LinkError::Io(e);
@@ -155,10 +166,17 @@ impl AgentLink {
                                 }
                             }
                             Ok(Message::Desktop(desktop)) => {
-                                let mut known = lock(&shared.desktop);
-                                if known.as_ref() != Some(&desktop) {
-                                    info!(?desktop, "the agent reports the desktop that takes the input");
-                                    *known = Some(desktop);
+                                let changed = {
+                                    let mut known = lock(&shared.desktop);
+                                    let changed = known.as_ref() != Some(&desktop);
+                                    if changed {
+                                        info!(?desktop, "the agent reports the desktop that takes the input");
+                                        *known = Some(desktop.clone());
+                                    }
+                                    changed
+                                };
+                                if changed && let Some(hook) = &shared.on_desktop {
+                                    hook(&desktop);
                                 }
                             }
                             Ok(message @ (Message::ClipToService { .. } | Message::Sound { .. })) => {
@@ -299,6 +317,8 @@ struct AgentSlot {
     state: Mutex<SlotState>,
     /// The display as the agent last described it.
     output: Mutex<Result<OutputInfo, CaptureError>>,
+    /// Given to each link made after it is set ([`Agent::on_desktop`]).
+    on_desktop: Mutex<Option<DesktopHook>>,
 }
 
 struct SlotState {
@@ -336,7 +356,12 @@ impl AgentSlot {
             state.last_attempt = Some(now);
         }
         // Not under the lock: input asks for the current link meanwhile and must not wait.
-        let link = self.connector.connect().map_err(LinkError::Io).and_then(|streams| AgentLink::connect(streams, self.timeout, protocol::VERSION));
+        let on_desktop = lock(&self.on_desktop).clone();
+        let link = self
+            .connector
+            .connect()
+            .map_err(LinkError::Io)
+            .and_then(|streams| AgentLink::connect_hooked(streams, self.timeout, protocol::VERSION, None, on_desktop));
         let link = match link {
             Ok(link) => link,
             Err(error) => {
@@ -386,6 +411,7 @@ impl Agent {
             timeout,
             state: Mutex::new(SlotState { link: Some(link), generation: 1, last_attempt: None }),
             output: Mutex::new(output),
+            on_desktop: Mutex::new(None),
         };
         Ok(Self { slot: Arc::new(slot) })
     }
@@ -398,6 +424,7 @@ impl Agent {
             timeout: REQUEST_TIMEOUT,
             state: Mutex::new(SlotState { link: None, generation: 0, last_attempt: None }),
             output: Mutex::new(Err(CaptureError::Lost)),
+            on_desktop: Mutex::new(None),
         };
         Self { slot: Arc::new(slot) }
     }
@@ -442,6 +469,12 @@ impl Agent {
     /// Whether the current link works.
     pub fn is_linked(&self) -> bool {
         self.slot.alive().is_some()
+    }
+
+    /// `hook` is told of each change of the desktop that takes the input, as the agents linked
+    /// from now on report it (on the link's reader thread; it must not wait).
+    pub fn on_desktop(&self, hook: impl Fn(&InputDesktop) + Send + Sync + 'static) {
+        *lock(&self.slot.on_desktop) = Some(Arc::new(hook));
     }
 
     /// The desktop that takes the input in the agent's session, as the current agent last

@@ -1420,3 +1420,185 @@ fn a_user_agent_of_another_version_is_refused() {
     assert!(!link.is_linked());
     assert!(matches!(served.join().unwrap(), Err(LinkError::Version { .. } | LinkError::Closed)));
 }
+
+// ---- The pause while the secure desktop is in front (plan 6 task 7) --------------------------------
+
+/// A share of `link`'s clipboard for one client connection, its channel brought up.
+fn paused_test_share(link: &UserAgentLink, client: &ClientEnd) -> (Box<dyn ClipboardShare>, Box<dyn CliprdrBackend>) {
+    let share = link.clipboard().share(Box::new(client.clone())).unwrap();
+    let mut backend = share.backend();
+    backend.on_process_negotiated_capabilities(CLIPBOARD_CAPABILITIES);
+    backend.on_ready();
+    (share, backend)
+}
+
+#[test]
+fn a_clients_data_request_during_a_pause_fails_at_once_and_requests_in_flight_fail() {
+    let link = UserAgentLink::new();
+    let (clipboard, sound) = (FakeUserClipboard::default(), FakeUserSound::default());
+    let (_served, _cut) = linked_user_agent(&link, &clipboard, &sound, user_sid(1));
+    let client = ClientEnd::default();
+    let (_share, mut backend) = paused_test_share(&link, &client);
+    wait_until("the agent's share is ready", WAIT, || clipboard.told(0, &Clip::Ready));
+
+    // The client offers an image, then the user copies text: the user's offer reaches the client.
+    // The client asks for the text and the user pastes the client's image: neither is answered.
+    backend.on_remote_copy(&[ClipboardFormat::new(IMAGE)]);
+    wait_until("the client's offer reaches the user", WAIT, || clipboard.told(0, &Clip::RemoteCopy(vec![IMAGE.0])));
+    clipboard.send(0, ClipboardMessage::SendInitiateCopy(vec![ClipboardFormat::new(TEXT)]));
+    wait_until("the user's offer reaches the client", WAIT, || client.has(&ToClient::Offer(vec![TEXT.0])));
+    backend.on_format_data_request(FormatDataRequest { format: TEXT });
+    backend.on_file_contents_request(file_request(3, 0, FileContentsFlags::RANGE, 4));
+    clipboard.send(0, ClipboardMessage::SendInitiatePaste(IMAGE));
+    wait_until("the requests cross", WAIT, || {
+        clipboard.told(0, &Clip::DataRequest(TEXT.0)) && clipboard.told(0, &Clip::FileRequest { stream: 3, index: 0 }) && client.has(&ToClient::Paste(IMAGE.0))
+    });
+
+    // The secure desktop comes: the client loses the offer, its requests in flight fail, and the
+    // user's paste in flight fails on the agent.
+    let seen = client.got().len();
+    assert!(!link.is_paused());
+    link.set_paused(true);
+    assert!(link.is_paused());
+    let after: Vec<ToClient> = client.got()[seen..].to_vec();
+    assert!(after.contains(&ToClient::Offer(Vec::new())), "the user's offer is withdrawn: {after:?}");
+    assert!(after.contains(&ToClient::Data(None)), "the client's paste in flight fails: {after:?}");
+    assert!(after.contains(&ToClient::FileResponse { stream: 3, data: None }), "the file transfer in flight fails: {after:?}");
+    wait_until("the user's paste in flight fails", WAIT, || clipboard.told(0, &Clip::DataResponse(None)));
+
+    // A request of the client during the pause is answered with a failure at once, and reaches
+    // nobody.
+    let seen = client.got().len();
+    backend.on_format_data_request(FormatDataRequest { format: TEXT });
+    backend.on_file_contents_request(file_request(7, 0, FileContentsFlags::RANGE, 4));
+    assert_eq!(client.got()[seen..].to_vec(), vec![ToClient::Data(None), ToClient::FileResponse { stream: 7, data: None }], "failed at once");
+    // The client's late answer to the failed paste does not reach the user.
+    backend.on_format_data_response(FormatDataResponse::new_data(b"late image".to_vec()));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!clipboard.told(0, &Clip::FileRequest { stream: 7, index: 0 }), "nothing of the pause's requests reaches the user");
+    assert!(!clipboard.told(0, &Clip::DataResponse(Some(b"late image".to_vec()))), "the late answer is dropped");
+    assert_eq!(clipboard.calls(0).iter().filter(|c| **c == Clip::DataRequest(TEXT.0)).count(), 1, "one request reached the user");
+
+    // The user's desktop is back: the offer is the client's again.
+    let seen = client.got().len();
+    link.set_paused(false);
+    assert!(!link.is_paused());
+    wait_until("the user's offer is announced again", WAIT, || client.got()[seen..].contains(&ToClient::Offer(vec![TEXT.0])));
+
+    // The user's clipboard answers the requests failed at the pause, late: dropped. A new request
+    // gets the new answer, not a late one.
+    clipboard.send(0, ClipboardMessage::SendFormatData(FormatDataResponse::new_data(b"old".to_vec())));
+    clipboard.send(0, ClipboardMessage::SendFileContentsResponse(FileContentsResponse::new_data_response(3, b"old!".to_vec())));
+    backend.on_format_data_request(FormatDataRequest { format: TEXT });
+    wait_until("the new request reaches the user", WAIT, || clipboard.calls(0).iter().filter(|c| **c == Clip::DataRequest(TEXT.0)).count() == 2);
+    clipboard.send(0, ClipboardMessage::SendFormatData(FormatDataResponse::new_data(b"new".to_vec())));
+    wait_until("the new answer reaches the client", WAIT, || client.has(&ToClient::Data(Some(b"new".to_vec()))));
+    assert!(!client.has(&ToClient::Data(Some(b"old".to_vec()))), "the answer to a failed request is dropped");
+    assert!(!client.has(&ToClient::FileResponse { stream: 3, data: Some(b"old!".to_vec()) }), "the late file contents are dropped");
+    link.detach();
+}
+
+#[test]
+fn a_pause_that_ends_after_another_users_agent_does_not_replay_the_first_users_offer() {
+    let link = UserAgentLink::new();
+    let sound = FakeUserSound::default();
+    let (first, second) = (FakeUserClipboard::default(), FakeUserClipboard::default());
+    let (_served, _cut) = linked_user_agent(&link, &first, &sound, user_sid(1));
+    let client = ClientEnd::default();
+    let (_share, mut backend) = paused_test_share(&link, &client);
+    wait_until("the first user's share is ready", WAIT, || first.told(0, &Clip::Ready));
+    first.send(0, ClipboardMessage::SendInitiateCopy(vec![ClipboardFormat::new(TEXT)]));
+    wait_until("the first user's offer reaches the client", WAIT, || client.has(&ToClient::Offer(vec![TEXT.0])));
+
+    // The lock screen: the first user copies again (held back), the client offers something.
+    link.set_paused(true);
+    first.send(0, ClipboardMessage::SendInitiateCopy(vec![ClipboardFormat::new(IMAGE)]));
+    backend.on_remote_copy(&[ClipboardFormat::new(FILE_LIST)]);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!client.has(&ToClient::Offer(vec![IMAGE.0])), "an offer during the pause is held back");
+    assert!(!first.told(0, &Clip::RemoteCopy(vec![FILE_LIST.0])), "the client's offer during the pause is held back");
+
+    // Another user logs on while the secure desktop is in front.
+    link.detach();
+    let (_served2, _cut2) = linked_user_agent(&link, &second, &sound, user_sid(2));
+    wait_until("the second user's share is ready", WAIT, || second.told(0, &Clip::Ready));
+    let seen = client.got().len();
+    link.set_paused(false);
+    std::thread::sleep(Duration::from_millis(300));
+    let after: Vec<ToClient> = client.got()[seen..].to_vec();
+    assert!(after.is_empty(), "nothing of the first user's is offered again: {after:?}");
+    assert_eq!(second.calls(0), vec![Clip::Capabilities(CLIPBOARD_CAPABILITIES.bits()), Clip::Ready], "the client's offer to the first user does not reach the second");
+
+    // The second user's clipboard works.
+    second.send(0, ClipboardMessage::SendInitiateCopy(vec![ClipboardFormat::new(IMAGE)]));
+    wait_until("the second user's offer reaches the client", WAIT, || client.got()[seen..].contains(&ToClient::Offer(vec![IMAGE.0])));
+    link.detach();
+}
+
+#[test]
+fn a_held_offer_is_announced_when_the_pause_ends_and_the_newest_copy_wins() {
+    let link = UserAgentLink::new();
+    let (clipboard, sound) = (FakeUserClipboard::default(), FakeUserSound::default());
+    let (_served, _cut) = linked_user_agent(&link, &clipboard, &sound, user_sid(1));
+    let client = ClientEnd::default();
+    let (_share, mut backend) = paused_test_share(&link, &client);
+    wait_until("the agent's share is ready", WAIT, || clipboard.told(0, &Clip::Ready));
+
+    // During a pause the session copies: its offer reaches the client only at the end.
+    link.set_paused(true);
+    clipboard.send(0, ClipboardMessage::SendInitiateCopy(vec![ClipboardFormat::new(IMAGE)]));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!client.has(&ToClient::Offer(vec![IMAGE.0])));
+    link.set_paused(false);
+    wait_until("the held offer reaches the client", WAIT, || client.has(&ToClient::Offer(vec![IMAGE.0])));
+
+    // During the next pause the client copies after the session: the client's offer reaches the
+    // session at the end, and the session's older one is not offered to the client again.
+    link.set_paused(true);
+    clipboard.send(0, ClipboardMessage::SendInitiateCopy(vec![ClipboardFormat::new(TEXT)]));
+    std::thread::sleep(Duration::from_millis(200));
+    backend.on_remote_copy(&[ClipboardFormat::new(FILE_LIST)]);
+    let seen = client.got().len();
+    link.set_paused(false);
+    wait_until("the client's offer reaches the session", WAIT, || clipboard.told(0, &Clip::RemoteCopy(vec![FILE_LIST.0])));
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(client.got()[seen..].is_empty(), "the session's older offer is not announced: {:?}", client.got());
+
+    // The client's copy is the newest: a pause does not tell the client the clipboard is empty,
+    // which would wipe its own copy.
+    link.set_paused(true);
+    assert!(client.got()[seen..].is_empty(), "the client's own copy is left alone: {:?}", client.got());
+    link.set_paused(false);
+    link.detach();
+}
+
+#[test]
+fn no_sound_passes_while_paused_and_it_resumes_by_itself() {
+    let link = UserAgentLink::new();
+    let (clipboard, sound) = (FakeUserClipboard::default(), FakeUserSound::default());
+    let (_served, _cut) = linked_user_agent(&link, &clipboard, &sound, user_sid(1));
+    let mut source = link.sound().open().unwrap();
+    let audio_within = |source: &mut Box<dyn SoundSource>, within: Duration| {
+        let end = Instant::now() + within;
+        let mut packets = 0;
+        while Instant::now() < end {
+            if let Ok(LoopbackEvent::Audio(_)) = source.next(Duration::from_millis(20)) {
+                packets += 1;
+            }
+        }
+        packets
+    };
+    assert!(audio_within(&mut source, Duration::from_millis(200)) > 0, "the user's sound passes");
+    link.set_paused(true);
+    assert_eq!(audio_within(&mut source, Duration::from_millis(300)), 0, "nothing passes while paused");
+    link.set_paused(false);
+    let first = loop {
+        if let Ok(LoopbackEvent::Audio(packet)) = source.next(Duration::from_millis(100)) {
+            break packet;
+        }
+    };
+    assert!(first.discontinuity, "the first packet after the pause starts afresh");
+    assert!(audio_within(&mut source, Duration::from_millis(200)) > 0, "the sound passes again");
+    drop(source);
+    link.detach();
+}
