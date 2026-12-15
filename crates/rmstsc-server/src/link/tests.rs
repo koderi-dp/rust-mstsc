@@ -1080,6 +1080,8 @@ pub(crate) struct FakeUserClipboardState {
     to_client: Vec<Box<dyn ClipboardMessageProxy>>,
     calls: Vec<(usize, Clip)>,
     stopped: usize,
+    /// How long starting a share takes (a clipboard whose thread is slow to come up).
+    share_delay: Duration,
 }
 
 impl FakeUserClipboard {
@@ -1104,10 +1106,17 @@ impl FakeUserClipboard {
     pub(crate) fn send(&self, n: usize, message: ClipboardMessage) {
         self.0.lock().unwrap().to_client[n].send_clipboard_message(message);
     }
+
+    /// Starting a share takes `delay` from now on.
+    pub(crate) fn slow_to_share(&self, delay: Duration) {
+        self.0.lock().unwrap().share_delay = delay;
+    }
 }
 
 impl ClipboardAccess for FakeUserClipboard {
     fn share(&self, to_client: Box<dyn ClipboardMessageProxy>) -> anyhow::Result<Box<dyn ClipboardShare>> {
+        let delay = self.0.lock().unwrap().share_delay;
+        std::thread::sleep(delay);
         let mut state = self.0.lock().unwrap();
         state.to_client.push(to_client);
         Ok(Box::new(FakeUserShare { n: state.to_client.len() - 1, clipboard: self.clone() }))
@@ -1235,12 +1244,13 @@ impl ClipboardMessageProxy for ClientEnd {
 }
 
 /// The user's sound as the agent's fake: each open plays a packet of `level` every 10 ms, until
-/// the test makes it fail.
+/// the test makes it fail. An open takes `open_delay` (a device that is only just appearing).
 #[derive(Clone, Default)]
 pub(crate) struct FakeUserSound {
     pub(crate) opened: Arc<AtomicU64>,
     pub(crate) live: Arc<AtomicU64>,
     pub(crate) refuse: Arc<AtomicBool>,
+    pub(crate) open_delay: Arc<Mutex<Duration>>,
 }
 
 pub(crate) fn sound_format() -> LoopbackFormat {
@@ -1282,6 +1292,8 @@ impl SoundSource for FakeUserSoundSource {
 impl SoundAccess for FakeUserSound {
     fn open(&self) -> Result<Box<dyn SoundSource>, SoundError> {
         self.opened.fetch_add(1, Ordering::SeqCst);
+        let delay = *self.open_delay.lock().unwrap();
+        std::thread::sleep(delay);
         if self.refuse.load(Ordering::SeqCst) {
             return Err(SoundError::NoDevice);
         }
@@ -1599,6 +1611,126 @@ fn no_sound_passes_while_paused_and_it_resumes_by_itself() {
     };
     assert!(first.discontinuity, "the first packet after the pause starts afresh");
     assert!(audio_within(&mut source, Duration::from_millis(200)) > 0, "the sound passes again");
+    drop(source);
+    link.detach();
+}
+
+// ---- A slow start of the sound or the clipboard (a logon into a new session) -----------------------
+
+/// Opens `link`'s sound as the server's sound thread does: on a failure it tries again a second
+/// later. Every failure must leave the link up. The errors seen on the way, and the source.
+fn open_sound_retrying(link: &UserAgentLink, within: Duration) -> (Vec<SoundError>, Box<dyn SoundSource>) {
+    let started = Instant::now();
+    let mut seen = Vec::new();
+    loop {
+        let asked = Instant::now();
+        let opened = link.sound().open();
+        assert!(asked.elapsed() < REQUEST_TIMEOUT, "the agent answers within the link's limit: {:?}", asked.elapsed());
+        assert!(link.is_linked(), "the link stays up while the sound opens (after {seen:?})");
+        match opened {
+            Ok(source) => return (seen, source),
+            Err(error) => seen.push(error),
+        }
+        assert!(started.elapsed() < within, "the sound did not open within {within:?}: {seen:?}");
+        std::thread::sleep(crate::sound::RETRY_INTERVAL);
+    }
+}
+
+/// Whether `source` gives sound within `within`.
+fn plays(source: &mut Box<dyn SoundSource>, within: Duration) -> bool {
+    let end = Instant::now() + within;
+    while Instant::now() < end {
+        if let Ok(LoopbackEvent::Audio(_)) = source.next(Duration::from_millis(20)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Right after a logon the session's sound device is only just appearing: opening the capture
+/// takes longer than the link's limit for an answer. The agent still answers in time ("not yet"),
+/// the link stays up, the requests made meanwhile start no second open, and the capture that
+/// opened is the one used.
+#[test]
+fn a_sound_device_that_opens_slowly_does_not_make_the_user_agents_link_look_dead() {
+    let link = UserAgentLink::new();
+    let (clipboard, sound) = (FakeUserClipboard::default(), FakeUserSound::default());
+    let slow = REQUEST_TIMEOUT + Duration::from_secs(1);
+    *sound.open_delay.lock().unwrap() = slow;
+    let (served, _cut) = linked_user_agent(&link, &clipboard, &sound, user_sid(1));
+
+    let (seen, mut source) = open_sound_retrying(&link, slow + WAIT);
+    assert!(!seen.is_empty() && seen.iter().all(|e| *e == SoundError::NotReady), "answered \"not yet\" meanwhile: {seen:?}");
+    assert_eq!(sound.opened.load(Ordering::SeqCst), 1, "the requests made while it opened started no second open");
+    assert!(plays(&mut source, WAIT), "the capture that opened plays");
+    assert_eq!(sound.live.load(Ordering::SeqCst), 1);
+
+    // The clipboard works through the same agent.
+    let client = ClientEnd::default();
+    let (_share, _backend) = paused_test_share(&link, &client);
+    wait_until("the agent's share is ready", WAIT, || clipboard.told(0, &Clip::Ready));
+    drop(source);
+    assert!(link.detach());
+    assert!(matches!(served.join().unwrap(), Ok(())), "the agent's loop ended with the goodbye");
+    wait_until("the capture ends with the link", WAIT, || sound.live.load(Ordering::SeqCst) == 0);
+}
+
+/// A slow open that then fails: the failure reaches the request waiting for it, nothing is
+/// remembered (the next request opens again), and once the device works the sound opens.
+#[test]
+fn a_slow_open_that_fails_is_tried_again_by_the_next_request() {
+    let link = UserAgentLink::new();
+    let (clipboard, sound) = (FakeUserClipboard::default(), FakeUserSound::default());
+    *sound.open_delay.lock().unwrap() = REQUEST_TIMEOUT + Duration::from_secs(1);
+    sound.refuse.store(true, Ordering::SeqCst);
+    let (_served, _cut) = linked_user_agent(&link, &clipboard, &sound, user_sid(1));
+
+    let started = Instant::now();
+    loop {
+        let error = link.sound().open().err().expect("the device refuses");
+        assert!(link.is_linked(), "the link stays up");
+        if error == SoundError::NoDevice {
+            break;
+        }
+        assert_eq!(error, SoundError::NotReady);
+        assert_eq!(sound.opened.load(Ordering::SeqCst), 1, "one open while it is slow");
+        // Only the open in flight is slow.
+        *sound.open_delay.lock().unwrap() = Duration::ZERO;
+        assert!(started.elapsed() < REQUEST_TIMEOUT * 4, "the open's failure arrives");
+        std::thread::sleep(crate::sound::RETRY_INTERVAL);
+    }
+    // The failure reached a request waiting for it, or (if it came between two requests) the
+    // next request opened again and failed at once.
+    let opened = sound.opened.load(Ordering::SeqCst);
+    assert!(opened == 1 || opened == 2, "{opened}");
+    assert_eq!(link.sound().open().err(), Some(SoundError::NoDevice), "a failure is not remembered: opened again");
+    assert_eq!(sound.opened.load(Ordering::SeqCst), opened + 1);
+    sound.refuse.store(false, Ordering::SeqCst);
+    let mut source = link.sound().open().unwrap();
+    assert!(plays(&mut source, WAIT));
+    drop(source);
+    link.detach();
+}
+
+/// A clipboard that is slow to start a share (its thread comes up slowly in a new session) holds
+/// up neither the sound nor the link; the share's calls reach it in order once it is there.
+#[test]
+fn a_clipboard_that_is_slow_to_share_does_not_hold_up_the_user_agent() {
+    let link = UserAgentLink::new();
+    let (clipboard, sound) = (FakeUserClipboard::default(), FakeUserSound::default());
+    clipboard.slow_to_share(REQUEST_TIMEOUT + Duration::from_secs(1));
+    let (_served, _cut) = linked_user_agent(&link, &clipboard, &sound, user_sid(1));
+    let client = ClientEnd::default();
+    let (_share, _backend) = paused_test_share(&link, &client);
+    std::thread::sleep(Duration::from_millis(100));
+
+    let (seen, mut source) = open_sound_retrying(&link, WAIT);
+    assert!(seen.is_empty(), "the sound opens at once: {seen:?}");
+    assert!(plays(&mut source, WAIT));
+    wait_until("the share starts and is told the channel's state in order", REQUEST_TIMEOUT + WAIT, || {
+        clipboard.calls(0) == [Clip::Capabilities(CLIPBOARD_CAPABILITIES.bits()), Clip::Ready]
+    });
+    assert!(link.is_linked());
     drop(source);
     link.detach();
 }

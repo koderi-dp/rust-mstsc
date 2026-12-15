@@ -40,6 +40,7 @@ use crate::gfx::{EventSlot, H264Stream, SendError};
 use crate::h264::{EncodeError, EncoderPreference, ScreenEncoder};
 use crate::input::{PointerEcho, SharedInput};
 use crate::liveness::{Connections, KillSwitch};
+use crate::outage::{Outage, Report, seconds};
 use crate::pointer::PointerTracker;
 use crate::stats::ServerStats;
 
@@ -497,24 +498,28 @@ pub(crate) fn capture_loop(
     let ask_awake_again = _awake.is_none();
     let mut wake = WakePlan::default();
     wake_if_due(access, &mut wake, false);
-    let mut last_error = None;
     // The screen may be unavailable when the session starts (the display asleep until the wake
-    // takes effect, the lock screen): the session stays up and this keeps trying.
+    // takes effect, the lock screen, a logon's first seconds): the session stays up and this
+    // keeps trying. Logged when that starts and ends, and every half minute while it lasts.
+    let mut outage = Outage::default();
     let mut capture = loop {
         if tx.is_closed() {
             return;
         }
         match access.open() {
-            Ok(capture) => break capture,
+            Ok(capture) => {
+                if let Some(lasted) = outage.ended(Instant::now()) {
+                    info!(lasted_s = seconds(lasted), "the screen can be captured now");
+                }
+                break capture;
+            }
             Err(error) => {
-                if last_error.as_ref() != Some(&error) {
-                    if error == CaptureError::Lost {
-                        // No agent yet: the service waits for the session.
-                        info!("waiting for the session's agent to capture the screen");
-                    } else {
-                        warn!(%error, "cannot capture the screen yet; trying again every second");
-                    }
-                    last_error = Some(error);
+                match outage.failed(Instant::now()) {
+                    // No agent yet: the service waits for the session.
+                    Some(Report::Started) if error == CaptureError::Lost => info!("waiting for the session's agent to capture the screen"),
+                    Some(Report::Started) => warn!(%error, "cannot capture the screen yet; trying again every second"),
+                    Some(Report::Still(lasted)) => warn!(%error, lasted_s = seconds(lasted), "the screen still cannot be captured; trying again every second"),
+                    None => debug!(%error, "cannot capture the screen yet"),
                 }
                 wake_if_due(access, &mut wake, false);
                 if !sleep_unless_stopped(stop, RETRY_INTERVAL) {

@@ -62,8 +62,9 @@ use crate::screen::SourceEvent;
 
 /// The first bytes of every hello: this is the agent link, not some other protocol on the pipe.
 pub const MAGIC: [u8; 4] = *b"RMSL";
-/// The protocol's version. Both ends must speak the same.
-pub const VERSION: u16 = 3;
+/// The protocol's version. Both ends must speak the same. Version 4 added the sound error "not
+/// ready yet" (an open still under way).
+pub const VERSION: u16 = 4;
 
 /// The header: the body's length (`u32`) and the kind (`u8`).
 pub const HEADER: usize = 5;
@@ -748,6 +749,7 @@ impl Out {
                 self.u8(4);
                 self.i32(*code);
             }
+            SoundError::NotReady => self.u8(5),
         }
     }
     fn sound_format(&mut self, f: &LoopbackFormat) {
@@ -1299,6 +1301,7 @@ impl<'a> In<'a> {
             2 => SoundError::UnsupportedFormat,
             3 => SoundError::Unsupported,
             4 => SoundError::Os { context: "the user agent's sound capture", code: self.i32()? },
+            5 => SoundError::NotReady,
             _ => return Err(self.malformed("an unknown sound error")),
         })
     }
@@ -1660,6 +1663,7 @@ mod tests {
             request(32, Request::SoundClose { stream: 3 }),
             answer(33, Answer::SoundOpened(LoopbackFormat { sample_rate: 48_000, channels: 2, sample: SampleType::F32, channel_mask: 3 })),
             answer(34, Answer::SoundFailed(SoundError::Os { context: "x", code: -7 })),
+            answer(35, Answer::SoundFailed(SoundError::NotReady)),
             Message::Sound {
                 stream: 3,
                 notice: SoundNotice::Packet(Packet { data: vec![1, 2, 3, 4], silent: false, discontinuity: true, age: Some(Duration::from_micros(1500)) }),

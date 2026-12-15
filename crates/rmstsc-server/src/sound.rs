@@ -35,6 +35,7 @@ use tracing::{debug, info};
 
 use crate::audio::{Converter, SilenceGate, audible};
 use crate::gfx::EventSlot;
+use crate::outage::{Outage, Report, seconds};
 use crate::stats::ServerStats;
 
 /// How long to wait for a packet before looking at the stop flag again.
@@ -216,21 +217,28 @@ impl Pipeline {
     fn run(self) {
         let started = Instant::now();
         let in_flight = Arc::new(Semaphore::new(IN_FLIGHT));
-        let mut last_error: Option<SoundError> = None;
+        // Right after a logon the session's sound device takes a few seconds to appear: logged
+        // when that starts and ends, not every second.
+        let mut outage = Outage::default();
         let mut sent = (0u64, Duration::ZERO, Duration::ZERO); // waves, total delay, longest delay
         while self.running() {
             let mut source = match self.access.open() {
                 Ok(source) => source,
                 Err(error) => {
-                    if last_error.as_ref() != Some(&error) {
-                        info!(%error, "the sound cannot be captured; trying again every second");
-                        last_error = Some(error);
+                    match outage.failed(Instant::now()) {
+                        Some(Report::Started) => info!(%error, "the sound cannot be captured; trying again every second"),
+                        Some(Report::Still(lasted)) => {
+                            info!(%error, lasted_s = seconds(lasted), "the sound still cannot be captured; trying again every second");
+                        }
+                        None => debug!(%error, "the sound cannot be captured"),
                     }
                     self.sleep(RETRY_INTERVAL);
                     continue;
                 }
             };
-            last_error = None;
+            if let Some(lasted) = outage.ended(Instant::now()) {
+                info!(lasted_s = seconds(lasted), "the sound can be captured again");
+            }
             let format = source.format();
             info!(?format, "capturing the sound");
             let mut converter = Converter::new(format, self.rate, self.channels);

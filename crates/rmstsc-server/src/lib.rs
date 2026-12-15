@@ -26,6 +26,7 @@ mod hooks;
 pub mod input;
 pub mod link;
 mod listen;
+pub(crate) mod outage;
 pub mod liveness;
 pub mod pattern;
 pub mod pointer;
