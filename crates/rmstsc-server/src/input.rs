@@ -12,8 +12,9 @@ use ironrdp_server::{KeyboardEvent, MouseButton, MouseEvent, RdpServerInputHandl
 use rmstsc_platform::LockKeyState;
 use rmstsc_platform::capture::OutputInfo;
 use rmstsc_platform::inject::{Button, Injector, Input, ScreenMap};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
+use crate::attention::{AttentionKeys, KeyAction, SecureAttention};
 use crate::stats::ServerStats;
 
 /// The platform's input for a keyboard event.
@@ -110,7 +111,12 @@ pub(crate) type SharedInput = Arc<Mutex<dyn InputSink>>;
 
 /// This machine's input, for the display `output`. Fails where input cannot be injected.
 pub(crate) fn platform_input(output: &OutputInfo) -> io::Result<SharedInput> {
-    Ok(Arc::new(Mutex::new(Injector::new(ScreenMap::from_output(output))?)))
+    platform_input_mapped(ScreenMap::from_output(output))
+}
+
+/// This machine's input, for the displays `map` describes (until told otherwise).
+pub(crate) fn platform_input_mapped(map: ScreenMap) -> io::Result<SharedInput> {
+    Ok(Arc::new(Mutex::new(Injector::new(map)?)))
 }
 
 /// Recent pointer positions the server injected, so that the pointer position the screen capture
@@ -150,6 +156,21 @@ pub(crate) struct InputHandler {
     pub echo: Arc<Mutex<PointerEcho>>,
     /// Whether the last injection failed, so a refusal is logged once, not per event.
     pub failing: bool,
+    /// The service's Ctrl+Alt+Del (see `attention`); `None` for plan 5's server, whose keys all
+    /// go to the machine.
+    pub attention: Option<AttentionFilter>,
+}
+
+/// The client's keys watched for Ctrl+Alt+Del and Ctrl+Alt+End, and what asks for the sequence.
+pub(crate) struct AttentionFilter {
+    pub keys: AttentionKeys,
+    pub sequence: Arc<SecureAttention>,
+}
+
+impl AttentionFilter {
+    pub(crate) fn new(sequence: Arc<SecureAttention>) -> Self {
+        Self { keys: AttentionKeys::default(), sequence }
+    }
 }
 
 impl InputHandler {
@@ -171,6 +192,10 @@ impl InputHandler {
                     info!("input is accepted again");
                 }
                 Ok(()) => {}
+                // No agent yet (the service waits for the session): nothing refused anything.
+                Err(error) if error.kind() == std::io::ErrorKind::NotConnected => {
+                    debug!(%error, "input dropped: nothing takes it yet");
+                }
                 Err(error) if !self.failing => {
                     self.failing = true;
                     // The error names the number of events, never their content.
@@ -186,8 +211,18 @@ impl RdpServerInputHandler for InputHandler {
     fn keyboard(&mut self, event: KeyboardEvent) {
         ServerStats::bump(&self.stats.keyboard_events);
         if self.injector.is_some() {
-            let input = keyboard_input(event);
-            self.inject(input.into_iter().collect());
+            let Some(input) = keyboard_input(event) else { return };
+            if let Some(filter) = self.attention.as_mut() {
+                match filter.keys.filter(&input) {
+                    KeyAction::Pass => {}
+                    KeyAction::Swallow => return,
+                    KeyAction::Sequence => {
+                        filter.sequence.ask();
+                        return;
+                    }
+                }
+            }
+            self.inject(vec![input]);
         }
     }
 
@@ -296,6 +331,154 @@ mod tests {
             vec![Input::Wheel { delta: i16::MAX, horizontal: false }],
             "clamped, not wrapped"
         );
+    }
+
+    /// Records the attention sequences asked for, with the policy the test sets.
+    struct FakeAttention {
+        policy: Mutex<Option<u32>>,
+        sent: std::sync::atomic::AtomicUsize,
+        policy_reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl crate::attention::AttentionSequence for FakeAttention {
+        fn policy(&self) -> io::Result<Option<u32>> {
+            self.policy_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(*self.policy.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+        }
+        fn send(&self) -> io::Result<()> {
+            self.sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct Recording(Vec<Input>);
+
+    impl InputSink for Recording {
+        fn send(&mut self, input: Input) -> io::Result<()> {
+            self.0.push(input);
+            Ok(())
+        }
+        fn holds_any(&self) -> bool {
+            false
+        }
+        fn release_all(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+        fn set_screen_map(&mut self, _map: ScreenMap) {}
+    }
+
+    /// Fails every event with the error kind it is given.
+    struct Failing(io::ErrorKind);
+
+    impl InputSink for Failing {
+        fn send(&mut self, _input: Input) -> io::Result<()> {
+            Err(io::Error::new(self.0, "test"))
+        }
+        fn holds_any(&self) -> bool {
+            false
+        }
+        fn release_all(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+        fn set_screen_map(&mut self, _map: ScreenMap) {}
+    }
+
+    /// Input while nothing takes it yet (the service's agent before the session is there) is not
+    /// a refusal by the system, which is logged once as a warning.
+    #[test]
+    fn input_without_an_agent_is_not_taken_for_a_refusal() {
+        let handler = |kind| InputHandler {
+            stats: Arc::default(),
+            injector: Some(Arc::new(Mutex::new(Failing(kind)))),
+            echo: Arc::default(),
+            failing: false,
+            attention: None,
+        };
+        let key = || KeyboardEvent::Pressed { code: 0x1E, extended: false };
+        let mut waiting = handler(io::ErrorKind::NotConnected);
+        waiting.keyboard(key());
+        assert!(!waiting.failing, "no agent yet: not a refusal");
+        let mut refused = handler(io::ErrorKind::PermissionDenied);
+        refused.keyboard(key());
+        assert!(refused.failing, "the system refused it");
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn ctrl_alt_end_asks_for_one_attention_sequence_and_the_last_key_is_not_injected() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let fake = Arc::new(FakeAttention { policy: Mutex::new(Some(1)), sent: Default::default(), policy_reads: Default::default() });
+        let sink = Arc::new(Mutex::new(Recording::default()));
+        let mut handler = InputHandler {
+            stats: Arc::default(),
+            injector: Some(sink.clone()),
+            echo: Arc::default(),
+            failing: false,
+            attention: Some(AttentionFilter::new(Arc::new(SecureAttention::new(fake.clone())))),
+        };
+        let press = |code, extended| KeyboardEvent::Pressed { code, extended };
+        let release = |code, extended| KeyboardEvent::Released { code, extended };
+        let key = |scancode, extended, down| Input::Key { scancode, extended, down };
+        let take = || std::mem::take(&mut sink.lock().unwrap().0);
+
+        // Ctrl+Alt+End, with End repeating while held: one sequence; Ctrl and Alt go to the
+        // machine as the client holds and releases them, End never does.
+        handler.keyboard(press(0x1D, false));
+        handler.keyboard(press(0x38, false));
+        handler.keyboard(press(0x4F, true));
+        handler.keyboard(press(0x4F, true));
+        handler.keyboard(press(0x4F, true));
+        handler.keyboard(release(0x4F, true));
+        handler.keyboard(release(0x38, false));
+        handler.keyboard(release(0x1D, false));
+        assert_eq!(fake.sent.load(SeqCst), 1, "one press, one sequence");
+        assert_eq!(take(), vec![key(0x1D, false, true), key(0x38, false, true), key(0x38, false, false), key(0x1D, false, false)]);
+
+        // Ctrl+Alt+Del, with the right-hand Ctrl and Alt.
+        handler.keyboard(press(0x1D, true));
+        handler.keyboard(press(0x38, true));
+        handler.keyboard(press(0x53, true));
+        handler.keyboard(release(0x53, true));
+        handler.keyboard(release(0x38, true));
+        handler.keyboard(release(0x1D, true));
+        assert_eq!(fake.sent.load(SeqCst), 2);
+        assert_eq!(take(), vec![key(0x1D, true, true), key(0x38, true, true), key(0x38, true, false), key(0x1D, true, false)]);
+
+        // With Shift held as well: not the sequence; End reaches the machine.
+        handler.keyboard(press(0x1D, false));
+        handler.keyboard(press(0x2A, false));
+        handler.keyboard(press(0x38, false));
+        handler.keyboard(press(0x4F, true));
+        handler.keyboard(release(0x4F, true));
+        handler.keyboard(release(0x38, false));
+        handler.keyboard(release(0x2A, false));
+        handler.keyboard(release(0x1D, false));
+        assert_eq!(fake.sent.load(SeqCst), 2, "no sequence with Shift held");
+        assert!(take().contains(&key(0x4F, true, true)), "End was injected");
+
+        // The policy does not allow services: nothing is sent, End is still not injected, and
+        // the policy is read again at each press (it can change while the service runs).
+        *fake.policy.lock().unwrap() = None;
+        let reads = fake.policy_reads.load(SeqCst);
+        for _ in 0..2 {
+            handler.keyboard(press(0x1D, false));
+            handler.keyboard(press(0x38, false));
+            handler.keyboard(press(0x4F, true));
+            handler.keyboard(release(0x4F, true));
+            handler.keyboard(release(0x38, false));
+            handler.keyboard(release(0x1D, false));
+        }
+        assert_eq!(fake.sent.load(SeqCst), 2, "nothing sent without the policy");
+        assert_eq!(fake.policy_reads.load(SeqCst), reads + 2);
+        assert!(!take().iter().any(|i| matches!(i, Input::Key { scancode: 0x4F, .. })), "End was not injected");
+
+        // Plan 5's server (no attention filter): Ctrl+Alt+End goes to the machine as before.
+        let mut plain = InputHandler { stats: Arc::default(), injector: Some(sink.clone()), echo: Arc::default(), failing: false, attention: None };
+        plain.keyboard(press(0x1D, false));
+        plain.keyboard(press(0x38, false));
+        plain.keyboard(press(0x4F, true));
+        assert_eq!(take(), vec![key(0x1D, false, true), key(0x38, false, true), key(0x4F, true, true)]);
     }
 
     #[test]

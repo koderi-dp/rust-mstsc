@@ -529,6 +529,56 @@ impl ScreenCapture {
     }
 }
 
+/// Whole copies of the primary display through the CPU, for the screen agent's secure desktop
+/// when Desktop Duplication is refused there (plan 6 task 7). Slow; nothing else uses it. Windows:
+/// GDI (`BitBlt` from the calling thread's desktop, `GetDIBits`). Every other OS:
+/// [`CaptureError::NotSupported`].
+pub struct ScreenCopy {
+    #[cfg(windows)]
+    inner: crate::windows::screen_copy::Copier,
+    #[cfg(not(windows))]
+    _never: std::convert::Infallible,
+}
+
+impl ScreenCopy {
+    pub fn open() -> Result<Self, CaptureError> {
+        #[cfg(windows)]
+        {
+            Ok(Self { inner: crate::windows::screen_copy::Copier::open()? })
+        }
+        #[cfg(not(windows))]
+        {
+            Err(CaptureError::NotSupported)
+        }
+    }
+
+    /// The display copied.
+    pub fn output(&self) -> &OutputInfo {
+        #[cfg(windows)]
+        {
+            self.inner.output()
+        }
+        #[cfg(not(windows))]
+        {
+            match self._never {}
+        }
+    }
+
+    /// The whole display now: BGRA, `width * 4` bytes per row, top row first. Refused
+    /// ([`CaptureError::Refused`] with `secure_desktop: Some(true)`) while a desktop other than
+    /// the calling thread's takes the input.
+    pub fn grab(&mut self) -> Result<Vec<u8>, CaptureError> {
+        #[cfg(windows)]
+        {
+            self.inner.grab()
+        }
+        #[cfg(not(windows))]
+        {
+            match self._never {}
+        }
+    }
+}
+
 /// The primary display, without capturing it (cheap: for the desktop size a client is told).
 pub fn primary_output() -> Result<OutputInfo, CaptureError> {
     #[cfg(windows)]
@@ -627,6 +677,7 @@ mod tests {
     #[test]
     fn other_systems_say_capture_is_not_supported() {
         assert_eq!(ScreenCapture::open().err(), Some(CaptureError::NotSupported));
+        assert_eq!(ScreenCopy::open().err(), Some(CaptureError::NotSupported));
         assert_eq!(primary_output().err(), Some(CaptureError::NotSupported));
     }
 }

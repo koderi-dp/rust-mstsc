@@ -111,6 +111,9 @@ pub enum SoundError {
     UnsupportedFormat,
     /// Sound capture is not implemented for this operating system.
     Unsupported,
+    /// Opening the capture is still under way (a device that is only just appearing, as right
+    /// after a logon). Asking again later may work.
+    NotReady,
     /// Any other OS failure; `code` is an HRESULT on Windows.
     Os { context: &'static str, code: i32 },
 }
@@ -122,6 +125,7 @@ impl fmt::Display for SoundError {
             Self::Lost => f.write_str("the sound output device went away or was reconfigured"),
             Self::UnsupportedFormat => f.write_str("the sound output device's mix format is not one the server can convert"),
             Self::Unsupported => f.write_str("capturing the sound is not supported on this operating system"),
+            Self::NotReady => f.write_str("the sound output device is still being opened"),
             Self::Os { context, code } => write!(f, "{context} failed (0x{code:08X})"),
         }
     }

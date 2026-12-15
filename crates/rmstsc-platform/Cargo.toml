@@ -71,6 +71,19 @@ windows = { workspace = true, features = [
     "Win32_Media_KernelStreaming",
     "Win32_Media_Multimedia",
     "Win32_System_Performance",
+    # Sessions, starting programs in them and the agents' pipes (`session`, `pipe`): environment
+    # blocks for a token, named pipes, their access lists read back, locking a workstation.
+    "Win32_System_Environment",
+    "Win32_System_Pipes",
+    "Win32_Security_Authorization",
+    "Win32_System_Shutdown",
+    # The server's service (`service`, `install`): the service control dispatcher and manager.
+    "Win32_System_Services",
+    # Ctrl+Alt+Del from the service (`session::sas`): `SendSAS` and the policy that allows it.
+    "Win32_Security_Authentication_Identity",
+    "Win32_System_Registry",
+    # The driver's signing certificate in the machine's stores (`install`, opt-in).
+    "Win32_Security_Cryptography",
 ] }
 
 [target.'cfg(windows)'.dev-dependencies]
@@ -88,6 +101,8 @@ windows = { workspace = true, features = [
 pollster = "0.4"
 # The encoder's tests decode with the client's decoder (`H264Decoder` trait).
 ironrdp-egfx.workspace = true
+# The certificate store's tests make a certificate (already the server's dependency).
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 
 # This crate does not inherit the workspace lints, because a crate that inherits them cannot
 # override one of them, and the workspace forbids `unsafe`. It is the one exception (see CLAUDE.md):

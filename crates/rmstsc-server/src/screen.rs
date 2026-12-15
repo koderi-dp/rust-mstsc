@@ -37,9 +37,10 @@ use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
 use crate::gfx::{EventSlot, H264Stream, SendError};
-use crate::h264::EncoderPreference;
+use crate::h264::{EncodeError, EncoderPreference, ScreenEncoder};
 use crate::input::{PointerEcho, SharedInput};
 use crate::liveness::{Connections, KillSwitch};
+use crate::outage::{Outage, Report, seconds};
 use crate::pointer::PointerTracker;
 use crate::stats::ServerStats;
 
@@ -51,7 +52,7 @@ const RETRY_INTERVAL: Duration = Duration::from_secs(1);
 /// request during its connect; see `DisplayContext::display_suppressed`).
 const SUPPRESS_AFTER: Duration = Duration::from_secs(1);
 /// More rectangles than this in one frame are sent as their bounding box.
-const MAX_RECTS: usize = 16;
+pub(crate) const MAX_RECTS: usize = 16;
 /// How often to wake the display again while it is not on and the screen cannot be captured.
 pub const WAKE_REPEAT: Duration = Duration::from_secs(10);
 
@@ -89,6 +90,26 @@ pub trait ScreenSource {
     fn cursor_state(&self) -> Option<CursorState> {
         None
     }
+    /// An encoder that lives with the source rather than here (an agent's, across the agent
+    /// link: see `link`), for a desktop of `width` x `height`. `None` (the default): the encoder
+    /// is opened here with [`crate::h264::open_encoder`].
+    fn source_encoder(&self, width: u32, height: u32, preference: EncoderPreference) -> Option<Result<Box<dyn ScreenEncoder>, EncodeError>> {
+        let _ = (width, height, preference);
+        None
+    }
+    /// Whether the agent this source captures through is gone (it captures again through the
+    /// next one, which reports [`SourceEvent::Restarted`]). Never for a capture on this machine.
+    fn agent_gone(&self) -> bool {
+        false
+    }
+}
+
+/// The encoder for `capture`'s pictures of `output`: the one that lives with the source if it has
+/// one (see [`ScreenSource::source_encoder`]), else one opened here on the capture's device.
+fn open_encoder(capture: &dyn ScreenSource, output: &OutputInfo, preference: EncoderPreference) -> Result<Box<dyn ScreenEncoder>, EncodeError> {
+    capture
+        .source_encoder(output.width, output.height, preference)
+        .unwrap_or_else(|| crate::h264::open_encoder(output.width, output.height, capture.gpu_device().as_ref(), preference))
 }
 
 impl ScreenSource for ScreenCapture {
@@ -352,7 +373,13 @@ impl RdpServerDisplay for ScreenDisplay {
                 desktop_size(&output)
             }
             Err(error) => {
-                warn!(%error, "cannot read the display's size; using the last one seen");
+                // Lost: no agent has described its display yet (the service waits for the
+                // session), which is no trouble.
+                if error == CaptureError::Lost {
+                    debug!(%error, "the display's size is not known yet; using the last one seen");
+                } else {
+                    warn!(%error, "cannot read the display's size; using the last one seen");
+                }
                 self.shared.last_size.lock().map(|s| *s).unwrap_or(DesktopSize { width: 1024, height: 768 })
             }
         }
@@ -436,15 +463,15 @@ fn sleep_unless_stopped(stop: &AtomicBool, duration: Duration) -> bool {
 }
 
 /// What the capture thread has of its session's connection.
-struct SessionLinks {
+pub(crate) struct SessionLinks {
     /// The client's graphics pipeline, when H.264 is on and the client asked for the pipeline.
-    pipeline: Option<(EventSlot, ironrdp_server::GfxServerHandle)>,
-    autodetect: ironrdp_server::autodetect::AutoDetectHandles,
+    pub pipeline: Option<(EventSlot, ironrdp_server::GfxServerHandle)>,
+    pub autodetect: ironrdp_server::autodetect::AutoDetectHandles,
     /// Ends the session when its client stops acknowledging frames.
-    kill: Option<Arc<KillSwitch>>,
+    pub kill: Option<Arc<KillSwitch>>,
 }
 
-fn capture_loop(
+pub(crate) fn capture_loop(
     tx: &mpsc::Sender<Vec<DisplayUpdate>>,
     stop: &AtomicBool,
     shared: &ScreenShared,
@@ -455,29 +482,44 @@ fn capture_loop(
     let SessionLinks { mut pipeline, autodetect, kill } = links;
     let access = &*shared.access;
     // Held while this thread runs, which is as long as the session (the request is not tied to
-    // a thread, but this is where the session's lifetime is).
-    let _awake = match access.keep_display_on() {
+    // a thread, but this is where the session's lifetime is). Without an agent yet (the service
+    // waits for the session) it is asked for again once the capture opens.
+    let mut _awake = match access.keep_display_on() {
         Ok(request) => Some(request),
+        Err(error) if error.kind() == std::io::ErrorKind::NotConnected => {
+            debug!(%error, "the display is kept on once the session's agent is there");
+            None
+        }
         Err(error) => {
             warn!(%error, "cannot keep the display on during the session");
             None
         }
     };
+    let ask_awake_again = _awake.is_none();
     let mut wake = WakePlan::default();
     wake_if_due(access, &mut wake, false);
-    let mut last_error = None;
     // The screen may be unavailable when the session starts (the display asleep until the wake
-    // takes effect, the lock screen): the session stays up and this keeps trying.
+    // takes effect, the lock screen, a logon's first seconds): the session stays up and this
+    // keeps trying. Logged when that starts and ends, and every half minute while it lasts.
+    let mut outage = Outage::default();
     let mut capture = loop {
         if tx.is_closed() {
             return;
         }
         match access.open() {
-            Ok(capture) => break capture,
+            Ok(capture) => {
+                if let Some(lasted) = outage.ended(Instant::now()) {
+                    info!(lasted_s = seconds(lasted), "the screen can be captured now");
+                }
+                break capture;
+            }
             Err(error) => {
-                if last_error.as_ref() != Some(&error) {
-                    warn!(%error, "cannot capture the screen yet; trying again every second");
-                    last_error = Some(error);
+                match outage.failed(Instant::now()) {
+                    // No agent yet: the service waits for the session.
+                    Some(Report::Started) if error == CaptureError::Lost => info!("waiting for the session's agent to capture the screen"),
+                    Some(Report::Started) => warn!(%error, "cannot capture the screen yet; trying again every second"),
+                    Some(Report::Still(lasted)) => warn!(%error, lasted_s = seconds(lasted), "the screen still cannot be captured; trying again every second"),
+                    None => debug!(%error, "cannot capture the screen yet"),
                 }
                 wake_if_due(access, &mut wake, false);
                 if !sleep_unless_stopped(stop, RETRY_INTERVAL) {
@@ -486,6 +528,15 @@ fn capture_loop(
             }
         }
     };
+    if ask_awake_again {
+        _awake = match access.keep_display_on() {
+            Ok(request) => Some(request),
+            Err(error) => {
+                warn!(%error, "cannot keep the display on during the session");
+                None
+            }
+        };
+    }
     let mut output = capture.output();
     shared.display_found(&output);
     info!(display = %output.name, width = output.width, height = output.height, "capturing the screen");
@@ -527,7 +578,7 @@ fn capture_loop(
         if let Some((events, handle)) = &pipeline {
             let ready = H264Stream::pipeline_ready(handle);
             if ready && h264.is_none() {
-                let stream = crate::h264::open_encoder(output.width, output.height, capture.gpu_device().as_ref(), shared.encoder)
+                let stream = open_encoder(&*capture, &output, shared.encoder)
                     .and_then(|encoder| H264Stream::new(handle.clone(), events.clone(), encoder, shared.stats.clone()))
                     .map(|stream| stream.with_kill_switch(kill.clone()));
                 match stream {
@@ -616,11 +667,13 @@ fn capture_loop(
                 }
                 full_frame = true;
                 pointer.restart();
-                // A new capture has a new device: an encoder on the old one cannot read it.
+                // A new capture has a new device: an encoder on the old one cannot read it. An
+                // encoder across the agent link is opened again too (the capture may be a new
+                // agent's).
                 if let Some(stream) = h264.as_mut()
-                    && stream.wants_gpu_picture()
+                    && (stream.wants_gpu_picture() || stream.holds_its_picture())
                 {
-                    match crate::h264::open_encoder(output.width, output.height, capture.gpu_device().as_ref(), shared.encoder) {
+                    match open_encoder(&*capture, &output, shared.encoder) {
                         Ok(encoder) => stream.replace_encoder(encoder),
                         Err(error) => error!(%error, "no H.264 encoder for the new capture"),
                     }
@@ -650,9 +703,9 @@ fn capture_loop(
                     .filter(|r| !r.is_empty())
                     .collect();
                 if !rects.is_empty() {
-                    // The GPU encoder takes the capture's picture where it is; the others get the
-                    // changed areas copied to memory.
-                    let copied = if stream.wants_gpu_picture() { Ok(()) } else { capture.copy_to_memory(&rects).map(|data| stream.write(&rects, data)) };
+                    // The GPU encoder takes the capture's picture where it is, and one across the
+                    // agent link takes it there; the others get the changed areas copied to memory.
+                    let copied = if stream.wants_gpu_picture() || stream.holds_its_picture() { Ok(()) } else { capture.copy_to_memory(&rects).map(|data| stream.write(&rects, data)) };
                     match copied {
                         Ok(()) => match stream.send_changes(&rects, whole, capture.gpu_picture()) {
                             Ok(()) => sent_any = true,
@@ -687,13 +740,20 @@ fn capture_loop(
 
 /// After a failed encode, a new encoder: the GPU may have been reset or removed, and an encoder
 /// on a lost device fails every frame. The new one is the GPU's again where it works, else the
-/// CPU's. The whole picture follows as a key frame either way.
+/// CPU's; across the agent link, the agent's again (never one here). The whole picture follows as
+/// a key frame either way.
 fn recover_encoder(stream: &mut H264Stream, error: &SendError, capture: &dyn ScreenSource, output: &OutputInfo, shared: &ScreenShared) {
     if !matches!(error, SendError::Encode(_)) {
         return;
     }
+    if capture.agent_gone() {
+        // The agent ended (the session's connection did, or it is replaced): the encoder is opened
+        // again with the next agent's capture.
+        debug!(%error, "the agent's encoder is gone with its agent");
+        return;
+    }
     warn!(%error, "the H.264 encoder failed; making a new one");
-    match crate::h264::open_encoder(output.width, output.height, capture.gpu_device().as_ref(), shared.encoder) {
+    match open_encoder(capture, output, shared.encoder) {
         Ok(encoder) => stream.replace_encoder(encoder),
         Err(error) => error!(%error, "no new H.264 encoder"),
     }

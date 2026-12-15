@@ -2,6 +2,7 @@
 
 pub mod accent;
 pub mod capture;
+pub mod cert_store;
 pub mod certificates;
 pub mod clipboard;
 pub mod console;
@@ -9,10 +10,18 @@ pub mod credentials;
 pub mod encode;
 pub mod gpu_share;
 pub mod inject;
+pub mod install;
 pub mod keyboard_hook;
+pub mod launch;
 pub mod link;
 pub mod lock_keys;
 pub mod logon;
+pub mod pipe;
 pub mod power;
+pub mod registry;
+pub mod sas;
+pub mod screen_copy;
+pub mod service;
+pub mod session;
 pub mod sound;
 pub mod ui_font;

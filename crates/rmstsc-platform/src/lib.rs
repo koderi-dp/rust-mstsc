@@ -14,9 +14,13 @@ mod system_keys;
 mod fallback;
 mod gpu_share;
 pub mod inject;
+pub mod install;
 mod link;
 pub mod logon;
+pub mod pipe;
 pub mod power;
+pub mod service;
+pub mod session;
 pub mod sound;
 mod ui_font;
 #[cfg(target_os = "linux")]

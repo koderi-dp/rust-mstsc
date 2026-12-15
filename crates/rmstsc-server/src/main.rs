@@ -3,6 +3,13 @@
 //!
 //! There is deliberately no option that takes a password, and no general log-level option (the
 //! debug output of the authentication crates is not audited for secrets).
+//!
+//! Plan 6 adds subcommands for the service (see `rmstsc_server::service`): `service` (what the
+//! service manager runs), `install`, `uninstall` and `recover`, `fingerprint`, and the hidden `agent` (the
+//! screen agent the service starts in a session). Without a subcommand the program is plan 5's
+//! server, with the same options and output.
+
+mod commands;
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -16,7 +23,17 @@ use tracing_subscriber::prelude::*;
 /// Share this session over RDP. Only the Windows account this program runs as can log on, with
 /// its Windows password; clients must use NLA (CredSSP).
 #[derive(clap::Parser, Debug)]
-#[command(version)]
+#[command(version, args_conflicts_with_subcommands = true)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<commands::Command>,
+    /// Plan 5's server, when no subcommand is given.
+    #[command(flatten)]
+    standalone: Args,
+}
+
+/// Plan 5's options.
+#[derive(clap::Args, Debug)]
 struct Args {
     /// Address to listen on; repeat for several. Default: all IPv4 and all IPv6 addresses.
     #[arg(long = "address", value_name = "IP")]
@@ -63,7 +80,15 @@ struct Args {
 }
 
 fn main() -> anyhow::Result<()> {
-    let args = Args::parse();
+    let cli = Cli::parse();
+    if let Some(command) = cli.command {
+        return commands::run(command);
+    }
+    standalone(cli.standalone)
+}
+
+/// Plan 5's server, unchanged.
+fn standalone(args: Args) -> anyhow::Result<()> {
     tracing_subscriber::registry()
         .with(tracing_subscriber::fmt::layer())
         .with(Targets::new().with_default(LevelFilter::INFO))

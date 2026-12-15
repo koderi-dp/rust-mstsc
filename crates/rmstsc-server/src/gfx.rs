@@ -235,6 +235,12 @@ impl H264Stream {
         self.encoder.wants_gpu_picture()
     }
 
+    /// Whether the encoder reaches the picture itself (across the agent link): it takes neither
+    /// changed areas from memory nor a picture from here.
+    pub fn holds_its_picture(&self) -> bool {
+        self.encoder.holds_its_picture()
+    }
+
     /// Uses `encoder` from now on (the capture was recreated on a new device, or the old encoder
     /// failed); its first frame is a key frame.
     pub fn replace_encoder(&mut self, encoder: Box<dyn ScreenEncoder>) {
@@ -387,6 +393,8 @@ impl H264Stream {
         self.encoder.set_motion_offset(offset);
         self.stats.h264_motion_qp_offset.store(u64::from(offset), std::sync::atomic::Ordering::Relaxed);
         let frame = match (self.encoder.wants_gpu_picture(), picture) {
+            // An encoder that holds its picture (across the agent link) needs none from here.
+            _ if self.encoder.holds_its_picture() => self.encoder.encode(quality, timestamp),
             (true, Some(picture)) => self.encoder.encode_gpu(quality, timestamp, picture),
             (true, None) => Err(EncodeError("no picture on the GPU to encode".into())),
             (false, _) => self.encoder.encode(quality, timestamp),

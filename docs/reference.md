@@ -33,7 +33,7 @@ $env:RMSTSC_PASSWORD = '<password>'
 cargo run -p rmstsc -- <host> --user <name> --duration 60 --metrics metrics.json
 ```
 
-Options: `--port` (3389), `--domain`, `--width` (1280), `--height` (720), `--duration` seconds (0 = until Ctrl+C), `--silence-timeout` seconds (0 = off), `--cert-sha256` fingerprint, `--no-udp` and `--udp-version 1|2|3` (see below), `--h264` and `--gpu-decode` (experimental, see below), `--metrics` path for a JSON summary written on exit (connects, reconnect attempts, outages, round-trip time, bytes in and out), `--log-graphics` to log the graphics pipeline at debug level (including the codecs the client advertises and the server confirms, such as `avc420=true avc444=true`; all other logging stays at info).
+Options: `--port` (3389), `--domain`, `--width` (1280), `--height` (720), `--duration` seconds (0 = until Ctrl+C), `--silence-timeout` seconds (0 = off), `--cert-sha256` fingerprint, `--no-udp` and `--udp-version 1|2|3` (see below), `--h264` and `--gpu-decode` (experimental, see below), `--metrics` path for a JSON summary written on exit (connects, reconnect attempts, outages, round-trip time, bytes in and out, `stop_reason`; when the server ended the session, also `server_end_reason` and `server_end_message`, see exit code 4), `--log-graphics` to log the graphics pipeline at debug level (including the codecs the client advertises and the server confirms, such as `avc420=true avc444=true`; all other logging stays at info).
 
 UDP: RDP's UDP side channel (reliable mode only) is used when the server offers it; `--no-udp` keeps the session on TCP alone (`--udp` is still accepted and changes nothing). The UDP setup runs alongside the connection and the session, so it never delays connecting: when the server does not answer, the session simply stays on TCP and one warning is logged after about 10 s. When it succeeds, the server moves graphics to UDP. Version 2 is offered unless `--udp-version` says otherwise; it is the only version the test host answered (`docs/superpowers/plans/2026-12-10-transport-resilience.md`, task 5).
 
@@ -90,7 +90,7 @@ Certificates in the window: when the server's certificate is not trusted by the 
 | 1 | Engine construction or runtime error (invalid configuration, cannot start the runtime); the message is printed to stderr |
 | 2 | Authentication failed (not retried) |
 | 3 | Protocol negotiation failed, certificate rejected, or the server rejected the login without a clear authentication error (not retried before a first successful connection) |
-| 4 | Server ended the session deliberately (logoff, administrative disconnect, replaced by another connection, idle or session timeout, access or licensing denial, or a reason the client does not recognise). Recoverable server-side errors (out of memory, a crashed session component, server shutdown or reboot, RDP protocol errors) are retried like a lost link |
+| 4 | Server ended the session deliberately (logoff, administrative disconnect, replaced by another connection, idle or session timeout, access or licensing denial, or a reason the client does not recognise). The window's dialog and the command-line client's last log line say which in one sentence; the metrics name it in `server_end_reason` (`LoggedOff`, `Disconnected`, `Replaced`, `LogonRefused`, `TimedOut`, `Other`) and `server_end_message` (for `Other` with the server's code, when it sent one). Recoverable server-side errors (out of memory, a crashed session component, server shutdown or reboot, RDP protocol errors) are retried like a lost link |
 | 5 | Reconnect attempts exhausted or outage too long |
 | 64 | `RMSTSC_PASSWORD` is not set |
 
@@ -167,6 +167,36 @@ Known limits (details and numbers in the plan's task notes):
 - A listening server is an attack surface the client never was; it has had no review of its own. Keep it on networks that are your own (the default address filter does).
 
 Running it on the test machine (`nuck10`, which has no keyboard): log on to it with a Remote Desktop client through Windows' own Remote Desktop service, then, from a prompt inside that session (the test machine used the Administrator account), move the session to the physical console with `tscon <session id> /dest:console` (`query session` shows the id). The Remote Desktop client disconnects, and the session keeps running on the machine's display, unlocked: anyone at that display can use it. Start the server inside that session with a scheduled task set to run only when the user is logged on, started over SSH with `schtasks /run /tn <task name>`; a program started from SSH directly runs in session 0 and cannot capture the screen.
+
+### The service: install, uninstall, recover (plan 6)
+
+`just windows-sessions-package` builds that folder for x64 in `target/windows-sessions`: the program, the provider (`just provider`) and the display driver with its catalog, signed (`just driver`). The provider and the driver come from a clone of our IronRDP fork (`RMSTSC_IRONRDP_CLONE`, default `C:/src/irdp-ph`), which must be clean and at the commit this workspace pins. The driver is signed with the code-signing certificate whose SHA-1 thumbprint is in `RMSTSC_DRIVER_CERT` (in your own certificate store); its public part is put beside the package as `rmstsc-driver.cer`. Needs the Windows Driver Kit (`winget install Microsoft.WindowsWDK.10.0.26100`) and the Windows SDK's `signtool`.
+
+Run these from an elevated prompt. Put `rmstsc-server.exe` where only administrators can change it (for example under `C:\Program Files`), with `ironrdp_wtsprotocol_provider.dll` beside it and a `driver` folder holding `IronRdpIdd.inf`, `IronRdpIdd.dll` and `IronRdpIdd.cat`.
+
+`rmstsc-server install` puts these on the machine:
+
+- the data directory `%ProgramData%\rmstsc-server`, for SYSTEM and Administrators only;
+- the service `rmstsc-server` (automatic start, LocalSystem, restarted on failure);
+- with `--firewall`: inbound rules `rmstsc-server-TCP-In` and `rmstsc-server-UDP-In` for the service's port;
+- with `--allow-ctrl-alt-del`: the policy `SoftwareSASGeneration`, its old value kept in `sas-policy-before.txt`.
+
+By default the service serves Windows sessions, so install also adds what Windows' Remote Desktop service (TermService) needs. First it writes `windows-sessions-install.txt` to the data directory, naming what it is about to add; if that file cannot be written, nothing is changed. Then:
+
+- the provider's COM class `HKLM\SOFTWARE\Classes\CLSID\{89C7ED1E-25E5-4B15-8F52-AE6DF4A5CEAF}`, pointing at the provider DLL where it is. Do not move or delete the DLL while installed;
+- `C:\ProgramData\IronRDPDisplay` for the display driver, if it is not there yet (SYSTEM and Administrators full control, LOCAL SERVICE and NETWORK SERVICE read). An existing one is left as it is;
+- the driver package, with `pnputil /add-driver IronRdpIdd.inf /install`. Its name in the driver store (`oemNN.inf`) goes into the record;
+- the listener `HKLM\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RMSTSC-Tcp`: a copy of Windows' `RDP-Tcp` with the provider's class, the service's port (3391) and the `Pd*` values cleared. It is written disabled and enabled as the very last value.
+
+Install refuses, and changes nothing, if a file is missing, if `RMSTSC-Tcp` or the class exists already, if the driver package is in the store already, if the port is 3389 or another listener's, or if a record of an earlier install is still there. If a step fails, the steps before it are undone and the error says what was removed again. With the hidden `--dev-console-session` none of these parts are added.
+
+Install does not restart TermService. It says that a restart is needed; the restart ends every Remote Desktop session on the machine. `--restart-termservice` does it, or `Restart-Service TermService -Force`.
+
+`install --trust-driver-certificate` is for a driver signed with your own certificate. It adds `driver\rmstsc-driver.cer` (DER or PEM) to the machine's `Root` and `TrustedPublisher` stores before the driver package, so `pnputil` accepts the package. The machine then accepts any driver or program signed with that certificate's key. Only a certificate limited to code signing is accepted: it must list code signing as an extended key usage, and neither server authentication nor any usage, because a trusted root without that limit could pose as any website. The record names the certificate by its SHA-1 thumbprint and says, per store, whether it was there before. Without the flag no certificate is touched.
+
+`rmstsc-server uninstall` removes the service, then what the record names, in reverse order: the listener (only while it still loads our provider), TermService restarted with `--restart-termservice`, the driver's devices and package, the certificate from the stores install added it to, `C:\ProgramData\IronRDPDisplay` if install made it, the class, and the record. Without `--restart-termservice`, TermService keeps the provider loaded until its next restart, and a driver package a session still uses cannot be removed. Such a failure is reported as a line, the rest goes on, and the record keeps what is left, so `uninstall` can be run again after the restart. Then it restores the Ctrl+Alt+Del policy; with `--firewall` it removes the rules; with `--remove-data` the certificate, the logs and then the data directory if empty.
+
+`rmstsc-server recover` removes only the listener `RMSTSC-Tcp`, and only if it loads our provider. It needs neither the service nor the record. Run it first, over SSH, if remote logons stop working, then restart TermService (or pass `--restart-termservice`). `uninstall` still removes the rest afterwards.
 
 ## Manual check against a real Windows host
 

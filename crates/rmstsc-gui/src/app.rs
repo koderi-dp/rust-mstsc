@@ -745,7 +745,7 @@ impl App {
                     self.request_redraw();
                     return;
                 }
-                let message = (reason != StopReason::UserClosed).then(|| stop_message(reason).to_owned());
+                let message = (reason != StopReason::UserClosed).then(|| stop_message(reason));
                 self.open_dialog(message);
                 self.apply_size_cap();
             }

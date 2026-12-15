@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ironrdp_server::{ConnectionHandler, ConnectionInfo, PostConnectionAction, ServerError};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::input::SharedInput;
 use crate::liveness::Connections;
@@ -13,15 +13,56 @@ use crate::stats::ServerStats;
 use crate::throttle::LogonThrottle;
 
 pub(crate) struct Hooks {
+    /// Under the service's logon rule: asked whether a session resumed with the reconnect cookie
+    /// may go on (see `AllowedAccount::may_resume`).
+    pub resume: Option<Arc<dyn crate::AllowedAccount>>,
     pub throttle: Arc<Mutex<LogonThrottle>>,
     pub stats: Arc<ServerStats>,
     /// Keys and buttons a client held are released when it goes or another takes its place.
     pub injector: Option<SharedInput>,
     /// Which connection carries the session, for ending it when the client is stuck.
     pub connections: Arc<Connections>,
+    /// Real Windows sessions: told of each logon's client, its data, and the end of its
+    /// connection (see `crate::sessions`).
+    pub handoff: Option<Arc<dyn crate::sessions::LogonHandoff>>,
 }
 
 impl ConnectionHandler for Hooks {
+    /// Refuses nothing; tells the Windows sessions whose logon comes next.
+    fn logon_refusal(&mut self, peer: SocketAddr) -> Option<ironrdp_server::NStatusCode> {
+        if let Some(handoff) = &self.handoff {
+            handoff.before_logon(peer);
+        }
+        None
+    }
+
+    fn on_client_session_config(
+        &mut self,
+        flags: ironrdp_pdu::rdp::client_info::ClientInfoFlags,
+        performance_flags: ironrdp_pdu::rdp::client_info::PerformanceFlags,
+        keyboard_layout: u32,
+        keyboard_type: ironrdp_pdu::gcc::KeyboardType,
+        keyboard_subtype: u32,
+        keyboard_functional_keys_count: u32,
+        ime_file_name: &str,
+        desktop_size: ironrdp_server::DesktopSize,
+    ) -> ironrdp_server::ServerResult<()> {
+        if let Some(handoff) = &self.handoff {
+            handoff.client_data(crate::sessions::ClientData {
+                flags: flags.bits(),
+                performance_flags: performance_flags.bits(),
+                keyboard_layout,
+                keyboard_type: keyboard_type.into(),
+                keyboard_subtype,
+                keyboard_function_keys: keyboard_functional_keys_count,
+                ime_file_name: ime_file_name.to_owned(),
+                desktop_width: desktop_size.width,
+                desktop_height: desktop_size.height,
+            });
+        }
+        Ok(())
+    }
+
     fn on_authenticated(&mut self, success: bool, _reason: Option<&str>) {
         // The reason is left out of the log: it comes from the authentication crates, whose
         // messages are not audited for what they may contain.
@@ -43,11 +84,33 @@ impl ConnectionHandler for Hooks {
         }
         self.connections.session_started(info.peer_addr);
         info!(peer = ?info.peer_addr, resumed = info.auto_reconnect, "session started");
+        // A verified cookie may have skipped the logon check: the session goes on only if the
+        // account it was issued to still owns the served session.
+        if info.auto_reconnect
+            && let Some(resume) = &self.resume
+            && !resume.may_resume()
+        {
+            warn!(peer = ?info.peer_addr, "a session resumed with the reconnect cookie is ended: its account does not own the served session");
+            if let Some(kill) = self.connections.current() {
+                kill.kill(crate::liveness::Ended::ByService);
+            }
+        }
+        // In Windows sessions: the logon handed to Windows, or the dropped link it rejoins.
+        if let Some(handoff) = &self.handoff
+            && !handoff.session_started(info.peer_addr, info.auto_reconnect)
+            && let Some(kill) = self.connections.current()
+        {
+            kill.kill(crate::liveness::Ended::ByService);
+        }
         // A client that replaced another starts with nothing held.
         crate::input::release_all(self.injector.as_ref());
     }
 
-    fn on_disconnected(&mut self, peer: SocketAddr, duration: Duration, _error: Option<&ServerError>) -> PostConnectionAction {
+    /// The connection ended on purpose when `error` is `None` (the client's Shutdown Request or
+    /// MCS disconnect; the server ended it cleanly, as when another client took it over) or when
+    /// the client closed its socket in order ([`closed_by_the_client`]); otherwise the link
+    /// dropped (the OS gave up on it, a reset, the stall watch).
+    fn on_disconnected(&mut self, peer: SocketAddr, duration: Duration, error: Option<&ServerError>) -> PostConnectionAction {
         info!(
             %peer,
             seconds = duration.as_secs(),
@@ -56,6 +119,91 @@ impl ConnectionHandler for Hooks {
             "connection ended"
         );
         crate::input::release_all(self.injector.as_ref());
+        if let Some(handoff) = &self.handoff {
+            handoff.connection_ended(peer, error.is_some_and(|e| !closed_by_the_client(e)));
+        }
         PostConnectionAction::Continue
+    }
+}
+
+/// Whether the connection ended because the client closed it in order (a TCP close, seen as the
+/// end of the stream without TLS' close_notify): our client closes that way when the user closes
+/// it. A dropped link never ends so: the OS notices it by keepalive or by unacknowledged data
+/// (a time-out) or by a reset. A client process that is killed also closes in order, and so
+/// counts as leaving on purpose.
+pub(crate) fn closed_by_the_client(error: &ServerError) -> bool {
+    let mut next: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(cause) = next {
+        match cause.downcast_ref::<std::io::Error>() {
+            Some(io) if io.kind() == std::io::ErrorKind::UnexpectedEof => return true,
+            // An I/O error's `source` skips the error it wraps.
+            Some(io) => next = io.get_ref().map(|inner| inner as &(dyn std::error::Error + 'static)).or_else(|| cause.source()),
+            None => next = cause.source(),
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::liveness::{Ended, KillSwitch};
+
+    struct Resume(bool);
+
+    impl crate::AllowedAccount for Resume {
+        fn allowed(&self) -> Option<rmstsc_platform::session::Sid> {
+            None
+        }
+
+        fn may_resume(&self) -> bool {
+            self.0
+        }
+    }
+
+    /// The session of a connection from 10.0.0.9 starts, resumed with the cookie or not; how its
+    /// connection ended, if it did.
+    fn start_session(resume: Option<bool>, with_cookie: bool) -> Option<Ended> {
+        let stats = Arc::new(ServerStats::default());
+        let connections = Arc::new(Connections::default());
+        let peer: SocketAddr = "10.0.0.9:50000".parse().unwrap();
+        let kill = Arc::new(KillSwitch::new(stats.clone()));
+        connections.opened(peer, &kill);
+        let mut hooks = Hooks {
+            resume: resume.map(|r| Arc::new(Resume(r)) as Arc<dyn crate::AllowedAccount>),
+            throttle: Arc::new(Mutex::new(LogonThrottle::new(crate::ThrottlePolicy::default()))),
+            stats,
+            injector: None,
+            connections,
+            handoff: None,
+        };
+        let mut info = ConnectionInfo::new(0x409, ironrdp_pdu::gcc::KeyboardType::IBM_ENHANCED, String::new());
+        info.peer_addr = Some(peer);
+        info.auto_reconnect = with_cookie;
+        hooks.on_connection_info(&info);
+        kill.ended()
+    }
+
+    #[test]
+    fn only_an_orderly_close_by_the_client_counts_as_leaving_on_purpose() {
+        use ironrdp_server::ServerErrorExt as _;
+        use std::io::{Error, ErrorKind};
+        let ended = |kind| ServerError::io("read", Error::new(kind, "test"));
+        assert!(closed_by_the_client(&ended(ErrorKind::UnexpectedEof)));
+        for dropped in [ErrorKind::TimedOut, ErrorKind::ConnectionReset, ErrorKind::ConnectionAborted, ErrorKind::BrokenPipe] {
+            assert!(!closed_by_the_client(&ended(dropped)), "{dropped:?}");
+        }
+        // Wrapped in another error, as the connector's read wraps rustls' end of stream.
+        let wrapped = ServerError::io("read", Error::other(Error::new(ErrorKind::UnexpectedEof, "peer closed connection without sending TLS close_notify")));
+        assert!(closed_by_the_client(&wrapped));
+    }
+
+    #[test]
+    fn a_session_resumed_with_the_cookie_is_ended_unless_its_account_still_owns_the_session() {
+        assert_eq!(start_session(Some(false), true), Some(Ended::ByService), "resumed, account gone: ended");
+        assert_eq!(start_session(Some(true), true), None, "resumed by the account that owns the session");
+        assert_eq!(start_session(Some(false), false), None, "a logon checked as usual is not touched");
+        assert_eq!(start_session(None, true), None, "plan 5's rule: one account, the cookie is kept as it was");
     }
 }

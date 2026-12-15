@@ -193,7 +193,7 @@ fn exit_code(reason: StopReason) -> u8 {
         StopReason::UserClosed => 0,
         StopReason::AuthFailed => 2,
         StopReason::NegotiationFailed | StopReason::ConnectRejected | StopReason::CertificateRejected => 3,
-        StopReason::ServerClosed => 4,
+        StopReason::ServerClosed(_) => 4,
         StopReason::AttemptsExhausted | StopReason::OutageTooLong => 5,
     }
 }

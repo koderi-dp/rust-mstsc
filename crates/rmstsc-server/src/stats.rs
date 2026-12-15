@@ -26,6 +26,9 @@ pub struct ServerStats {
     /// Sessions ended because the client acknowledged no graphics frame for the stall limit while
     /// its window was full.
     pub sessions_ended_frames_unacknowledged: AtomicU64,
+    /// Sessions the service ended because the account that logged on no longer owns the session
+    /// it serves.
+    pub sessions_ended_by_service: AtomicU64,
     /// Keyboard events received (any kind).
     pub keyboard_events: AtomicU64,
     /// Mouse events received (any kind).

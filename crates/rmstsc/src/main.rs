@@ -19,7 +19,7 @@ fn exit_code(reason: StopReason) -> u8 {
         StopReason::UserClosed => 0,
         StopReason::AuthFailed => 2,
         StopReason::NegotiationFailed | StopReason::ConnectRejected | StopReason::CertificateRejected => 3,
-        StopReason::ServerClosed => 4,
+        StopReason::ServerClosed(_) => 4,
         StopReason::AttemptsExhausted | StopReason::OutageTooLong => 5,
     }
 }
@@ -111,6 +111,8 @@ async fn run(args: Args, password: String) -> anyhow::Result<u8> {
             SessionEvent::Reconnecting { attempt, delay } => {
                 tracing::info!(attempt, delay_ms = delay.as_millis(), "reconnecting");
             }
+            // The server's reason in one sentence: logged off, disconnected, replaced, ...
+            SessionEvent::Stopped(reason @ StopReason::ServerClosed(why)) => tracing::info!(?reason, "stopped: {why}"),
             SessionEvent::Stopped(reason) => tracing::info!(?reason, "stopped"),
         }
     }

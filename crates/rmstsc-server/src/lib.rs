@@ -15,6 +15,7 @@
 //! every OS-specific part (Windows only so far).
 
 pub mod address;
+pub mod attention;
 pub mod audio;
 mod auth;
 mod certificate;
@@ -23,7 +24,9 @@ pub mod gfx;
 pub mod h264;
 mod hooks;
 pub mod input;
+pub mod link;
 mod listen;
+pub(crate) mod outage;
 pub mod liveness;
 pub mod pattern;
 pub mod pointer;
@@ -31,6 +34,9 @@ pub mod probe;
 pub mod rate;
 pub mod refine;
 pub mod screen;
+pub mod screen_copy;
+pub mod service;
+pub mod sessions;
 pub mod sound;
 mod stats;
 pub mod throttle;
@@ -44,7 +50,7 @@ use ironrdp_server::{ConnectionPolicy, RdpServer, ServerAutoReconnect};
 use tracing::{info, warn};
 
 pub use address::AddressPolicy;
-pub use auth::Authentication;
+pub use auth::{AllowedAccount, Authentication};
 pub use clipboard::{ClipboardAccess, ClipboardShare, MachineClipboard};
 pub use certificate::{default_data_dir, format_sha256};
 pub use ironrdp_server::Credentials;
@@ -126,6 +132,16 @@ impl std::fmt::Debug for InjectedSound {
     }
 }
 
+/// The service's Ctrl+Alt+Del (see `attention`), for [`ServerConfig::attention`].
+#[derive(Clone)]
+pub struct AttentionHandle(pub Arc<attention::SecureAttention>);
+
+impl std::fmt::Debug for AttentionHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AttentionHandle(..)")
+    }
+}
+
 /// Everything the server is started with.
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
@@ -165,6 +181,10 @@ pub struct ServerConfig {
     /// listening port; the graphics then go over UDP. A client without UDP, or whose UDP does not
     /// get through, stays on TCP.
     pub udp: bool,
+    /// Ctrl+Alt+Del and Ctrl+Alt+End from the client ask for the secure attention sequence here
+    /// instead of reaching the machine as keys (the service, plan 6 task 7). `None` (plan 5's
+    /// server): every key goes to the machine.
+    pub attention: Option<AttentionHandle>,
 }
 
 impl ServerConfig {
@@ -190,6 +210,7 @@ impl ServerConfig {
             sound: true,
             injected_sound: None,
             udp: true,
+            attention: None,
         }
     }
 }
@@ -243,8 +264,124 @@ impl ironrdp_server::RdpServerDisplay for AnyDisplay {
     }
 }
 
+/// Why the service ends a client's connection on purpose, told to the client (MS-RDPBCGR
+/// 2.2.5.1.1, Set Error Info) so it can say so. Every one of them is final for our client
+/// (`rmstsc-session` classifies them as the server's deliberate end, which it does not retry), as
+/// for mstsc.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndReason {
+    /// The user logged off inside the session (`ERRINFO_LOGOFF_BY_USER`).
+    LoggedOff,
+    /// Windows refused the logon after CredSSP had let it in, or it never completed (no right to
+    /// log on remotely, logon hours, a disabled account, "sign in anyway?" answered no):
+    /// `ERRINFO_SERVER_DENIED_CONNECTION`.
+    LogonRefused,
+    /// Windows disconnected the session while its user stayed logged on (an administrator, or the
+    /// account taken to the console): `ERRINFO_RPC_INITIATED_DISCONNECT`.
+    DisconnectedByWindows,
+    /// Windows' Remote Desktop service stopped or restarted, or its protocol provider went away:
+    /// the connection it knew of is gone (`ERRINFO_RPC_INITIATED_DISCONNECT`).
+    WindowsGone,
+}
+
+impl EndReason {
+    /// The code the client is sent.
+    pub fn error_info(self) -> ironrdp_server::ErrorInfo {
+        use ironrdp_pdu::rdp::server_error_info::ProtocolIndependentCode as Code;
+        ironrdp_server::ErrorInfo::ProtocolIndependentCode(match self {
+            Self::LoggedOff => Code::LogoffByUser,
+            Self::LogonRefused => Code::ServerDeniedConnection,
+            Self::DisconnectedByWindows | Self::WindowsGone => Code::RpcInitiatedDisconnect,
+        })
+    }
+}
+
+/// Ends the session of the client currently connected: its connection's reads and writes fail
+/// at once and the server goes back to waiting for clients. For the service, whose served
+/// session's account changed (see `service`). Usable from any thread.
+#[derive(Clone)]
+pub struct SessionEnder {
+    connections: Arc<liveness::Connections>,
+    disconnect: ironrdp_server::ErrorInfoDisconnectHandle,
+}
+
+impl SessionEnder {
+    /// Ends the current session, if there is one; whether there was.
+    pub fn end_current(&self) -> bool {
+        match self.connections.current() {
+            Some(kill) => {
+                kill.kill(liveness::Ended::ByService);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Ends the current session telling its client why (`reason`): the server sends the reason
+    /// and closes the connection; if it has not within [`REASON_WAIT`] (its writes stuck, or the
+    /// session not started yet), the connection is cut as by [`SessionEnder::end_current`]. Whether
+    /// there was a session.
+    pub fn end_current_with(&self, reason: EndReason) -> bool {
+        if self.disconnect.disconnect(reason.error_info()).is_err() {
+            warn!("the server is gone; the client cannot be told why its session ends");
+        }
+        let Some(kill) = self.connections.current() else { return false };
+        let kill = Arc::downgrade(&kill);
+        let spawned = std::thread::Builder::new().name("rmstsc-end-session".into()).spawn(move || {
+            std::thread::sleep(REASON_WAIT);
+            if let Some(kill) = kill.upgrade() {
+                kill.kill(liveness::Ended::ByService);
+            }
+        });
+        if spawned.is_err() {
+            warn!("cannot wait for the session to end with its reason; it is cut now");
+            return self.end_current();
+        }
+        true
+    }
+}
+
+/// How long a session ended with a reason may take to send it and close.
+pub const REASON_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The server's reconnect cookie, from outside the server, for the service, whose allowed account
+/// changes: a cookie issued to one account's client must not let it back in once another account
+/// owns the session (`ironrdp-server` skips the logon check for a verified cookie under plain
+/// HYBRID security). Usable from any thread; takes effect once the server reads its events.
+#[derive(Clone)]
+pub struct CookieControl {
+    handle: ironrdp_server::AutoReconnectCookieHandle,
+    logon_id: u32,
+}
+
+impl CookieControl {
+    /// Invalidates every cookie the server holds (the current one and the one before it) and
+    /// issues none until [`CookieControl::renew`].
+    pub fn clear(&self) {
+        if self.handle.set(None).is_err() {
+            warn!("the server is gone; its reconnect cookie cannot be cleared");
+        }
+    }
+
+    /// A new cookie with fresh random bits, which replaces any the server holds; the current
+    /// client gets it. For a logon the service has just let in.
+    pub fn renew(&self) {
+        let mut random_bits = [0u8; 16];
+        if let Err(error) = getrandom::fill(&mut random_bits) {
+            warn!(%error, "no random numbers for a new reconnect cookie; none is issued");
+            return;
+        }
+        let cookie = ServerAutoReconnect { logon_id: self.logon_id, random_bits };
+        if self.handle.set(Some(cookie)).is_err() {
+            warn!("the server is gone; no new reconnect cookie");
+        }
+    }
+}
+
 /// A bound server, ready to run.
 pub struct Server {
+    ender: SessionEnder,
+    cookies: CookieControl,
     rdp: RdpServer,
     source: listen::Listeners,
     local_addrs: Vec<SocketAddr>,
@@ -263,7 +400,9 @@ impl Server {
     /// wildcard pair, an IPv6 listener that cannot be bound (no IPv6 on the machine) is skipped
     /// with a warning; any other bind failure is an error.
     pub async fn bind(config: ServerConfig) -> anyhow::Result<Self> {
-        if matches!(config.authentication, Authentication::SessionUser) && !rmstsc_platform::logon::is_supported() {
+        if matches!(config.authentication, Authentication::SessionUser | Authentication::SessionAccount(_) | Authentication::WindowsSessions(_))
+            && !rmstsc_platform::logon::is_supported()
+        {
             anyhow::bail!("checking the session user's password is not supported on this operating system; this server cannot run here");
         }
         anyhow::ensure!(!config.listen.is_empty(), "no address to listen on");
@@ -315,9 +454,22 @@ impl Server {
 
         let validator: Arc<dyn ironrdp_server::CredentialValidator> = match &config.authentication {
             Authentication::SessionUser => Arc::new(auth::SessionUserValidator),
+            Authentication::SessionAccount(allowed) => {
+                Arc::new(auth::AllowedAccountValidator { allowed: allowed.clone(), checker: auth::PlatformAccountCheck })
+            }
+            Authentication::SessionAccountForTests { sids, allowed, .. } => {
+                Arc::new(auth::AllowedAccountValidator { allowed: allowed.clone(), checker: auth::NamedAccounts(Arc::new(sids.clone())) })
+            }
             Authentication::FixedForTests { allowed_user, .. } => {
                 Arc::new(auth::FixedValidator { allowed_user: allowed_user.clone() })
             }
+            Authentication::WindowsSessions(handoff) | Authentication::WindowsSessionsForTests { handoff, .. } => {
+                Arc::new(auth::HandoffValidator { handoff: handoff.clone() })
+            }
+        };
+        let handoff = match &config.authentication {
+            Authentication::WindowsSessions(handoff) | Authentication::WindowsSessionsForTests { handoff, .. } => Some(handoff.clone()),
+            _ => None,
         };
 
         let echo = Arc::new(Mutex::new(input::PointerEcho::default()));
@@ -391,7 +543,13 @@ impl Server {
         let builder = RdpServer::builder()
             .with_addr(local_addrs[0])
             .with_hybrid(identity.acceptor, identity.public_key)
-            .with_input_handler(input::InputHandler { stats: stats.clone(), injector: injector.clone(), echo, failing: false })
+            .with_input_handler(input::InputHandler {
+                stats: stats.clone(),
+                injector: injector.clone(),
+                echo,
+                failing: false,
+                attention: config.attention.as_ref().map(|a| input::AttentionFilter::new(a.0.clone())),
+            })
             .with_display_handler(display)
             // Built for each authenticated connection; see `clipboard` and `sound`.
             .with_cliprdr_factory(cliprdr_factory)
@@ -399,6 +557,12 @@ impl Server {
             // The graphics pipeline, offered only with H.264 on; see `gfx`.
             .with_gfx_factory(gfx_factory)
             .with_connection_handler(Some(Box::new(hooks::Hooks {
+                resume: match &config.authentication {
+                    Authentication::SessionAccount(allowed) | Authentication::SessionAccountForTests { allowed, .. } => Some(allowed.clone()),
+                    Authentication::SessionUser | Authentication::FixedForTests { .. } => None,
+                    Authentication::WindowsSessions(_) | Authentication::WindowsSessionsForTests { .. } => None,
+                },
+                handoff: handoff.clone(),
                 throttle: throttle.clone(),
                 stats: stats.clone(),
                 injector,
@@ -415,7 +579,20 @@ impl Server {
             Some(port) => builder.with_udp_transport(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))),
             None => builder,
         };
+        // In Windows sessions the session's display is made at the size the client asks for
+        // (Windows gets it with the client's data, the display driver from its size file), so the
+        // connection starts at that size too; the display changes it if it turns out otherwise.
+        let builder = match &handoff {
+            Some(_) => builder.with_honor_client_desktop_size(Some(ironrdp_server::DesktopSize { width: 3840, height: 2400 })),
+            None => builder,
+        };
         let mut rdp = builder.build();
+        // In Windows sessions a cookie goes only to a session the service vouches for (a new one
+        // for each logon's session, tied to its account: see `sessions`), and to a client that
+        // came back with a verified cookie.
+        if handoff.is_some() {
+            rdp.set_auto_reconnect_on_request(true);
+        }
         // Round trip and bandwidth measurements, which rate control reads (see `rate`); each
         // session's display updates ask for the round-trip probes (see `probe`).
         rdp.enable_autodetect();
@@ -427,7 +604,7 @@ impl Server {
         rdp.enable_heartbeat(ironrdp_server::heartbeat::HeartbeatConfig::default());
 
         match &config.authentication {
-            Authentication::SessionUser => {
+            Authentication::SessionUser | Authentication::SessionAccount(_) | Authentication::WindowsSessions(_) => {
                 // The OS checks the password inside CredSSP (Windows: Negotiate); checked above
                 // that there is a provider.
                 if let Some(backend) = rmstsc_platform::logon::credssp_backend() {
@@ -435,14 +612,20 @@ impl Server {
                     rdp.set_credssp_backend(backend);
                 }
             }
-            Authentication::FixedForTests { accounts, .. } => {
+            Authentication::FixedForTests { accounts, .. }
+            | Authentication::SessionAccountForTests { accounts, .. }
+            | Authentication::WindowsSessionsForTests { accounts, .. } => {
                 // Not `set_credentials`, which logs the credentials it is given at debug level.
                 rdp.set_credential_list(accounts.clone());
             }
         }
 
+        let ender = SessionEnder { connections: connections.clone(), disconnect: rdp.error_info_disconnect_handle() };
+        let cookies = CookieControl { handle: rdp.auto_reconnect_cookie_handle(), logon_id };
         let source = listen::Listeners::new(listeners, config.address_policy, throttle, stats.clone(), connections);
         Ok(Self {
+            ender,
+            cookies,
             rdp,
             source,
             local_addrs,
@@ -500,6 +683,18 @@ impl Server {
     /// Whether what this machine plays (or the injected sound) goes to clients that ask for audio.
     pub fn shares_sound(&self) -> bool {
         self.shares_sound
+    }
+
+    /// Ends the session of the client currently connected, from outside the server (see
+    /// [`SessionEnder`]).
+    pub fn session_ender(&self) -> SessionEnder {
+        self.ender.clone()
+    }
+
+    /// Clears or renews the server's reconnect cookie from outside the server (see
+    /// [`CookieControl`]).
+    pub fn cookie_control(&self) -> CookieControl {
+        self.cookies.clone()
     }
 
     /// Serves clients until the future is dropped or a fatal error occurs.

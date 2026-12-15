@@ -351,6 +351,414 @@ Not checked: a change of `nuck10`'s display mode during a session (the Resolutio
 desktop the window receives; no setting was changed on `nuck10`); files with `--no-clipboard`;
 a paste with Ctrl+V by a person (the scripted Explorer paste uses the same verb).
 
+## Plan 6, gate 2: upstream's provider and display driver on Windows 11 Pro (2026-12-13)
+
+The question before any plan 6 code: does Windows 11 Pro accept IronRDP's TermService protocol
+provider and its display driver at all? Microsoft documents the provider interfaces for
+Windows Server only. Run on `nuck10` (Windows 11 Pro 10.0.26300 x64, memory integrity on, Secure
+Boot off, test-signing mode off), driven from the laptop over SSH. Everything was removed again
+afterwards.
+
+Built in the fork clone at the pinned commit `4af131df`, unmodified, on the ARM64 laptop for
+`x86_64-pc-windows-msvc` with toolchain 1.100.1:
+
+```
+cargo build --release --locked --target x86_64-pc-windows-msvc -p ironrdp-termsrv -p ironrdp-wtsprotocol-provider
+$env:IRONRDP_IDD_LINK='1'; cargo build --release --locked --target x86_64-pc-windows-msvc -p ironrdp-idd
+```
+
+The driver needs the Windows Driver Kit (10.0.26100, `winget install Microsoft.WindowsWDK.10.0.26100`).
+The driver package: `ironrdp_idd.dll` copied as `IronRdpIdd.dll` beside `IronRdpIdd.inf`,
+`Inf2Cat /driver:<dir> /os:10_X64`, then `signtool sign /fd sha256` on the DLL and the catalog
+with a self-signed code-signing certificate made on the laptop (`New-SelfSignedCertificate
+-Type CodeSigningCert`, key not exportable). Upstream's signing script and its downloaded test
+certificates were not used.
+
+On `nuck10`: the certificate's public part into `LocalMachine\Root` and
+`LocalMachine\TrustedPublisher`; `pnputil /add-driver IronRdpIdd.inf /install`; the listener
+`IRDP-Tcp` registered by hand with the values upstream's `install-side-by-side.ps1` writes
+(a copy of `RDP-Tcp` with `LoadableProtocol_Object={89C7ED1E-25E5-4B15-8F52-AE6DF4A5CEAF}`,
+`PortNumber=4489`, the `Pd*` values cleared, and the CLSID's `InprocServer32` pointing at the
+provider DLL); the companion `ironrdp-termsrv.exe` started as SYSTEM by a scheduled task with
+`IRONRDP_WTS_PROVIDER=1` and `IRONRDP_WTS_LISTEN_ADDR=0.0.0.0:4489`; TermService restarted. The
+client was our headless `rmstsc --port 4489 --no-udp --cert-sha256 <the companion's>` as `test`.
+
+| Check | Result |
+|---|---|
+| The three crates build for x64 with 1.100.1 | Pass. ARM64 builds and the fork's unit tests: not run |
+| `WDF_TIMER_CONFIG` in the driver against `wdftimer.h` (UMDF 2.33) | Same fields, 40 bytes. The other hand-written structures: not compared |
+| Windows 11 Pro loads the provider | Pass. `TerminalServices-RemoteConnectionManager`: "Listener IRDP-Tcp has started listening", "Connection from listener IRDP-Tcp will have terminal class of {89c7ed1e-…}", "WDDM graphics mode is enabled"; the same log says "RD Session Host Server role is not installed". Port 4489 owned by the companion, 3389 still by Windows |
+| The driver package without test-signing mode | Pass: "Driver package added successfully", no reboot. Per session a device `SWD\REMOTEDISPLAYENUM\IRONRDPIDD&SESSIONID_000n`, status OK, in its own `WUDFHost.exe` |
+| A logon with user `test` and no domain | Fails after CredSSP succeeds: Security 4624 type 3 (NTLM, `nuck10\test`), then 4625 type 10 with status `0xC000006D`, sub-status `0xC0000064` (no such user), domain `-`; Windows' text: "The username or password is incorrect. Try again." The session stays at the logon screen |
+| The same with `--domain nuck10`, while `test` is active at the console | The logon is accepted (4624 type 10), then the new session shows "Another user is signed in. If you continue, they'll be disconnected. Do you want to sign in anyway?" and is ended after 30 s (reason code 12). The companion shows nothing before logon, so the client received 0 frames and could not answer. Twice |
+| The same after `tsdiscon` of the console session | Pass: "Session logon succeeded", Explorer in a new session 4 (`irdp-tcp#0`, Active), display 1280 x 720 on the IronRDP driver, 169 bitmap frames in 100 s of an idle desktop. The account's older session 2 stayed disconnected beside it, although `fSingleSessionPerUser=1` |
+| Disconnect, then a new logon | The session stays (Disc). The new logon got a temporary session 6, then "Session reconnection succeeded" for session 4, and session 6 was gone |
+| Logoff of the session | The connection ends; our client's reconnect made a fresh session 5 |
+| Plan 5's `rmstsc-server` inside the provider-made session (started with the user's token, port 3391) | Pass: "capturing the screen display=\\.\DISPLAY2 width=1280 height=720", Intel Quick Sync on the GPU, AVC420, UDP in use, clipboard shared. One frame in 24 s (nothing moved); frames per second under motion not measured. Started by a scheduled task with `/it` it landed in the disconnected session 2 instead and reported "no display is attached to the desktop" |
+| Channels TermService asked the provider for | `RDPDR`, `RDCamera_Device_Enumerator` (a 3 s timeout each time), `PNPDR`, `URBDRC`, `TextInput_ServerToClientDVC`: all refused, the logon completed |
+| The machine's keyboard and mouse devices | "GetInputHandles: failed to open pointer device handle" (`nuck10` has no mouse); the logon went on. Input through the provider: not tried |
+| The password in the provider's and companion's logs | Not present (searched). User names and client addresses are |
+| Undo | Listener, CLSID, TermService's `Environment` value, driver package and device nodes, certificate, firewall rules, tasks and files removed; TermService restarted. The `WinStations` registry export is byte-identical to the one taken before. `test`'s session back at the console with `tscon 2 /dest:console` from a SYSTEM task; plan 5's server on 3390 sends H.264 again |
+
+Control-pipe commands seen, by kind: `start_listen`, `wait_for_incoming` (every 350 ms),
+`accept_connection`, `get_connection_credentials` (several per connection),
+`set_capture_session_id` (from four callbacks), `get_remote_app_settings` (about 25 per
+connection), `open_virtual_channel`, `close_connection`; a broken connection is reported as the
+answer to `wait_for_incoming`.
+
+Not checked: mstsc against the listener; input, sound and clipboard through the provider; a
+second account while the first is connected; an account without the right to log on remotely;
+`SendSAS` into the session; the TermService trace; capture as SYSTEM or on the logon desktop of
+such a session; the same on a released Windows 11 build (`nuck10` runs an Insider build).
+
+Left on the machines: `C:\rmstsc-gate2` on `nuck10` (the registry and driver lists from before,
+the logs); on the laptop the Driver Kit and the certificate "CN=rmstsc gate2 test driver
+signing" in the user's personal store.
+
+## Plan 6: capture and encode as SYSTEM in a user's session (2026-12-13)
+
+The service of plan 6 runs as SYSTEM in session 0 and starts its screen agent inside the
+session it serves. `just system-test` runs the tests that need SYSTEM on `nuck10`: it builds
+`rmstsc-platform`'s test binary for x64, copies it over SSH and runs the ignored tests from a
+one-off scheduled task as SYSTEM. `test` was logged on at the console (session 2).
+
+| Check | Result |
+|---|---|
+| A program started as SYSTEM from session 0 lands in the console session | Pass: its token is `S-1-5-18`, its session 2, its desktop `Default`; it inherited no handle and no variable |
+| A program started as the session's user | Pass: runs as `test` in session 2, with that user's environment and nothing of the parent's |
+| `LockWorkStation` called from session 0 | Refused, as expected: a session is locked from inside it |
+| Desktop Duplication and the GPU encoder in the SYSTEM program | Pass: `\\.\DISPLAY1` 2560 x 1600, first frame after 28 ms, Intel Quick Sync with GPU input, one key frame of 51 791 bytes in 9.7 ms |
+| The same with `nuck10`'s display asleep | Skipped by the test: "Windows refused to duplicate the screen: the display is off (asleep)". It passed after a client of plan 5's server on 3390 had woken the display |
+
+Not checked: capture as SYSTEM on the lock screen or a UAC prompt (the secure desktop); the
+same inside a session made through the provider; frames per second.
+
+## Plan 6: the link between the service and its agents (2026-12-14)
+
+The service asks an agent in the session for frames and sends it input over a link
+(`rmstsc-server`, module `link`). On the laptop (ARM64): `just check`, `just test` (the server's
+unit tests: 124 passed) and `just e2e` (51 passed in `e2e_server`, with the test pattern behind
+an agent loop for bitmaps and for H.264) pass.
+
+The delay one frame request adds over a real named pipe, measured with
+`cargo test -p rmstsc-server --lib -- --ignored one_frame_request_over_a_named_pipe --nocapture`
+(an encode request answered with 30 KB, 2000 round trips between two threads, debug build):
+median 48 µs, 99th percentile 126 µs, largest 259 µs. The limit was 500 µs at the median.
+
+Not checked: the link between two processes in different sessions (it comes with the service);
+Linux (CI).
+
+## Plan 6: the service on `nuck10` (2026-12-14)
+
+`rmstsc-server` as a Windows service with its hidden development switch
+(`--dev-console-session`: it serves the console session, to that session's account only). x64
+release build copied to `C:\Program Files\rmstsc-server`; `test` logged on at the console.
+
+| Check | Result |
+|---|---|
+| `just system-test` (as SYSTEM in session 0) | Pass, 6 tests: a temporary service is installed, runs, stops and is removed; a program started as SYSTEM or as the user lands where it should; capture and Quick Sync as SYSTEM; the real `agent` started through the real pipe sends an encoded key frame (29 834 bytes) and exits after the service's goodbye |
+| `rmstsc-server install --firewall --dev-console-session` | Service `rmstsc-server`, automatic start, LocalSystem, command line `... service --port 3391 --dev-console-session`; `C:\ProgramData\rmstsc-server` with SYSTEM and Administrators only; rules `rmstsc-server-TCP-In` and `-UDP-In` for port 3391, profiles Domain and Private |
+| `sc start` | Running within 4 s; the log names the certificate's fingerprint and "serving this session; only its account may log on session=2 account=nuck10\test"; `fingerprint` prints the same value |
+| Our headless client, `--port 3391 --h264`, as `test`, 30 s | Connected, UDP in use. The service (SYSTEM, session 0) started the agent (SYSTEM, session 2); the agent captured `\\.\DISPLAY1` 2560 x 1600 and encoded on Intel Quick Sync. One frame (nothing moved) |
+| `sc stop` | Stopped in 0.1 s; "releasing held keys and ending the screen agent"; no process of the service left |
+| `uninstall --firewall --remove-data` | The list of services and the list of firewall rules are the same as before the install; no data directory, no registry key |
+
+Seen and not yet dealt with: before the first agent is linked the service logs "cannot read the
+display's size; using the last one seen", and the client's session starts at 1024 x 768 before
+it is told the real size.
+
+Not checked: frames per second and input through the service; a restart of the machine with
+the service installed; the service's restart after a crash; another account at the console;
+the lock screen and UAC (the secure desktop is the next piece of work).
+
+## Plan 6: the lock screen and Ctrl+Alt+Del through the service (2026-12-14)
+
+The service installed on `nuck10` with `--dev-console-session --allow-ctrl-alt-del`; our headless
+client connected on port 3391 as `test`. The headless client sends no keys, so everything that
+needs typing is still open.
+
+| Check | Result |
+|---|---|
+| `install --allow-ctrl-alt-del` | `SoftwareSASGeneration` set to 1 (it was absent); `sas-policy-before.txt` in the data directory holds `absent` |
+| The session locked while the client is connected (`LockWorkStation` started in the session) | The agent followed the input desktop to the secure desktop within 25 ms of losing the capture and opened Desktop Duplication there (no GDI copies needed), with a new key frame; 0.4 s later Windows gave the input back to the user's desktop, where the lock screen's picture is shown, and the agent followed again. The client stayed connected, 14 frames in 70 s |
+| A UAC prompt while the client is connected | Not a test of the secure desktop on this machine: `nuck10` has `PromptOnSecureDesktop` 0, so the prompt is an ordinary window. The agent did not switch, the client stayed connected |
+| `uninstall --firewall --remove-data` | The policy is absent again: the whole `Policies\System` key, the list of services and the list of firewall rules are the same as before |
+
+Not checked (needs a client that types: our window, by hand): Ctrl+Alt+End and Ctrl+Alt+Del
+bringing up the security screen, the password typed on the lock screen, a UAC prompt on the
+secure desktop accepted from the client (on a machine that shows it there), no stuck Ctrl or
+Alt afterwards, the GDI copies (never used here), frames per second on the secure desktop.
+
+## Plan 6: clipboard and sound through the user agent (2026-12-14)
+
+The service installed on `nuck10` with `--dev-console-session`; `test` logged on at the console.
+Our window client on the laptop connected on port 3391 as `test`, started and ended by a script
+(nobody typed or listened).
+
+| Check | Result |
+|---|---|
+| `just system-test the_user_agent_started_as_the_console_user` (as SYSTEM in session 0) | Pass: the real `agent --user` started as `test` in session 2 over the real pipe, linked, shared the clipboard, opened a sound capture (48 kHz, 2 channels, float) and ended after the goodbye |
+| Processes | Without a client: the service (session 0) and the screen agent (session 2). With a client: also `agent --user` in session 2. After the client left: the user agent ended within 15 ms of the service's notice |
+| Text, laptop to `nuck10` | A text put on the laptop's clipboard was read from the clipboard in `test`'s session |
+| Text, `nuck10` to laptop | A text put on the clipboard in `test`'s session was read from the laptop's clipboard |
+| A sound played in `test`'s session (`tada.wav`) | The client opened its playback device when the sound started. Not listened to |
+| The user agent killed during a session | A new one was linked 50 ms after the service noticed; the client stayed connected and a text copied afterwards arrived on `nuck10` |
+| The user agent's log (`%LOCALAPPDATA%\rmstsc-server\user-agent.log` of `test`) | Written by the agent as the user; start, shares and captures by number, no clipboard contents |
+| `uninstall --firewall --remove-data` | Service, firewall rules and data directory removed |
+
+Seen and not yet dealt with: the user agent's log stays in the user's profile after the
+uninstall; the agent's log shows two sound captures opened half a second apart at the start of
+a session.
+
+Not checked: an image and a file each way, the sound heard, a logoff and another logon during
+or between client sessions, a client whose account is not the one logged on, the clipboard and
+sound paused while the secure desktop is in front (not wired yet).
+
+## Plan 6: a logon through our service becomes a Windows session (2026-12-14)
+
+Our service (`rmstsc-server service`, no development switch) with the fork's provider at
+`58d5f6ef` inside TermService on `nuck10`, and gate 2's signed driver package. Registered by
+hand as in gate 2: listener `RMSTSC-Tcp` (a copy of `RDP-Tcp` with the provider's CLSID, port
+3391, the `Pd*` values cleared), the CLSID's `InprocServer32`, the driver with `pnputil`,
+`C:\ProgramData\IronRDPDisplay` with upstream's access list, the provider's debug log through
+TermService's `Environment`; TermService restarted. The client was our window, started by a
+script as `test` without a domain, 1280 x 800. Everything was removed again afterwards.
+
+| Check | Result |
+|---|---|
+| The provider against our control pipe | It talks to it: no refusal of the pipe's owner in the provider's log, no refused caller in ours. "Listener RMSTSC-Tcp has started listening"; 3389 stayed with Windows |
+| A logon as `test` with no domain | Windows logged `4624` type 10 for `nuck10\test`: the domain was filled in. Gate 2's "no such user" did not occur |
+| The order in our log | A logon passed CredSSP, Windows took it, the credentials were handed over, Windows named the session (0.4 s after CredSSP), the display's size was asked for, the screen agent started in the session (1 s) and captured `\\.\DISPLAY1` at 1280 x 800 with Quick Sync |
+| With `test` active at the console | The client saw the logon desktop of the new session with "Another user is signed in ... sign in anyway?" and its Yes and No buttons, which gate 2's companion could not show. After Yes: "Please wait for nuck10\test to respond" |
+| With `test`'s console session disconnected | Logged on in 0.4 s to a new session 8; the client saw the desktop (taskbar, icons). The user agent started in it. The older session 2 stayed disconnected beside it, as in gate 2 |
+| Channels Windows asked for | `RDPDR`, `RDCamera_Device_Enumerator`, `PNPDR`, `URBDRC`, `TextInput_ServerToClientDVC` refused; the logon completed |
+| The client leaves | Windows is told the connection broke and closes it; both agents end; the session stays, disconnected |
+| Commands in the provider's log (two logons, 6 minutes) | `start_listen` 1, `wait_for_incoming` 1074, `accept_connection` 6, `get_connection_credentials` 4, `get_remote_app_settings` 178, `set_capture_session_id` 14, `open_virtual_channel` 14, `close_connection` 4 |
+| The password in the provider's and our logs | Not present (searched) |
+| Undo | The `WinStations` registry export is byte-identical to the one taken before; services and firewall rules the same; no driver package, no `Environment` value; 3389 listens; `test`'s session 2 back at the console, not locked; plan 5's server still runs in it |
+
+Seen and not yet dealt with:
+
+- The service's first start failed with "cannot listen on 0.0.0.0:3391: only one usage of each
+  socket address"; the service manager started it again 5 s later and it listened. What held
+  the port is not known.
+- Sound in the new session: "the user agent's sound capture failed" (`0x80040154`, then
+  `0x80070057`), every second. A session made this way has no sound output device.
+- Before the agent is linked the service logs "cannot read the display's size", "cannot keep
+  the display on" and "the system refused injected input"; at the end "the H.264 encoder
+  failed ... no new H.264 encoder" as an error, although only the client left.
+- The provider's log: "Failed to create AgileReference for connection callback", no pointer
+  device (no mouse on `nuck10`), and it could not start `WUDFRd` (access denied). The logon
+  went on.
+
+Not checked: typing and the mouse in the session beyond one click; the clipboard there; a
+resize; rejoining a disconnected session; a second account; a wrong password against this
+mode; the control pipe's owner read by the SYSTEM test; frames per second; mstsc.
+
+Left on `nuck10`: `C:\rmstsc-t11` (the lists from before, the logs, the builds and scripts).
+
+## Plan 6: the lifecycle of a Windows session's connection (2026-12-14)
+
+The same set-up as the section above, with the service's build of commit `1e06ed9`. `test`'s
+console session was disconnected first (`tsdiscon 2`), so no logon met the "sign in anyway"
+prompt. Our window as `test`, started and ended by a script. A dropped link was made by
+disabling the service's two firewall rules on `nuck10` for a while: packets stop both ways and
+no socket is closed. Everything was removed again afterwards.
+
+| Check | Result |
+|---|---|
+| The client is closed | Windows is told at once and closes the connection; both agents end; the session stays, disconnected |
+| The next logon of the same account | Windows names a temporary session, then 0.4 to 0.5 s later the account's existing session made through our listener; the screen agent follows. The session of the same account that came from the console stays apart, disconnected |
+| A link cut for 26 s | The server noticed after 16 s and kept the session and agents, Windows not told. The client noticed after 24 s; 2.4 s after the port was back it had rejoined with its cookie ("Reconnects: 1 (last outage 4.1 s)"); the same session, no new logon in Windows |
+| A link cut for 96 s | 60 s after the server noticed, Windows was told the connection broke and the agents ended. The client was connected again 4.3 s after the port was back (outage 89.4 s), with a new logon that Windows joined to the same session |
+| A second client as the same account while the first is connected | Windows is told the first connection broke, then the new one; the first window stops with `DisconnectedByOtherconnection` and does not reconnect |
+| `logoff` of the session while the client is connected | The client's session ends with `LogoffByUser` 2.4 s later and the window stops without reconnecting; no agent process is left |
+| TermService restarted while the client is connected | The client's session ends with `RpcInitiatedDisconnect` and the window stops; the service keeps running; the next logon works |
+| Undo | As above: registry export byte-identical, services, firewall rules and drivers as before, `test`'s session 2 back at the console, not locked |
+
+Seen and not yet dealt with:
+
+- The first start of the service fails again with "cannot listen on 0.0.0.0:3391" and the
+  second, after TermService's restart, works. The likely cause, not confirmed: TermService
+  sees the new listener key the moment it is copied from `RDP-Tcp` and binds the port itself
+  until it is restarted. The install has to write the key so that this cannot happen.
+- A client closed by the script after it had reconnected was once taken for a dropped link
+  (the session then waited out part of the grace period).
+- During a logoff the service starts new agents in the session that is ending and logs "no
+  H.264 encoder for the new capture" as an error and "no user agent" as a warning.
+- At a rejoin the screen agent's first capture attempt fails with "no display is attached to
+  the desktop" and succeeds a second later.
+- The window shows the same text for every server-side end; "logged off" is only in its log.
+
+Not checked: another account while a client is connected; a logon Windows refuses; a client
+that is killed; the picture's content across a rejoin (the same windows); typing; mstsc.
+
+## Plan 6: sound in a Windows session made through our service (2026-12-14)
+
+Cause of the missing sound: Windows asks the provider which component supplies the session's
+sound device (`WTS_QUERY_AUDIOENUM_DLL`; 90 times in the earlier trials' provider log) and the
+provider answered with an empty name, so the session had no device and our user agent nothing
+to capture. Windows' own listener on `nuck10` names `rdpendp.dll` (its `AudioEnumeratorDll`
+registry value). The fork's provider now answers with that name (fork commit `fe366f9a`).
+
+Tried on `nuck10` with the same set-up as the two sections above, the window client on the
+laptop, logon as `test`:
+
+| Check | Result |
+|---|---|
+| The session's sound devices | "Remote Audio" is listed (absent before the change) |
+| Our capture | The user agent opens the loopback capture on it, 44.1 kHz stereo, about 6 s after the logon |
+| A sound played in the session (`tada.wav`, started as the session's user at 22:11:33) | The client logs that it starts playing audio at 22:11:35; heard on the laptop by the user |
+| Windows' own sound channel (`RDPSND`) | Never asked for; sound goes through our user agent, as on the console |
+| Undo | Registry, services, firewall rules and drivers the same as before; `test`'s session back at the console |
+
+Seen, not fixed: the user agent is started two or three times within about 4 s at each logon
+before one stays; until it is up the service logs once a second that the sound cannot be
+captured; one "the screen cannot be captured for now" right after the logon, while the lock
+screen hands over to the desktop.
+
+Not checked: the sound's delay and quality by measurement, a second logon into the same session
+after a logoff, another account, the microphone ("Remote Audio" for recording).
+
+## Plan 6: a logon takes over the account's session at the console (2026-12-15)
+
+A logon through our service joins the account's session that is at the console, and the
+console is left at Windows' sign-in screen. Windows does this itself with the pinned provider
+(`fe366f9a`), which leaves the choice of session to Windows; no code changed.
+
+Tried on `nuck10` with the same set-up as the sections above, the window client on the laptop,
+logon as `test`. `test`'s standing session (2, made through Windows' own Remote Desktop) was
+disconnected first.
+
+| Step | Result |
+|---|---|
+| A logon through our service | A new session (15) for `test` |
+| That session moved to the console (`tscon 15 /dest:console`) | Windows' log: reconnection succeeded, source LOCAL |
+| A second logon through our service | Windows' log: session 15 disconnected from the console (reason 5), "Session reconnection succeeded" for session 15; the client shows its desktop; no further session for `test` |
+| The console afterwards | A fresh session (17) with no user, state "Conn": the sign-in screen. Read from the session list; nobody looked at the monitor |
+| Undo | Registry, services, firewall rules and drivers the same as before; `test`'s session 2 back at the console |
+
+The rule behind it, read from the disassembly of `lsm.dll` and `termsrv.dll` 10.0.26100.10248
+(no symbols): Windows marks a session with the protocol of the first remote connection that
+joins it and afterwards lets only that protocol join again
+(`IsTerminalCompatibleToSession`: "Terminal protocol is different from the one the session was
+tainted with"). The mark is the listener's protocol class; Windows' own two classes count as
+one, "RDP". The console carries no mark and may always take a session back.
+
+Limits that follow:
+
+- A session that Windows' own Remote Desktop has joined cannot be joined through our service,
+  and the other way round, until it is logged off. Seen with session 2: with a provider that
+  names it, the client shows "The target session is incompatible with the current session."
+  With the pinned provider Windows passes it over; while it is active at the console the logon
+  screen asks "Another user is signed in. If you continue, they'll be disconnected."
+- This is why earlier trials never joined session 2: `nuck10` has no keyboard, so that session
+  was made through Windows' own Remote Desktop.
+
+Tried and dropped (two local fork commits, not pushed, not pinned): a provider that names the
+account's sessions itself. Windows asks for them with a null array first and expects
+`ERROR_INSUFFICIENT_BUFFER` with the count; answering success made TermService read a null
+array and crash once on `nuck10` (it restarted by itself). With the right answer Windows gets
+the list but still applies the rule above, so it gains nothing over Windows' own choice. A
+provider that asks for the "RDP Hybrid Terminal" type is not asked for sessions at all and
+gets a second session for the account.
+
+Not checked: a session started at a physical keyboard (from the code it carries no mark and
+should be joined; `nuck10` has no keyboard), the monitor itself during a takeover, the console
+taking the session back by a local sign-in, another account at the console.
+
+## Plan 6: install, uninstall and recover for Windows sessions (2026-12-15)
+
+`rmstsc-server install` now puts the parts Windows sessions need on the machine itself (commit
+`888675e`); the scripts of the earlier trials are no longer needed. Tried on `nuck10`: the
+program, the pinned provider (`fe366f9a`) and the driver package copied to
+`C:\Program Files\rmstsc-server`, the driver the same build as before, signed again with a new
+certificate (`CN=rmstsc driver signing`, code signing only, RSA 3072, made on the laptop, key
+not exportable, valid until 2031-12-15; SHA-1 `4040800280EDB194DC0D97946C640E14EF40893A`).
+
+| Step | Result |
+|---|---|
+| `install --firewall --trust-driver-certificate --restart-termservice` | Exit 0. Record written first; service, two firewall rules, the provider's class, `C:\ProgramData\IronRDPDisplay`, the certificate in `Root` and `TrustedPublisher`, the driver package (accepted, published as `oem22.inf`), the listener `RMSTSC-Tcp`; TermService restarted |
+| `sc start rmstsc-server` | Running and listening on 3391 at its first start; no "cannot listen" in its log (seen twice with the scripts). 3389 still listens |
+| A logon as `test` from the laptop's window client | Windows' log: session logon succeeded, session 17; the client shows the desktop |
+| `recover` | Removes the listener key only; says TermService must be restarted |
+| `uninstall --firewall --remove-data --restart-termservice` | Exit 0. Listener "already gone"; TermService restarted; the session's display device and the driver package removed; the certificate out of both stores; the directory, the class, the rules, the service's files and the data directory removed |
+| The machine afterwards against a snapshot taken before | The same in all eleven: the `WinStations` and `TermService` registry exports, the provider's class, the driver store's list, services, firewall rules, both certificate stores' thumbprints, the two directories, the Ctrl+Alt+Del policy. `test`'s session 2 back at the console |
+
+The port problem at the first start did not show once; one run does not prove the cause (the
+listener key is now written disabled, with our values, and enabled last).
+
+Not checked: install without `--restart-termservice` followed by a restart by hand; uninstall
+without the restart while a session still uses the driver; a failing step in the middle of a
+real install (covered by the tests against the fake only); a certificate that is refused;
+install over a leftover of the earlier scripts; `recover` with the service broken.
+
+## Plan 6: the clipboard in a Windows session made through our service (2026-12-15)
+
+The service installed on `nuck10` with its own `install` (the section above), the window client
+on the laptop logged on as `test` into a Windows session of its own. Everything scripted: a
+probe sets or reads the clipboard on the laptop and, started as `test` inside the session, in
+the session. A file's contents are read the way a paste reads them (`FileContents` through the
+clipboard's data object), not through a file path.
+
+| Direction | Text | Image (320 x 200, two colours) | File |
+|---|---|---|---|
+| Laptop to session, copied before connecting | Pass | Pass: same size, both colours | Pass: name, 34,000 bytes, same SHA-256 |
+| Session to laptop, copied during the session | Pass | Pass: same size, both colours | Pass: name, 36,000 bytes, same SHA-256 |
+
+Seen:
+
+- A copy made on the laptop while the client's window stays in front is mostly not announced:
+  text arrived twice, an image and a file never. The same steps against plan 5's server in the
+  console session behave the same (there not even the text), so this is the client's known rule
+  (as in mstsc, local copies made while the window is active are not sent; a script cannot move
+  the activation), not something of Windows sessions.
+- In the session the probe's `SetText`, `SetImage` and `SetFileDropList` often report "Requested
+  Clipboard operation did not succeed" although the copy took effect and arrived. The same with
+  plan 5's server. Likely our clipboard sharing has the clipboard open at the moment .NET checks
+  its own copy; not looked into.
+- The user agent is still started twice at each connection (3 s apart).
+
+Uninstalled afterwards; the machine the same as the snapshot in all eleven comparisons.
+
+Not checked: by hand with Explorer and a real paste, a folder or several files, a large file,
+a copy on the laptop after switching away from the client and back, the clipboard while the
+lock screen or a UAC prompt is in front (not wired yet).
+
+## Plan 6: the last parts together (2026-12-15)
+
+The folder built by `just windows-sessions-package` (the program, the provider and the display
+driver of fork commit `1849c7f6`, the driver signed with `CN=rmstsc driver signing`) installed
+on `nuck10` with `install --firewall --trust-driver-certificate --restart-termservice`; the
+window client on the laptop, logons as `test`.
+
+| Check | Result |
+|---|---|
+| The hardened driver | Accepted by `pnputil`, loaded, the session's picture as before (H.264 from Intel Quick Sync, UDP in use) |
+| The driver's log | Not written: the file left by the earlier driver (`C:\ProgramData\IronRDP\Idd\ironrdp-idd-debug.log`, 264,274 bytes) had the same size after three logons |
+| One user agent per logon | One started at each of three logons (two or three before); the sound capture opened 6 to 7 s after the logon, logged once ("the sound can be captured again lasted_s=7.0") |
+| Text from the session to the laptop | Pass |
+| The session locked (`LockWorkStation` started in it) | The service logs "the secure desktop is in front: the user's clipboard and sound are paused" 1.5 s after the lock |
+| A text copied in the session while locked | Did not reach the laptop (its clipboard kept the text fetched before the lock) |
+| The session logged off (`logoff <id>` by the administrator) | The service ends the client's connection with "LoggedOff"; the client logs `session ended ... end=ServerClosed(LoggedOff)` and keeps its window open with its message |
+| Uninstall | The machine the same as the snapshot in all eleven comparisons; `test`'s session 2 back at the console |
+
+Seen, not fixed:
+
+- At a logoff the user agent dies with the session and the service starts another, which lives
+  a second or two until the service hears of the logoff (one warning, "the agent ended before
+  it connected", exit code 0xC0000142).
+- At the pause the laptop's clipboard is not emptied if it already fetched the text; nothing
+  new arrives.
+- `Start-Process logoff.exe` inside the locked session did not log it off (not looked into;
+  the administrator's `logoff` did).
+- The earlier driver's log file stays on `nuck10`; nothing of ours removes it.
+
+Not checked: the client's message on screen (the log line and the tests only), unlocking
+through the client and the sharing going on in the same connection, a UAC prompt,
+Ctrl+Alt+End, the sound stopping and returning around a lock by ear, the driver's log turned
+on, the ARM64 driver loaded anywhere.
+
 ## Hardware inventory
 
 For plans 2, 3, 5 and 8. Reported only; no code uses it yet.
