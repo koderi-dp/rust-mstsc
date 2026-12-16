@@ -188,7 +188,7 @@ reconnect, the three release archives of `v0.1.0` (built, not downloaded and run
 
 Snapdragon laptop (Adreno X2-90) against the test VM (`nuck10.lan`, Windows 11, pinned
 certificate), window client. Details and the tables behind these rows are in
-`docs/superpowers/plans/2026-12-10-hardware-decode.md`.
+`docs/plans/03-hardware-decode.md`.
 
 | What | Result |
 |---|---|
@@ -216,7 +216,7 @@ frames per second with GPU decode over UDP; one of four default runs ended by th
 Merged into `master` on 2026-12-12 (pull request 9, merge commit `9249eb1`); IronRDP from
 the fork at `4af131df` (the first tables below were measured at `658bf387`). Server: `rmstsc-server` on `nuck10` (inventory below), started in the
 desktop session; client: the Snapdragon laptop. Details and the tables behind these rows are in
-`docs/superpowers/plans/2026-12-11-standalone-server.md`.
+`docs/plans/05-standalone-server.md`.
 
 Automated checks:
 
@@ -762,7 +762,7 @@ on, the ARM64 driver loaded anywhere.
 ## Plan 7, gate: `quinn` in our build (2026-12-15)
 
 The question before any product code of plan 7
-(`docs/superpowers/plans/2026-12-15-own-transport.md`): does `quinn` work in our build, with the
+(`docs/plans/07-own-transport.md`): does `quinn` work in our build, with the
 TLS provider we have, and do the things the design leans on. Snapdragon laptop (Windows 11
 ARM64), toolchain 1.100.1. `quinn` 0.11.12 as a test-only dependency of `rmstsc-session`, without
 default features, with `rustls-aws-lc-rs` and `runtime-tokio`. Tests in

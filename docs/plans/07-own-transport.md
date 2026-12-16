@@ -1068,7 +1068,7 @@ gone.
   (falls back once, then stays on TCP); 30 minutes of ordinary use.
 - [ ] `docs/verification.md`: a section per task with what was run. `docs/reference.md`: the
   flags, the port, the firewall rule, the metrics. `CLAUDE.md`: the pin sentence, "Known
-  limits", "State and next", a rule that a pause never logs on. `docs/05-roadmap.md`: plan 7's
+  limits", "State and next", a rule that a pause never logs on. `docs/roadmap.md`: plan 7's
   row and the direction section replaced by a pointer here. Wording shown to the user first.
 
 **Done:** merged into `master` by pull request after the user's review.

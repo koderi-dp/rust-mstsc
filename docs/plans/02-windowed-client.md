@@ -1,6 +1,6 @@
 # Windowed Client Implementation Plan (plan 2)
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> Steps use checkbox (`- [ ]`) syntax for tracking.
 
 > **Status: ready (2026-12-09).** The four open decisions were answered by the user on 2026-12-09; see "Decisions" at the end.
 
@@ -34,7 +34,7 @@ Rules:
 
 **Tech Stack:** Rust 1.100.1 (was 1.94.1 until 2026-12-10), IronRDP at `5f0c63d7db4e93ec759afaef003a968358e7eec2` (features `rustls`, `clipboard`, `sound`), `ironrdp-input` (same commit), winit 0.30.13, wgpu 29.0.4, egui / egui-wgpu / egui-winit 0.35.0, `keyring` 4.2.0 (feature `v1`, which keyring 4 requires and which includes the Windows Credential Manager store; Rust 1.88+), `windows` crate (platform crate only), tokio, tracing, just, GitHub Actions.
 
-**Spec and references:** `docs/05-roadmap.md` (plan 2), `docs/03-mstsc-gpu-pipeline.md` (section 3, present resilience), IronRDP's own viewer at the pinned commit (`crates/ironrdp-viewer`: `keymap.rs`, `clipboard.rs`, `app.rs`, `main.rs`), which uses the same winit version and shows how IronRDP expects input, cursor, clipboard and resize to be wired.
+**Spec and references:** `docs/roadmap.md` (plan 2), `docs/research/mstsc-gpu-pipeline.md` (section 3, present resilience), IronRDP's own viewer at the pinned commit (`crates/ironrdp-viewer`: `keymap.rs`, `clipboard.rs`, `app.rs`, `main.rs`), which uses the same winit version and shows how IronRDP expects input, cursor, clipboard and resize to be wired.
 
 ## Facts checked while writing this plan (2026-12-09)
 

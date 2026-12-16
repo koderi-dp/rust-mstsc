@@ -5,7 +5,7 @@ Written 2026-12-09, after reading IronRDP's source at commit
 
 ## Correction to the earlier survey
 
-`02-rust-building-blocks-survey.md` was written from IronRDP's README. The
+`research/rust-building-blocks-survey.md` was written from IronRDP's README. The
 source tree shows far more already exists, so several "gaps" in that document
 are wrong:
 
@@ -68,8 +68,8 @@ Each plan produces working, testable software on its own.
 
 | # | Plan | Result | Depends on |
 |---|---|---|---|
-| 1 | **Resilient client core** (`docs/superpowers/plans/2026-12-09-resilient-client-core.md`) | Headless client that survives link drops with backoff, credential fallback and correct stop rules; fault-injection tests; builds for x64 and ARM64 | none |
-| 2 | Windowed client (`docs/superpowers/plans/2026-12-09-windowed-client.md`) | Daily-usable on Windows x64 and ARM64: `winit` window, keyboard (scancodes) and mouse, clipboard, audio, system keys in fullscreen; software-decoded frames uploaded to a `wgpu` texture; scaling in a shader; `egui` connection dialog with optional Windows Credential Manager. CI on GitHub Actions builds and tests Windows and Linux; Linux features follow after Windows | 1 |
+| 1 | **Resilient client core** (`docs/plans/01-resilient-client-core.md`) | Headless client that survives link drops with backoff, credential fallback and correct stop rules; fault-injection tests; builds for x64 and ARM64 | none |
+| 2 | Windowed client (`docs/plans/02-windowed-client.md`) | Daily-usable on Windows x64 and ARM64: `winit` window, keyboard (scancodes) and mouse, clipboard, audio, system keys in fullscreen; software-decoded frames uploaded to a `wgpu` texture; scaling in a shader; `egui` connection dialog with optional Windows Credential Manager. CI on GitHub Actions builds and tests Windows and Linux; Linux features follow after Windows | 1 |
 | 3 | Zero-copy hardware decode | Per platform, Windows first: Media Foundation decodes to D3D11 textures shared into wgpu's DirectX 12 device, presented without CPU readback; NV12, AVC444 and deblock shaders from doc 03 in WGSL. On Windows the decoder is the same Microsoft H.264 MFT IronRDP already uses, given a D3D11 device manager (verified on Snapdragon, see `verification.md`). Then Linux (VA-API or Vulkan Video), then macOS (VideoToolbox). Platform code in the one crate allowed `unsafe`. Needs an extension to IronRDP's `H264Decoder` trait, and a way for the embedder to see which codec each update uses, both proposed upstream | 2 |
 | 4 | Transport resilience II | Heartbeat-driven drop detection, short per-phase connect timeouts, network-change detection, UDP enabled and measured, server error codes exposed (upstream change) | 1 |
 | 5 | Standalone server | `ironrdp-server` with Windows screen capture, Media Foundation H.264 encode over the graphics pipeline, input injection, clipboard, audio | 1 for test client |
@@ -78,7 +78,7 @@ Each plan produces working, testable software on its own.
 | 8 | Benchmarks against mstsc and Moonlight | Reconnect time, input-to-photon latency, frame rate, CPU and GPU load on NVIDIA, Intel and Snapdragon; mstsc as the RDP baseline, Moonlight (with a Sunshine host) as the low-latency streaming baseline | 2, 3 (7 for the transport comparison) |
 
 State on 2026-12-12: plans 1 to 5 are merged into `master`. Plan 5
-(`docs/superpowers/plans/2026-12-11-standalone-server.md`) is implemented for Windows; several
+(`docs/plans/05-standalone-server.md`) is implemented for Windows; several
 hand checks are open (`verification.md`).
 
 Plan 1 is first because resilience is the stated priority, it needs no GPU

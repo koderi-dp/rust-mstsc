@@ -51,7 +51,7 @@ just e2e     # reconnect and server tests, partly through a fault-injecting prox
 
 - [Reference](docs/reference.md): prerequisites in detail, all options, certificates, exit codes,
   the server.
-- [Roadmap](docs/05-roadmap.md): what is planned and why.
+- [Roadmap](docs/roadmap.md): what is planned and why.
 - [Verification](docs/verification.md): what has been tested, on which machines.
 
 ## Licence
