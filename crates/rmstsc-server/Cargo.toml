@@ -67,6 +67,12 @@ tokio = { workspace = true, features = ["test-util"] }
 tokio-util.workspace = true
 # The client's input, as the window sends it, in the input test.
 ironrdp-input.workspace = true
+# A client that asks for UDP over QUIC, driven step by step (`e2e_quic`): its configuration, the
+# connection sequence and RDP's TLS on a QUIC stream.
+ironrdp-client.workspace = true
+ironrdp-connector.workspace = true
+ironrdp-tls.workspace = true
+ironrdp-tokio.workspace = true
 
 [lints]
 workspace = true

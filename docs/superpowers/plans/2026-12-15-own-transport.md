@@ -722,7 +722,7 @@ flags on the wire for a supplied stream, a connector that returns an error, a re
 - [x] `--quic-port`, `--no-own-transport`; while decision 5 stands, `--own-transport` turns it
   on. `install --firewall` adds `rmstsc-server-QUIC-In` to its record and `uninstall` removes
   exactly it.
-- [ ] RDP's UDP side channel is not offered on a connection that came by QUIC.
+- [x] RDP's UDP side channel is not offered on a connection that came by QUIC.
 
 **Failing tests first:**
 
@@ -782,6 +782,13 @@ is two). Open: the last box. Over QUIC our client asks for no UDP side channel a
 up (tested), but the server still advertises it in its connection data, and would set one up
 for a client that asked over QUIC: the offer is one setting for the whole server in
 `ironrdp-server`, so turning it off per connection needs a small fork change. Linux in CI.
+
+Done 2026-12-16 (the last box): fork commit `41c10bfb`, pushed to `rmstsc/tcp-stream-hook` and
+pinned here, adds `IncomingConnection::without_udp`, for which the server neither advertises
+multitransport nor sets up a UDP transport, also for a connection that takes a session over; the
+connection source marks every QUIC connection. `no_udp_side_channel_is_offered_over_quic` drives
+an IronRDP client that asks for UDP by hand (our own client never asks over a supplied stream),
+offered it over TCP and not inside QUIC; seen to fail before QUIC connections were marked.
 
 ### Task 5: The client chooses QUIC and falls back to TCP
 

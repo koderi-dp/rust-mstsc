@@ -157,11 +157,12 @@ impl Listeners {
 
     /// The connection, ready for the server, with the options every connection gets: a kill
     /// switch and the tag; on TCP keepalive, no Nagle and a bound on stuck writes. A QUIC
-    /// connection's own rules notice a silent client (plan 7, section 8), and its logon's time
-    /// starts now.
+    /// connection's own rules notice a silent client (plan 7, section 8), its logon's time
+    /// starts now, and it is not offered RDP's UDP side channel, which has no purpose inside QUIC.
     fn incoming(&self, mut stream: Transport, peer: SocketAddr, local: Option<SocketAddr>, tag: u64) -> IncomingConnection<GuardedStream<Transport>> {
         let kill = Arc::new(KillSwitch::new(self.stats.clone()));
         self.connections.opened_tagged(peer, tag, &kill);
+        let quic = matches!(stream, Transport::Quic(_));
         let stream = match &mut stream {
             Transport::Tcp(tcp) => {
                 // RDP output is small writes the client waits for (as IronRDP's own listener does).
@@ -182,6 +183,7 @@ impl Listeners {
             }
         };
         let incoming = IncomingConnection::new(stream, TransportTls::Managed, Some(peer)).with_tag(tag);
+        let incoming = if quic { incoming.without_udp() } else { incoming };
         match local {
             Some(local) => incoming.with_local_addr(local),
             None => incoming,

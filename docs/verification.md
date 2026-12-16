@@ -829,6 +829,7 @@ Retry, a raw UDP socket that sends a captured client Initial and never answers.
 | Limits | The 17th connection at once is refused, and a 3rd from one address; room again once the 16 are closed |
 | Early data | A client that would send it gets no 0-RTT keys from the server |
 | The end of a session | Cut by the server: the QUIC connection closes with code 5; a logoff told to the client: the client stops with "logged off", connects no second time, and the connection closes with code 1; the client closing its QUIC connection ends the server's session |
+| No UDP side channel over QUIC (2026-12-16, pin `41c10bfb`) | `no_udp_side_channel_is_offered_over_quic`: an IronRDP client driven by hand that asks for UDP is offered it over TCP and not inside QUIC; seen to fail before QUIC connections were marked. In the fork: the end-to-end suite 781 (2 new, each seen to fail with the switch ignored), the server's unit tests 47 |
 | Each new test seen to fail | 15 breakages, one at a time, each caught by its test for its own reason: no Retry, no limit on waiting connections, no handshake limit, extra streams let through, datagrams offered, no session-stream limit, no logon limit, early data allowed, no close code, QUIC past the throttle, a logon letting any QUIC connection go, no QUIC firewall rule, uninstall leaving it, the flag ignored, QUIC never handed to IronRDP |
 
 Found: IronRDP shuts a connection's stream down after a deliberate end (a logoff) but keeps the
@@ -838,8 +839,7 @@ flight is two datagrams, so a Retry or a refusal goes out twice per connection.
 
 Not checked: Linux and Windows x64 (CI, with the pull request); the service with
 `--own-transport` and its firewall rule on `nuck10` (the install test runs on the fake machine
-only); a real network. The server still advertises RDP's UDP side channel to a connection that
-came by QUIC (turning that off per connection needs a fork change).
+only); a real network.
 
 ## Hardware inventory
 

@@ -382,6 +382,84 @@ async fn the_pattern_reaches_a_client_through_quic() {
     .await;
 }
 
+/// Whether the server offers RDP's UDP side channel (an Initiate Multitransport Request) to an
+/// IronRDP client that asks for it, driven step by step over `stream` up to its logon; the offer is
+/// declined. Our own client never asks over a stream it was given, so this one is driven by hand.
+async fn udp_offered_to_a_client_that_asks<S>(stream: S, client_addr: SocketAddr) -> bool
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + Sync,
+{
+    use ironrdp_client::config::{ClipboardType, ConfigBuilder, Destination};
+    use ironrdp_pdu::gcc::MultiTransportFlags;
+    use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
+    use ironrdp_pdu::rdp::multitransport::MultitransportResponsePdu;
+
+    let config = ConfigBuilder::new()
+        .with_destination(Destination::from_parts("localhost", 3389))
+        .with_username("user")
+        .with_password("pass")
+        .with_desktop_width(WIDTH)
+        .with_desktop_height(HEIGHT)
+        .with_client_build(1)
+        .with_client_dir("C:\\")
+        .with_platform(MajorPlatformType::WINDOWS)
+        .with_client_name("client")
+        .with_clipboard(ClipboardType::Disable)
+        .build()
+        .unwrap();
+    let mut connector_config = config.connector().clone();
+    connector_config.multitransport_flags = Some(MultiTransportFlags::TRANSPORT_TYPE_UDP_FECR | MultiTransportFlags::SOFT_SYNC_TCP_TO_UDP);
+    let mut connector = ironrdp_connector::ClientConnector::new(connector_config, client_addr);
+    let mut framed = ironrdp_tokio::TokioFramed::new(stream);
+    let should_upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector).await.unwrap();
+    let (tls, certificate) =
+        ironrdp_tls::upgrade_with_certificate_validation(framed.into_inner_no_leftover(), "localhost", ironrdp_tls::CertificateValidation::DangerouslyAcceptInvalidCertificate)
+            .await
+            .unwrap();
+    let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
+    let mut framed = ironrdp_tokio::TokioFramed::new(tls);
+    let public_key = ironrdp_tls::extract_tls_server_public_key(&certificate).unwrap().to_owned();
+    let mut offered = false;
+    ironrdp_tokio::connect_finalize_with_multitransport(
+        upgraded,
+        connector,
+        &mut framed,
+        &mut ironrdp_tokio::reqwest::ReqwestNetworkClient::new(),
+        "localhost".into(),
+        public_key,
+        None,
+        async |_request, _soft_sync| {
+            offered = true;
+            Ok(ironrdp_connector::MultitransportResult::Failure(MultitransportResponsePdu::E_ABORT))
+        },
+    )
+    .await
+    .and_then(ironrdp_connector::ConnectionOutcome::into_connected)
+    .expect("the client logs on");
+    offered
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_udp_side_channel_is_offered_over_quic() {
+    limit(async {
+        let server = spawn_server(|_| {}).await;
+        // Over TCP the same client is offered it: it asks, and the server has UDP on.
+        let tcp = tokio::net::TcpStream::connect(server.tcp).await.unwrap();
+        let client_addr = tcp.local_addr().unwrap();
+        assert!(udp_offered_to_a_client_that_asks(tcp, client_addr).await, "a client over TCP is offered the UDP side channel");
+
+        // Inside QUIC it is not.
+        let endpoint = client_endpoint(Ipv4Addr::LOCALHOST);
+        let connection = handshake(&endpoint, pinned(&server), server.quic).await.unwrap();
+        let (send, recv) = connection.open_bi().await.unwrap();
+        let offered = udp_offered_to_a_client_that_asks(Pipe { send, recv }, endpoint.local_addr().unwrap()).await;
+        assert!(!offered, "a client inside QUIC was offered RDP's UDP side channel");
+        assert_eq!(ServerStats::get(&server.stats.sessions_started), 2);
+        connection.close(0u32.into(), b"done");
+    })
+    .await;
+}
+
 /// Runs one client over QUIC to its end (a refused logon); how long it took.
 async fn failed_logon(server: &TestServer) -> Duration {
     let started = Instant::now();
