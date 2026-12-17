@@ -264,6 +264,7 @@ fn target(server: &TestServer, password: &str) -> Target {
         h264: false,
         decode: rmstsc_session::H264Decode::Cpu,
         graphics: None,
+        own_transport: None,
     }
 }
 

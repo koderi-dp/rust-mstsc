@@ -266,3 +266,27 @@ fn cert_sha256_conflicts_with_accepting_any_certificate() {
     let hex = "ab".repeat(32);
     assert!(Args::try_parse_from(["rmstsc", "h", "--user", "u", "--cert-sha256", &hex, "--insecure-accept-any-certificate"]).is_err());
 }
+
+#[test]
+fn the_own_transport_is_off_by_default_and_asked_for_with_its_port() {
+    let target = |extra: &[&str]| {
+        let mut argv = vec!["rmstsc", "h", "--user", "u", "--port", "3390"];
+        argv.extend_from_slice(extra);
+        target_from(&Args::try_parse_from(argv).unwrap(), "p".into()).own_transport
+    };
+    assert_eq!(target(&[]), None);
+    assert_eq!(target(&["--no-own-transport"]), None);
+    assert_eq!(target(&["--own-transport"]), Some(rmstsc_session::QuicOffer { port: 4390 }));
+    assert_eq!(target(&["--own-transport", "--quic-port", "5000"]), Some(rmstsc_session::QuicOffer { port: 5000 }));
+    assert!(Args::try_parse_from(["rmstsc", "h", "--user", "u", "--own-transport", "--no-own-transport"]).is_err());
+}
+
+#[test]
+fn metrics_name_each_connections_transport() {
+    let mut m = Metrics::default();
+    assert!(m.transports.is_empty());
+    m.record_transport(Some(rmstsc_session::ChosenTransport::Quic));
+    m.record_transport(Some(rmstsc_session::ChosenTransport::TcpQuicNotAnswered));
+    assert_eq!(m.transports, ["quic", "tcp"]);
+    assert!(serde_json::to_string(&m).unwrap().contains(r#""transports":["quic","tcp"]"#));
+}

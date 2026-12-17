@@ -57,9 +57,10 @@ fn main() -> ExitCode {
 
 async fn run(args: Args, password: String) -> anyhow::Result<u8> {
     let target = target_from(&args, password);
-    let engine = IronRdpEngine::new(&target)?;
-    let link = engine.link();
     let network = NetworkChanges::default();
+    let engine = IronRdpEngine::new(&target)?.with_network_changes(network.clone());
+    let link = engine.link();
+    let own_transport = engine.own_transport();
     let _route_watch = watch_route(target.host.clone(), target.port, network.clone());
     drop(target);
     let controller = ReconnectController::new(Backoff::default(), Limits::default());
@@ -102,6 +103,10 @@ async fn run(args: Args, password: String) -> anyhow::Result<u8> {
         };
         let Some(event) = event else { break };
         metrics.record(&event, start.elapsed());
+        if let (SessionEvent::Connected, Some(own)) = (&event, &own_transport) {
+            metrics.record_transport(own.current());
+            tracing::info!(transport = ?own.current(), "transport");
+        }
         match &event {
             // The headless client sends no input, so there is no input state to reset.
             // Not reported: the headless client does not ask about certificates.

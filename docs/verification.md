@@ -841,6 +841,42 @@ Not checked: Linux and Windows x64 (CI, with the pull request); the service with
 `--own-transport` and its firewall rule on `nuck10` (the install test runs on the fake machine
 only); a real network.
 
+## Plan 7, task 5: the client chooses QUIC and falls back to TCP (2026-12-18)
+
+Snapdragon laptop (Windows 11 ARM64), toolchain 1.100.1, loopback only. Our client's engine with
+the own transport on, against `rmstsc-server` with QUIC on
+(`crates/rmstsc-server/tests/e2e_own_transport.rs`); TCP through `rmstsc-chaos`'s proxy where a test
+counts TCP connections, QUIC through its UDP relay where a test silences or delays it. A stand-in
+QUIC server that relays to the RDP test server and closes with a chosen code
+(`crates/rmstsc-session/tests/own_transport.rs`).
+
+| Check | Result |
+|---|---|
+| `just check` (x64 and ARM64, clippy `-D warnings`) | pass |
+| `just test` | pass; `rmstsc-session` 121 unit tests, supervisor 28, quic_gate 7; `rmstsc` 24; `rmstsc-gui` 198 (1 ignored); `rmstsc-server` 217 (6 ignored) and 5 |
+| `just e2e` | pass (second run; the first stopped on the lost-connection test, fixed as below): 1, 27 and 2 (`own_transport`, new) in `rmstsc-session`; 11 (`e2e_own_transport`, new, about 15 s), 12 (`e2e_quic`), 51 (`e2e_server`, 1 ignored) |
+| `e2e_own_transport` alone | 5 runs in a row, 11 passed each (about 15 s) |
+| QUIC answering | The session runs inside QUIC; no TCP connection at all |
+| UDP silent | Over TCP after the 400 ms wait (connected under 3 s on loopback); no handshake reached the server |
+| QUIC completing just after the wait (120 ms delay each way) | Over TCP; the late handshake closed without a stream; one CredSSP exchange in all |
+| No trace on the server | Inside QUIC and after a fallback: no failed, delayed, dropped or refused logon, no connection ended while the session lives |
+| A certificate not trusted | With the window's question: `CertificateRejected` with the server's fingerprint, no TCP connection; with the pin the next session runs inside QUIC and nothing was sticky. Headless: stops as a negotiation failure, no credential reached the server |
+| A wrong password | Stops with `AuthFailed`, one logon counted on the server, no TCP connection |
+| Sticky fallback | After an unanswered handshake the reconnect does not try QUIC; after a route change it does and runs inside it |
+| A QUIC connection lost in a session | The cookie resume tries QUIC for 1.5 s, then TCP; resumed with the cookie |
+| A close code as the only word | Code 1 (logged off): the client stops with "logged off" and connects no second time; code 6 (client stalled): resumed with the cookie, inside QUIC again |
+| The close-code tables | Client and server agree for codes 0 to 1024 |
+| Each new test seen to fail | The end-to-end tests with the connector switched off (10 of 11; the table check passes by construction), the logoff-by-code test with the close-code lookup switched off, the choice rule against a stub |
+
+Found: a cookie resume while the server still holds the session it replaces is taken by the server
+as a new logon (IronRDP renews its cookie on a preemption), over TCP as well; in one of three runs
+the test of a lost QUIC connection hit this until the server was made to see the end first. A
+display reset the supervisor is not listening for is not remembered (one run in three timed out);
+the tests ask again until the supervisor reconnects.
+
+Not checked: Linux and Windows x64 (CI); against `nuck10` by hand (inside QUIC, and over TCP with
+the UDP port closed, with times); a real network.
+
 ## Hardware inventory
 
 For plans 2, 3, 5 and 8. Reported only; no code uses it yet.

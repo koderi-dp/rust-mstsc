@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use rmstsc_resilience::StopReason;
-use rmstsc_session::{LinkStats, SessionEvent};
+use rmstsc_session::{ChosenTransport, LinkStats, SessionEvent};
 
 #[derive(Default, serde::Serialize, Debug, PartialEq)]
 pub struct Metrics {
@@ -24,6 +24,8 @@ pub struct Metrics {
     /// Bytes received and sent, summed over all connections of the run.
     pub bytes_in: u64,
     pub bytes_out: u64,
+    /// With `--own-transport`: each connection's transport in order, `quic` or `tcp`.
+    pub transports: Vec<String>,
     #[serde(skip)]
     outage_started: Option<Duration>,
     /// The current connection's byte counters at the last sample.
@@ -55,6 +57,15 @@ impl Metrics {
         if !stats.round_trip.is_zero() && self.round_trip_ms_min.is_none_or(|min| round_trip < min) {
             self.round_trip_ms_min = Some(round_trip);
         }
+    }
+
+    /// The transport the connection just made took (with the own transport on).
+    pub fn record_transport(&mut self, transport: Option<ChosenTransport>) {
+        let name = match transport {
+            Some(ChosenTransport::Quic) => "quic",
+            Some(ChosenTransport::TcpQuicNotAnswered) | None => "tcp",
+        };
+        self.transports.push(name.to_owned());
     }
 
     pub fn record(&mut self, event: &SessionEvent, elapsed_since_start: Duration) {

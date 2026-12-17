@@ -231,5 +231,6 @@ pub fn target(addr: SocketAddr, password: &str) -> Target {
         decode: rmstsc_session::H264Decode::Cpu,
         // The framebuffer composes, as by default.
         graphics: None,
+        own_transport: None,
     }
 }

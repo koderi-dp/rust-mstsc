@@ -796,16 +796,16 @@ offered it over TCP and not inside QUIC; seen to fail before QUIC connections we
 `ironrdp_engine.rs`, `target.rs` or where `Target` lives, `pinning.rs`); `rmstsc`
 (`args.rs`, metrics); `rmstsc-gui` (`main.rs`, `session.rs`).
 
-- [ ] `Target.own_transport: Option<QuicOffer { port }>`; flags `--own-transport`,
+- [x] `Target.own_transport: Option<QuicOffer { port }>`; flags `--own-transport`,
   `--no-own-transport`, `--quic-port`.
-- [ ] The choice of recommendation 10, as the stream connector of the fork change: the QUIC
+- [x] The choice of recommendation 10, as the stream connector of the fork change: the QUIC
   handshake alone, the wait, then "none". No TCP connection of ours. Pure rule
   `wait_for(server_answered_before, sticky)` with unit tests.
-- [ ] The certificate verifier: the rule of `pinning.rs` for QUIC's handshake; a rejection
+- [x] The certificate verifier: the rule of `pinning.rs` for QUIC's handshake; a rejection
   becomes `CertificateRejected` with the same details as today.
-- [ ] The sticky fallback: per server, cleared by a route change (`NetworkChanges`) or after
+- [x] The sticky fallback: per server, cleared by a route change (`NetworkChanges`) or after
   5 minutes.
-- [ ] A QUIC handshake that gets no answer never reaches the supervisor as a failed attempt;
+- [x] A QUIC handshake that gets no answer never reaches the supervisor as a failed attempt;
   only the RDP connection's outcome does, classified as today. A rejected certificate is the
   exception: it ends the attempt as a certificate failure, as on TCP.
 
@@ -828,6 +828,48 @@ offered it over TCP and not inside QUIC; seen to fail before QUIC connections we
 **Done:** automated checks pass. By hand: the headless client against plan 5's server on
 `nuck10` (started by hand with the new flags on its test port) connects inside QUIC; with the
 UDP port not opened in the firewall it connects over TCP after the wait; times recorded.
+
+Done 2026-12-18 on the laptop (ARM64). `rmstsc-session`'s module `quic`: `OwnTransport` is the
+stream connector IronRDP asks at every connection; per attempt it tries the handshake alone on an
+endpoint that runs on the thread `rmstsc-quic`, waits as `choose::wait_for` says (400 ms, 1.5 s for
+a server that answered earlier in this run of the program, none while sticky) and otherwise
+declines, so IronRDP connects by TCP as before; a handshake that completes late is closed without a
+stream. What the client remembers about each server (name and QUIC port) lasts for the run of the
+program, a new session of the window included; an unanswered handshake keeps it on TCP until the
+route changes (`NetworkChanges`, now also given to the engine with `with_network_changes`) or 5
+minutes pass. A server that answers with a refusal leaves that attempt to TCP but is not sticky.
+QUIC's TLS reuses IronRDP's own client configuration for RDP's TLS
+(`ironrdp_tls::rustls_client_config`) with the rule of `pinning.rs` as its callback, then sets
+`rmstsc/1`, no early data, no resumption, no key log. IronRDP offers no way to name a provider for
+it, so the configuration is built on the process's provider and refused at construction unless its
+cipher suites and key exchange groups are aws-lc-rs's; a configuration built by hand would need the
+root store from `rustls-native-certs`, which this crate does not depend on. A rejection noted by
+that callback ends the attempt as a TLS failure (a marker error the engine classifies), and with the
+window's question as `CertificateRejected` with the same details as on TCP; it neither falls back
+nor sticks. Where RDP's last messages did not arrive (at IronRDP's reconnect prompt, or a run that
+ends as a lost transport), the engine reads the server's close code: logoff, refused logon,
+disconnected by Windows and Windows gone are final. The client has its own copy of the table
+(`OwnTransportClose`); a test in `rmstsc-server` checks that both agree, until `rmstsc-wire`.
+`break_connection` closes the QUIC connection. Flags `--own-transport`, `--no-own-transport`,
+`--quic-port` in the CLI and the window (off by default); the CLI's metrics gain `transports`, one
+entry per connection. Tests: 11 end to end in `rmstsc-server/tests/e2e_own_transport.rs` and 2 in
+`rmstsc-session/tests/own_transport.rs` (a stand-in QUIC server that relays to the RDP test server
+and closes with a given code), both added to `just e2e`; 13 unit tests; 2 flag tests and a metrics
+test. Every behaviour test end to end was seen to fail with the connector or the close-code lookup
+switched off, and the pure rule against a stub. Deviations: "the address is not in the evicted list"
+is checked with the server's counters (no failed, delayed, dropped or refused logon, no connection
+ended while the session lives), since the server counts no evictions; the lost-connection tests
+break the connection with the display reset, whose cookie resume is the supervisor's uncounted path.
+In `one_logon_per_attempt_whichever_transport_wins` an assertion this work had added itself (the
+server counts the late handshake) was dropped: the client closes that handshake at once and the
+server may not count it; no existing test changed. Found while running them: a cookie resume while
+the server still holds the session it replaces is taken by the server as a new logon (IronRDP renews
+its cookie on a preemption), over TCP as well; so the test of a QUIC connection lost in a session
+lets the server see the end before UDP is blocked, as the idle time would on both sides. A display
+reset the supervisor is not listening for is not remembered, so the tests ask again until it is
+heard. Still to do by hand: against plan 5's server on `nuck10` started with `--own-transport` on
+its test port, the headless client connects inside QUIC; with the UDP port not opened in the
+firewall it connects over TCP after the wait; the times of both. Linux and Windows x64 in CI.
 
 ### Task 6: Pause and resume
 

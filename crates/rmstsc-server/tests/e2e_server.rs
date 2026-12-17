@@ -132,6 +132,7 @@ fn target(addr: SocketAddr, user: &str, password: &str, pin: [u8; 32]) -> Target
         h264: false,
         decode: rmstsc_session::H264Decode::Cpu,
         graphics: None,
+        own_transport: None,
     }
 }
 

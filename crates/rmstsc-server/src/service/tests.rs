@@ -1923,6 +1923,7 @@ pub(crate) fn start_client_as(
         h264: false,
         decode: rmstsc_session::H264Decode::Cpu,
         graphics: None,
+        own_transport: None,
     };
     let engine = match sound {
         Some(handler) => rmstsc_session::IronRdpEngine::new_with_sound_handler(&target, handler).unwrap(),

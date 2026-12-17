@@ -92,7 +92,8 @@ pub fn start(
     composed: Option<crate::compose::ComposedOutput>,
     proxy: EventLoopProxy<UserEvent>,
 ) -> anyhow::Result<SessionHandle> {
-    let engine = IronRdpEngine::new(&target)?;
+    let network = NetworkChanges::default();
+    let engine = IronRdpEngine::new(&target)?.with_network_changes(network.clone());
     let (host, port) = (target.host.clone(), target.port);
     drop(target);
     let framebuffer = engine.framebuffer();
@@ -101,7 +102,6 @@ pub fn start(
     let udp = engine.udp();
     let (input, source) = input_channel(256);
     let close = CancellationToken::new();
-    let network = NetworkChanges::default();
     let supervisor = Supervisor::new(engine, ReconnectController::new(Backoff::default(), Limits::default()))
         .with_input(source)
         .with_network_changes(network.clone());

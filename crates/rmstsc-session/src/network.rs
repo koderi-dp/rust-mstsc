@@ -30,6 +30,11 @@ impl NetworkChanges {
         self.0.notify.notify_waiters();
     }
 
+    /// Tells this signal (and its clones) apart from others.
+    pub(crate) fn id(&self) -> usize {
+        Arc::as_ptr(&self.0).addr()
+    }
+
     pub(crate) fn count(&self) -> u64 {
         self.0.count.load(Ordering::SeqCst)
     }

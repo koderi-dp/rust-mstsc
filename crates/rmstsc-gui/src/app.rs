@@ -73,6 +73,10 @@ pub struct Settings {
     pub clipboard: bool,
     /// Also use RDP's UDP side channel when the server offers it (on unless `--no-udp`).
     pub udp: bool,
+    /// Try the session inside QUIC to our own server first (`--own-transport`; off by default).
+    pub own_transport: bool,
+    /// The server's QUIC port (`--quic-port`; default the RDP port plus 1000).
+    pub quic_port: Option<u16>,
     /// The display path asked for: H.264, GPU composition and GPU decode, each on unless turned
     /// off (`crate::path`). What the window then gets is `App::path`.
     pub asked: crate::path::Asked,
@@ -472,6 +476,7 @@ impl App {
             h264: self.path.h264,
             decode,
             graphics,
+            own_transport: s.own_transport.then(|| rmstsc_session::QuicOffer::for_rdp_port(request.port, s.quic_port)).flatten(),
         };
         self.rejected = None;
         self.current = Some(Current {

@@ -34,6 +34,9 @@ x509-cert = { version = "=0.3.1", default-features = false, features = ["std"] }
 gethostname = "=1.1.0"
 # Same major version as IronRDP's input events use.
 smallvec = "1.15"
+# The own transport (plan 7): the session inside QUIC; its TLS is built from rustls, which quinn
+# re-exports, on aws-lc-rs (see `quic/verify.rs`).
+quinn.workspace = true
 
 [features]
 # Tests in other crates only: the graphics sink adapter as an IronRDP graphics pipeline handler, so
@@ -58,9 +61,8 @@ ironrdp-graphics.workspace = true
 ironrdp-input.workspace = true
 ironrdp-dvc.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
-# Tests only for now (the gate in `tests/quic_gate.rs`): QUIC, and rustls to build its
-# configurations by hand with aws-lc-rs named (the version and features rmstsc-server uses).
-quinn.workspace = true
+# The gate in `tests/quic_gate.rs` builds QUIC's configurations by hand with aws-lc-rs named (the
+# version and features rmstsc-server uses).
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 
 [target.'cfg(windows)'.dev-dependencies]

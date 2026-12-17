@@ -82,5 +82,3 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
-
-# TEMPORARY: builds against the local fork clone (../Iron-rdp); remove after the fork is pushed and re-pinned.
