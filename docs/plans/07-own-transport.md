@@ -970,16 +970,40 @@ Linux and Windows x64 in CI.
 **Crates:** `rmstsc-session` (`quic/stats.rs`, `link.rs`); `rmstsc-gui` (`media_rows.rs`,
 `app.rs`); `rmstsc` (metrics); `rmstsc-server` (`stats.rs`).
 
-- [ ] Transport row: `QUIC`, `QUIC (paused 12 s)`, `TCP (QUIC not answered)`, and today's
+- [x] Transport row: `QUIC`, `QUIC (paused 12 s)`, `TCP (QUIC not answered)`, and today's
   texts on TCP. Round trip (smoothed and lowest), receiving and sending, packets lost, the
   path's packet size. Pauses counted beside reconnects.
-- [ ] Metrics: `transport`, `round_trip_ms_min`, `round_trip_ms_last`, `bytes_in`, `bytes_out`,
+- [x] Metrics: `transport`, `round_trip_ms_min`, `round_trip_ms_last`, `bytes_in`, `bytes_out`,
   `lost_packets`, `pauses_ms`.
 
 **Failing tests first:** the row texts as pure functions (`media_rows`), one end-to-end test
 that the metrics name the transport and count a pause.
 
 **Done:** automated checks pass; `--log-info-panel` against `nuck10` recorded.
+
+Done 2026-12-18 on the laptop (ARM64), except the recording against `nuck10`. `quic/stats.rs`
+holds `QuicStats`, one reading of the current QUIC connection from quinn's statistics (smoothed and
+lowest round trip, UDP bytes in and out, packets lost and sent, the path's packet size, and the
+connection's id, since the counters start at zero with every connection); quinn keeps the lowest
+round trip itself. `OwnTransportState::stats` gives it while the session runs inside QUIC. The
+window's info panel, with the own transport on: Transport reads `QUIC`, `QUIC (paused 12 s)`, or
+on TCP today's text with "QUIC not answered" added (`TCP (QUIC not answered)`, `TCP + UDP (QUIC
+not answered)`); inside QUIC the rows "Round trip, QUIC" (smoothed, lowest beside it), Receiving
+and Sending (the QUIC connection's bytes), "Packets lost" (of those sent) and "Path packet size"
+take the place of TCP's round trip; the round-trip graph gets a QUIC line, the tiles say QUIC; and
+"Pauses" stands beside Reconnects (count and the last one's length). Without the own transport
+nothing changes. The headless client's metrics: `transport` (the latest connection's, `tcp`
+without the own transport), `lost_packets` (summed over QUIC connections), and the round trip
+and bytes from the QUIC connection inside QUIC; the sampling and the transport per connection
+moved into `Metrics::sample` and `Metrics::observe`, which `main.rs` and the test call. Tests:
+3 row tests in `media_rows`, pause counting in `stats.rs`, `QuicStats` from quinn's figures, 2
+metrics tests in `cli.rs`, all seen failing first; a history test for QUIC readings and the
+end-to-end test in `e2e_pause` (the metrics, fed from a real paused and resumed session, name
+`quic`, count one pause of at least the 2 s silence, no reconnect, the QUIC connection's bytes
+and round trip), written after their code and not seen failing. `rmstsc-server` takes `rmstsc`
+as a dev-dependency for that test. The server's `stats.rs` needed nothing. Not covered by a test:
+the panel's layout of the new rows (`app.rs`, `ui.rs`). Still to do: `--log-info-panel` against
+`nuck10` over the own transport.
 
 ## Stage 2: input and picture beside RDP
 

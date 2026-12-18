@@ -128,6 +128,8 @@ pub struct Glance {
     pub round_trip_udp: Option<String>,
     /// The TCP connection's round trip as its row leads with it (the lowest where the OS has one).
     pub round_trip_tcp: Option<String>,
+    /// The QUIC connection's smoothed round trip, while the session runs inside QUIC.
+    pub round_trip_quic: Option<String>,
     /// What is received over TCP and UDP together: "12.4 Mbit/s".
     pub receiving: String,
     /// UDP's share of it, once UDP carries part of the session.
@@ -738,7 +740,7 @@ fn overview(ui: &mut egui::Ui, info: &InfoPanel, width: f32) {
     ui.add(egui::Label::new(status).wrap());
     ui.add_space(8.0);
     let g = &info.graphs;
-    let round_trip = info.glance.round_trip_udp.as_deref().or(info.glance.round_trip_tcp.as_deref()).unwrap_or("—").to_owned();
+    let round_trip = info.glance.round_trip_quic.as_deref().or(info.glance.round_trip_udp.as_deref()).or(info.glance.round_trip_tcp.as_deref()).unwrap_or("—").to_owned();
     let graphs: Vec<(&str, [String; 1], &Graph)> = [
         ("Round trip", [round_trip], g.round_trip.as_ref()),
         ("Traffic", [format!("{} in", info.glance.receiving)], g.traffic.as_ref()),
@@ -779,12 +781,17 @@ fn network(ui: &mut egui::Ui, info: &InfoPanel, width: f32) {
     let row = |label| info.row(label);
     let glance = &info.glance;
     let mut covered = Vec::new();
-    // UDP's round trip while a tunnel is up, TCP's otherwise.
-    let (round_trip, round_trip_detail) = match (&glance.round_trip_udp, &glance.round_trip_tcp) {
-        (Some(udp), tcp) => (udp.clone(), format!("UDP; TCP {}", tcp.as_deref().unwrap_or("—"))),
-        (None, tcp) => (tcp.clone().unwrap_or_else(|| "—".to_owned()), "TCP".to_owned()),
+    // QUIC's round trip inside QUIC; else UDP's while a tunnel is up, TCP's otherwise.
+    let (round_trip, round_trip_detail) = match (&glance.round_trip_quic, &glance.round_trip_udp, &glance.round_trip_tcp) {
+        (Some(quic), _, _) => (quic.clone(), "QUIC".to_owned()),
+        (None, Some(udp), tcp) => (udp.clone(), format!("UDP; TCP {}", tcp.as_deref().unwrap_or("—"))),
+        (None, None, tcp) => (tcp.clone().unwrap_or_else(|| "—".to_owned()), "TCP".to_owned()),
     };
-    let receiving_detail = glance.receiving_udp.as_ref().map_or_else(|| "all over TCP".to_owned(), |udp| format!("UDP {udp}"));
+    let receiving_detail = match (&glance.round_trip_quic, &glance.receiving_udp) {
+        (Some(_), _) => "all inside QUIC".to_owned(),
+        (None, Some(udp)) => format!("UDP {udp}"),
+        (None, None) => "all over TCP".to_owned(),
+    };
     let network_tiles = [
         Tile { label: "State", value: row("State").unwrap_or("—").to_owned(), value_rows: &["State"], detail: row("Transport").unwrap_or("—").to_owned(), detail_rows: &["Transport"] },
         Tile { label: "Round trip", value: round_trip, value_rows: &[], detail: round_trip_detail, detail_rows: &[] },
@@ -793,10 +800,13 @@ fn network(ui: &mut egui::Ui, info: &InfoPanel, width: f32) {
     tiles(ui, &network_tiles, width, &mut covered);
     let g = &info.graphs;
     if let Some(graph) = &g.round_trip {
-        let parts: Vec<String> = [("UDP", "Round trip, UDP"), ("TCP", "Round trip, TCP")].into_iter().filter_map(|(name, label)| row(label).map(|v| format!("{name} {v}"))).collect();
+        let parts: Vec<String> = [("QUIC", "Round trip, QUIC"), ("UDP", "Round trip, UDP"), ("TCP", "Round trip, TCP")]
+            .into_iter()
+            .filter_map(|(name, label)| row(label).map(|v| format!("{name} {v}")))
+            .collect();
         ui.add_space(10.0);
         titled_graph(ui, "Round trip", &parts, graph, width, graph::PLOT, true);
-        covered.extend(["Round trip, UDP", "Round trip, TCP"]);
+        covered.extend(["Round trip, QUIC", "Round trip, UDP", "Round trip, TCP"]);
     }
     if let Some(graph) = &g.traffic {
         let parts = [format!("in {}", row("Receiving").unwrap_or("—")), format!("out {}", row("Sending").unwrap_or("—"))];
@@ -922,6 +932,7 @@ mod tests {
             glance: Glance {
                 round_trip_udp: Some("1250 ms".to_owned()),
                 round_trip_tcp: Some("1250 ms".to_owned()),
+                round_trip_quic: None,
                 receiving: "1000.0 Mbit/s".to_owned(),
                 receiving_udp: Some("999.9 Mbit/s".to_owned()),
             },
@@ -1226,6 +1237,7 @@ mod tests {
             decode += Duration::from_micros(60 * (900 + (wave * 900.0) as u64));
             let reading = Reading {
                 tcp: Some((Duration::from_micros(3_000 + (wave * 1_500.0) as u64), tcp_in, tcp_out)),
+                quic: None,
                 udp_round_trip: Some(Duration::from_micros(2_200 + (wave * 600.0) as u64)),
                 udp: Some(UdpTraffic { bytes_received: udp_in, bytes_sent: udp_out, retransmits }),
                 frame_rate: Some(if (30..50).contains(&s) { 60.0 } else { 20.0 + wave * 40.0 }),
@@ -1280,6 +1292,7 @@ mod tests {
             glance: Glance {
                 round_trip_udp: Some("2.4 ms".to_owned()),
                 round_trip_tcp: Some("3.1 ms".to_owned()),
+                round_trip_quic: None,
                 receiving: crate::stats::format_bit_rate(Some(1_550_000.0)),
                 receiving_udp: Some(crate::stats::format_bit_rate(Some(1_530_000.0))),
             },

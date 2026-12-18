@@ -95,16 +95,13 @@ async fn run(args: Args, password: String) -> anyhow::Result<u8> {
         let event = tokio::select! {
             event = rx.recv() => event,
             _ = link_sample.tick() => {
-                if let Some(stats) = link.stats() {
-                    metrics.record_link(stats);
-                }
+                metrics.sample(&link, own_transport.as_ref());
                 continue;
             }
         };
         let Some(event) = event else { break };
-        metrics.record(&event, start.elapsed());
+        metrics.observe(&event, start.elapsed(), own_transport.as_ref());
         if let (SessionEvent::Connected, Some(own)) = (&event, &own_transport) {
-            metrics.record_transport(own.current());
             tracing::info!(transport = ?own.current(), "transport");
         }
         match &event {

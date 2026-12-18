@@ -5226,6 +5226,7 @@ dependencies = [
  "openh264",
  "quinn",
  "rcgen",
+ "rmstsc",
  "rmstsc-chaos",
  "rmstsc-platform",
  "rmstsc-resilience",

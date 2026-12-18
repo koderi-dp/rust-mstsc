@@ -65,6 +65,8 @@ anyhow = "1"
 rmstsc-session = { path = "../rmstsc-session" }
 rmstsc-resilience = { path = "../rmstsc-resilience" }
 rmstsc-chaos = { path = "../rmstsc-chaos" }
+# The headless client's metrics, fed from a session paused end to end (`e2e_pause`).
+rmstsc = { path = "../rmstsc" }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-util.workspace = true
 # The client's input, as the window sends it, in the input test.

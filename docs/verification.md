@@ -915,6 +915,20 @@ Not checked: Linux and Windows x64 (CI); against `nuck10` by hand (the firewall 
 for 30 s, Wi-Fi to a cable, each with `metrics.json`); a real NAT; the 75 s idle end with the plan's
 times end to end.
 
+## Plan 7, task 7: the connection's figures in the info panel and the metrics (2026-12-18)
+
+Snapdragon laptop (Windows 11 ARM64), toolchain 1.100.1, loopback only.
+
+| Check | Result |
+|---|---|
+| `just check` (x64 and ARM64, clippy `-D warnings`) | pass |
+| `just test` | pass; `rmstsc-session` 124 unit tests (1 new); `rmstsc` 27 (2 new); `rmstsc-gui` 204 (5 new, 1 ignored); the rest unchanged |
+| `e2e_pause` | 11 passed (1 new: the headless client's metrics fed from a session paused for 2 s through the chaos UDP relay name `quic`, count one pause of at least 2 s, no reconnect, and carry the QUIC connection's bytes and round trip) |
+| New tests seen to fail first | The row texts (`media_rows`: transport, round trip, packets lost, path packet size, pauses), pause counting in the window's statistics, `QuicStats` from quinn's figures, the metrics' `transport` and QUIC figures. Not seen failing: the history's QUIC line and the end-to-end test (written after their code) |
+
+Not checked: the panel by eye, and `--log-info-panel` against `nuck10` over the own transport;
+Linux and Windows x64 (CI).
+
 ## Hardware inventory
 
 For plans 2, 3, 5 and 8. Reported only; no code uses it yet.

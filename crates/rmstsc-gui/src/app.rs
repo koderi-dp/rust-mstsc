@@ -690,6 +690,7 @@ impl App {
                 tracing::info!("paused: no packet from the computer; the session is kept");
                 if self.status == Status::Connected {
                     self.status = Status::Paused { since: Instant::now() };
+                    self.stats.paused(Instant::now());
                     // Nothing goes to the session while paused; the held keys are forgotten here
                     // and let go on the remote side (the server releases them, and the reset
                     // before `Resumed` sends their release).
@@ -699,6 +700,7 @@ impl App {
             }
             SessionEvent::Resumed => {
                 tracing::info!("resumed");
+                self.stats.resumed(Instant::now());
                 if matches!(self.status, Status::Paused { .. }) {
                     self.status = Status::Connected;
                 }
@@ -707,6 +709,8 @@ impl App {
             SessionEvent::Reconnecting { attempt, delay } => {
                 tracing::info!(attempt, delay_ms = delay.as_millis(), "reconnecting");
                 let now = Instant::now();
+                // A pause the connection did not come back from ends here.
+                self.stats.resumed(now);
                 self.stats.link_lost(now);
                 let down_since = match self.status {
                     Status::Reconnecting { down_since, .. } => down_since,
@@ -861,6 +865,7 @@ impl App {
             Moment::Waiting
         } else {
             let totals = session.media.totals();
+            let quic = session.own.as_ref().and_then(|o| o.stats());
             // Averaged per H.264 frame with a graphics sink, per picture otherwise, as the Decode
             // time row is.
             let decode = match self.composer() {
@@ -869,7 +874,8 @@ impl App {
                 Composer::Framebuffer => Some((totals.picture_time, totals.pictures)),
             };
             Moment::Connected(Reading {
-                tcp: session.link.stats().map(|s| (s.round_trip, s.bytes_in, s.bytes_out)),
+                tcp: quic.is_none().then(|| session.link.stats()).flatten().map(|s| (s.round_trip, s.bytes_in, s.bytes_out)),
+                quic: quic.map(|q| (q.round_trip, q.bytes_in, q.bytes_out)),
                 udp_round_trip: session.udp.round_trip().and_then(|r| r.smoothed),
                 udp: session.udp.traffic(),
                 frame_rate: self.stats.frames.per_second(now),
@@ -897,10 +903,26 @@ impl App {
         let mut glance = Glance {
             round_trip_udp: udp_round_trip.and_then(|r| r.smoothed).map(format_round_trip),
             round_trip_tcp: None,
+            round_trip_quic: None,
             receiving: "—".to_owned(),
             receiving_udp: None,
         };
-        let (tcp_round_trip, receiving, sending) = match self.session.as_ref().and_then(|s| s.link.stats()) {
+        let own = self.session.as_ref().and_then(|s| s.own.as_ref());
+        let quic = own.and_then(|o| o.stats());
+        // Inside QUIC the traffic is the QUIC connection's (a TCP socket of an earlier connection of
+        // the same run may still be held).
+        let tcp = if quic.is_some() { None } else { self.session.as_ref().and_then(|s| s.link.stats()) };
+        let (tcp_round_trip, receiving, sending) = match tcp {
+            None if let Some(quic) = &quic => {
+                let received = self.stats.received.sample(now, quic.bytes_in);
+                glance.round_trip_quic = Some(format_round_trip(quic.round_trip));
+                glance.receiving = format_bit_rate(received);
+                (
+                    "—".to_owned(),
+                    format_traffic(received, quic.bytes_in, None),
+                    format_traffic(self.stats.sent.sample(now, quic.bytes_out), quic.bytes_out, None),
+                )
+            }
             Some(stats) => {
                 let udp = udp_traffic.unwrap_or_default();
                 let (total_in, total_out) = (stats.bytes_in.saturating_add(udp.bytes_received), stats.bytes_out.saturating_add(udp.bytes_sent));
@@ -943,15 +965,45 @@ impl App {
             let (backend, name) = g.adapter();
             (backend, name, g.is_software())
         }));
-        let mut network = vec![("State", state), ("Transport", media_rows::transport_row(udp_state))];
+        let transport = match own {
+            Some(own) => {
+                let paused_for = match self.status {
+                    Status::Paused { since } => Some(now.saturating_duration_since(since)),
+                    _ => None,
+                };
+                media_rows::own_transport_row(own.current(), paused_for, udp_state)
+            }
+            None => media_rows::transport_row(udp_state),
+        };
+        let mut network = vec![("State", state), ("Transport", transport)];
+        if quic.is_some() {
+            network.push(("Round trip, QUIC", media_rows::quic_round_trip_row(quic.as_ref())));
+        }
         // Only while a UDP tunnel is up; the graphics' path once they moved onto it.
         if udp_round_trip.is_some() {
             network.push(("Round trip, UDP", format_udp_round_trip(udp_round_trip)));
         }
-        network.extend([("Round trip, TCP", tcp_round_trip), ("Receiving", receiving), ("Sending", sending)]);
+        if quic.is_none() {
+            network.push(("Round trip, TCP", tcp_round_trip));
+        }
+        network.extend([("Receiving", receiving), ("Sending", sending)]);
+        if quic.is_some() {
+            network.push(("Packets lost", media_rows::lost_packets_row(quic.as_ref())));
+            network.push(("Path packet size", media_rows::path_packet_size_row(quic.as_ref())));
+        }
         if let Some(udp) = udp_traffic {
             network.push(("Retransmits, UDP", format_retransmits(self.history.retransmits.latest(), udp.retransmits)));
         }
+        let mut session_rows = vec![("Connected for", up_for), ("Reconnects", format_reconnects(self.stats.reconnects(), self.stats.last_outage()))];
+        // With the own transport: a pause keeps the connection, so it is counted beside them.
+        if own.is_some() {
+            session_rows.push(("Pauses", media_rows::pauses_row(self.stats.pauses(), self.stats.last_pause())));
+        }
+        session_rows.extend([
+            ("Clipboard", if self.clipboard.is_available() { "Shared" } else { "Off" }.to_owned()),
+            ("Audio", if self.settings.sound { "Played here" } else { "Off" }.to_owned()),
+            ("Certificate", certificate.to_owned()),
+        ]);
         let h = &self.history;
         let graphs = InfoGraphs {
             round_trip: h.round_trip_graph(),
@@ -982,13 +1034,7 @@ impl App {
                 ),
                 (
                     "SESSION",
-                    vec![
-                        ("Connected for", up_for),
-                        ("Reconnects", format_reconnects(self.stats.reconnects(), self.stats.last_outage())),
-                        ("Clipboard", if self.clipboard.is_available() { "Shared" } else { "Off" }.to_owned()),
-                        ("Audio", if self.settings.sound { "Played here" } else { "Off" }.to_owned()),
-                        ("Certificate", certificate.to_owned()),
-                    ],
+                    session_rows,
                 ),
             ],
             glance,

@@ -581,3 +581,58 @@ async fn the_silence_timeout_does_not_end_a_paused_session() {
     })
     .await;
 }
+
+/// Feeds every event to the headless client's metrics until `until` says stop; the event it
+/// stopped at is recorded too.
+async fn observe_until(c: &mut Client, m: &mut rmstsc::metrics::Metrics, started: Instant, until: impl Fn(&SessionEvent) -> bool) -> SessionEvent {
+    loop {
+        let event = c.rx.recv().await.expect("the session's events ended");
+        m.observe(&event, started.elapsed(), Some(&c.own));
+        if until(&event) {
+            return event;
+        }
+        if let SessionEvent::Stopped(reason) = event {
+            panic!("stopped: {reason:?}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_metrics_name_the_transport_and_count_a_pause() {
+    limit(async {
+        let server = spawn_server(|_| {}).await;
+        let relay = relay_to(server.quic).await;
+        let mut c = start_client(&target(&server, relay.addr()), quick_pause());
+        let started = Instant::now();
+        let mut m = rmstsc::metrics::Metrics::default();
+        // Inside QUIC there is no TCP socket: the samples come from the QUIC connection.
+        let link = rmstsc_session::SharedLink::default();
+        observe_until(&mut c, &mut m, started, |e| matches!(e, SessionEvent::Connected)).await;
+        observe_until(&mut c, &mut m, started, |e| matches!(e, SessionEvent::FrameReady)).await;
+        m.sample(&link, Some(&c.own));
+        relay.set_silence(true);
+        observe_until(&mut c, &mut m, started, |e| matches!(e, SessionEvent::Paused)).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        relay.set_silence(false);
+        observe_until(&mut c, &mut m, started, |e| matches!(e, SessionEvent::Resumed)).await;
+        observe_until(&mut c, &mut m, started, |e| matches!(e, SessionEvent::FrameReady)).await;
+        m.sample(&link, Some(&c.own));
+        c.close.cancel();
+        observe_until(&mut c, &mut m, started, |e| matches!(e, SessionEvent::Stopped(_))).await;
+        assert_eq!(c.task.await.unwrap(), StopReason::UserClosed);
+
+        assert_eq!(m.transport.as_deref(), Some("quic"));
+        assert_eq!(m.transports, ["quic"]);
+        assert_eq!(m.pauses_ms.len(), 1, "one pause: {:?}", m.pauses_ms);
+        assert!(m.pauses_ms[0] >= 2_000, "the pause lasted the silence: {:?}", m.pauses_ms);
+        assert_eq!((m.connects, m.reconnect_attempts), (1, 0), "a pause is no reconnect");
+        assert!(m.outages_ms.is_empty());
+        assert!(m.bytes_in > 0 && m.bytes_out > 0, "the QUIC connection's traffic: {} in, {} out", m.bytes_in, m.bytes_out);
+        let (min, last) = (m.round_trip_ms_min.unwrap(), m.round_trip_ms_last.unwrap());
+        assert!(min > 0.0 && last > 0.0, "round trip: lowest {min} ms, last {last} ms");
+        // Packets sent into the silence may be declared lost; none are invented without it.
+        assert!(m.lost_packets < 10_000, "{} lost", m.lost_packets);
+        one_logon_no_reconnect(&server);
+    })
+    .await;
+}

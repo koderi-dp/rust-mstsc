@@ -311,3 +311,47 @@ fn metrics_count_pauses_apart_from_outages() {
     let json = serde_json::to_string(&m).unwrap();
     assert!(json.contains("\"pauses_ms\""), "{json}");
 }
+
+fn quic(connection: usize, round_trip_us: u64, lowest_us: u64, bytes_in: u64, bytes_out: u64, lost: u64) -> rmstsc_session::QuicStats {
+    rmstsc_session::QuicStats {
+        connection,
+        round_trip: Duration::from_micros(round_trip_us),
+        min_round_trip: Duration::from_micros(lowest_us),
+        bytes_in,
+        bytes_out,
+        lost_packets: lost,
+        sent_packets: 1_000,
+        path_mtu: 1452,
+    }
+}
+
+#[test]
+fn metrics_record_the_quic_connections_figures_over_its_connections() {
+    let mut m = Metrics::default();
+    m.record_quic(quic(1, 6_000, 2_500, 10_000, 1_000, 2));
+    m.record_quic(quic(1, 5_000, 2_000, 30_000, 3_000, 5));
+    // A new connection (a probe's, after a restarted server) counts from zero again, even upwards.
+    m.record_quic(quic(2, 4_000, 3_000, 40_000, 4_000, 1));
+    assert_eq!(m.round_trip_ms_last, Some(4.0), "the smoothed estimate");
+    assert_eq!(m.round_trip_ms_min, Some(2.0), "the lowest of the run");
+    assert_eq!((m.bytes_in, m.bytes_out, m.lost_packets), (70_000, 7_000, 6));
+    // A TCP connection after QUIC: all its bytes count.
+    m.record_link(link(10, 500, 50));
+    assert_eq!((m.bytes_in, m.bytes_out), (70_500, 7_050));
+    let json = serde_json::to_string(&m).unwrap();
+    assert!(json.contains("\"lost_packets\":6"), "{json}");
+}
+
+#[test]
+fn metrics_name_the_latest_transport() {
+    let mut m = Metrics::default();
+    assert!(serde_json::to_string(&m).unwrap().contains(r#""transport":null"#));
+    m.observe(&SessionEvent::Connected, ms(400), None);
+    assert_eq!(m.transport.as_deref(), Some("tcp"), "without the own transport, TCP");
+    assert!(m.transports.is_empty(), "listed only with the own transport");
+    m.record_transport(Some(rmstsc_session::ChosenTransport::Quic));
+    assert_eq!(m.transport.as_deref(), Some("quic"));
+    m.record_transport(Some(rmstsc_session::ChosenTransport::TcpQuicNotAnswered));
+    assert_eq!(m.transport.as_deref(), Some("tcp"));
+    assert!(serde_json::to_string(&m).unwrap().contains(r#""transport":"tcp""#));
+}

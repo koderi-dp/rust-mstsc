@@ -23,6 +23,7 @@
 
 pub(crate) mod choose;
 pub(crate) mod pause;
+pub(crate) mod stats;
 pub(crate) mod verify;
 
 use std::io;
@@ -42,6 +43,7 @@ use tokio::sync::watch;
 use crate::network::NetworkChanges;
 use choose::{Memory, Route};
 pub use pause::PauseTiming;
+pub use stats::QuicStats;
 use pause::{ProbePacing, Silence, SilenceChange};
 
 /// Each side sends a keep-alive after this long without sending anything (decision 3).
@@ -243,6 +245,14 @@ impl OwnTransportState {
     /// Whether the current connection is paused.
     pub fn paused(&self) -> bool {
         *self.0.paused.borrow()
+    }
+
+    /// The figures of the QUIC connection the session runs in; `None` on TCP or between
+    /// connections.
+    pub fn stats(&self) -> Option<QuicStats> {
+        let current = lock(&self.0.current);
+        let connection = current.as_ref()?;
+        Some(QuicStats::from_quinn(connection.stable_id(), &connection.stats()))
     }
 }
 
