@@ -1220,14 +1220,14 @@ frame stream reset after its last byte was sent but before the client acknowledg
 
 **Crate:** `rmstsc-server` (`rate.rs`, `gfx.rs`, `carrier.rs`, `quic/media.rs`, `probe.rs`).
 
-- [ ] The carrier reports per frame: whether a capture was refused for lack of window in the
+- [x] The carrier reports per frame: whether a capture was refused for lack of window in the
   last second, the bytes the client acknowledged in that second, its unacknowledged bytes, the
   round trip, loss since the last frame.
-- [ ] `rate.rs` follows recommendation 7: the delivered bytes are its bandwidth figure only
+- [x] `rate.rs` follows recommendation 7: the delivered bytes are its bandwidth figure only
   while the window held the sender back; without that for 2 s the offset steps down. The
   connection's round trip replaces the RDP probe on this transport.
-- [ ] A restart frame is sent at motion quality with the offset at zero.
-- [ ] The server's statistics log the rate, the offset and the frames skipped, once a second
+- [x] A restart frame is sent at motion quality with the offset at zero.
+- [x] The server's statistics log the rate, the offset and the frames skipped, once a second
   at debug level.
 
 **Failing tests first:**
@@ -1244,6 +1244,40 @@ frame stream reset after its last byte was sent but before the client acknowledg
 **Done:** automated checks pass. By hand on `nuck10`: a full screen of moving text with the
 laptop's link limited (the chaos relay on the laptop in front of the client), figures
 recorded.
+
+Done 2026-12-18 on the laptop (ARM64), automated part; the hand check on `nuck10` is still open,
+Windows x64 and Linux are CI's. The stream carrier reports before each frame (`PathReport` in
+`rate.rs`): whether a capture was refused for lack of window in the last second and whether since
+the last report, the bytes of frames the client reported in the last second, the bytes it has not
+reported, quinn's smoothed and lowest round trip, and the packets lost since the last report (the
+QUIC side reads `lost_packets` and `min_rtt` with the window every 10 ms). On frame streams
+`rate.rs` looks only at that: a refusal since the last frame, with the bytes sent in the last
+second over four fifths of those delivered, raises the offset as a measured burst did; the round
+trip over its lowest is the queueing signal the RDP probe gave (the probes still go over the RDP
+connection inside QUIC, unused there); the auto-detect, window-full and acknowledgement signals
+are not looked at. Once nothing was refused for 2 s the offset steps down by 2 every 150 ms. A
+restart frame goes at motion quality with the rate controller reset. In RDP's graphics channel
+nothing changed. A debug line once a second gives the rate sent, the offset, the waits for the
+window and the carrier's figures. Deviations, each found by measuring: "refused for lack of
+window" counts only when the frames not yet reported fill the whole window (captures still stop
+at three quarters): between the two the connection has room and the sender waits for the client's
+reports, which come after decoding; counted at three quarters, a session after a pause sat at a
+raised offset for more than 5 s with 5 KB frames, because quinn's window grows back only in
+congestion avoidance and only while it is full. A refusal raises once, not on every frame of the
+second after it (one refusal took the offset to 12). The sharp pass waits while the window holds
+captures back: the screen is not looked at then, so it seemed still, and after a pause three
+whole-screen sharp frames (216 KB each) went into the smallest window. Tests: `rate.rs` 6 new
+(the plan's 4, `one_refusal_raises_the_offset_once`, `a_restart_starts_the_offset_from_zero`),
+the carrier's 1, all seen failing against stubs. In `e2e_frames.rs`, with the GPU encoder
+(OpenH264's quantiser does not follow the offset; the tests print SKIPPED without a GPU encoder)
+and the relay at 20 ms round trip: `at_five_megabits_the_picture_stays_under_the_limit_and_current`
+(a whole screen of moving grain, 13.4 Mbit/s unlimited) passed before as well (the probe's round
+trip already held it); `when_the_limit_is_lifted_the_quality_returns_within_five_seconds` and
+`after_a_pause_the_quality_is_back_within_five_seconds` (the pattern with 96 x 72 of noise; the
+restart was a sharp frame before) were seen failing. Figures in `docs/verification.md`. The
+pause test measured 1.0 to 4.9 s: close to its limit. At 5 Mbit/s the controller used about
+2 Mbit/s: the round trip signal stops it well before the link is full. Not covered by a test: loss
+as a signal (reported and logged, not used), OpenH264 under a limit.
 
 ### Task 12: Measured under loss; the decision on datagrams; the default
 

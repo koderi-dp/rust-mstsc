@@ -91,8 +91,13 @@ pub struct ServerStats {
     pub stream_stale: AtomicU64,
     /// Frame streams the server gave up (reset) because they went stale.
     pub stream_frames_reset: AtomicU64,
+    /// Frame streams: the waits for the congestion window, when the frames not yet reported filled
+    /// the whole window (one per wait).
+    pub stream_held_back: AtomicU64,
     /// Key frames flagged "restart" sent after the frames went stale.
     pub h264_restart_frames: AtomicU64,
+    /// Restart frames sent at the sharp step (a restart goes at motion quality).
+    pub h264_restart_frames_sharp: AtomicU64,
     /// Batches of bitmaps (and pointer updates) the screen capture handed to the RDP server.
     pub screen_batches: AtomicU64,
     /// Keyboard events received (any kind).

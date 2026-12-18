@@ -44,6 +44,9 @@ struct Canvas {
     stamps: Option<Vec<(Instant, Option<u64>)>>,
     /// The frame being drawn drew over the counter.
     counter_drawn: bool,
+    /// Only the counter's strip is painted (composing the whole picture of every frame is slow in
+    /// a debug build).
+    counter_only: bool,
 }
 
 impl Canvas {
@@ -156,8 +159,17 @@ impl GraphicsSink for CanvasSink {
         if regions.iter().any(|r| r.rect.bottom > STRIP.1 && r.rect.left < STRIP.0) {
             self.0.lock().unwrap().counter_drawn = true;
         }
+        let counter_only = self.0.lock().unwrap().counter_only;
         for region in regions {
-            self.paint(surface, &picture, region.rect, (region.rect.left, region.rect.top));
+            let mut rect = region.rect;
+            if counter_only {
+                rect.top = rect.top.max(STRIP.1);
+                rect.right = rect.right.min(STRIP.0);
+                if rect.top >= rect.bottom || rect.left >= rect.right {
+                    continue;
+                }
+            }
+            self.paint(surface, &picture, rect, (rect.left, rect.top));
         }
     }
     fn avc420_at(&mut self, surface: u16, picture: Picture<'_>, dest: SinkRect) {
@@ -762,6 +774,9 @@ fn read_counter(width: u16, pixels: &[u32]) -> Option<u64> {
 struct ClockScreen {
     captured: Arc<Mutex<HashMap<u64, Instant>>>,
     noise: Option<(u16, u16)>,
+    /// A grain (see [`grain_amplitude`]) over the whole picture, new in every picture: the whole screen moves,
+    /// and how large a frame is depends on the quantiser.
+    grain: bool,
 }
 
 /// Where the noise lies, for a size.
@@ -780,7 +795,7 @@ impl ScreenAccess for ClockScreen {
         Ok(output())
     }
     fn open(&self) -> Result<Box<dyn ScreenSource>, CaptureError> {
-        Ok(Box::new(ClockSource { captured: self.captured.clone(), noise: self.noise.map(noise_rect), started: Instant::now(), number: 0 }))
+        Ok(Box::new(ClockSource { captured: self.captured.clone(), noise: self.noise.map(noise_rect), grain: self.grain, started: Instant::now(), number: 0 }))
     }
     fn display_state(&self) -> Option<DisplayState> {
         Some(DisplayState::On)
@@ -793,9 +808,35 @@ impl ScreenAccess for ClockScreen {
     }
 }
 
+/// The grain's amplitude: each pixel goes up to this much lighter or darker, by bands of 16 rows
+/// from 4 to 48 (so the frames shrink step by step as the quantiser rises, not all at once).
+fn grain_amplitude(y: u32) -> i16 {
+    4 + i16::try_from((y / 16) % 12).unwrap() * 4
+}
+/// The grain's table: four screens' worth of offsets. Picture `n` reads it from an offset of its
+/// own, so one picture's grain is another's moved by a random distance, too far for an encoder to
+/// find (a hash per pixel is too slow in a debug build).
+const GRAIN_TABLE: usize = 4 * WIDTH as usize * HEIGHT as usize;
+
+fn grain_table() -> &'static [i16] {
+    static TABLE: std::sync::OnceLock<Vec<i16>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut h: u64 = 0x2545_F491_4F6C_DD1D;
+        (0..GRAIN_TABLE)
+            .map(|_| {
+                h ^= h << 13;
+                h ^= h >> 7;
+                h ^= h << 17;
+                i16::try_from(h >> 56).unwrap() - 128
+            })
+            .collect()
+    })
+}
+
 struct ClockSource {
     captured: Arc<Mutex<HashMap<u64, Instant>>>,
     noise: Option<Rect>,
+    grain: bool,
     started: Instant,
     /// The picture the capture has; 0 before the first.
     number: u64,
@@ -806,14 +847,36 @@ impl ClockSource {
         Rect::new(u32::from(pattern::bar_x(number, WIDTH)), 0, u32::from(pattern::BAR_WIDTH), u32::from(HEIGHT))
     }
 
+    /// A cheap hash of the place and the picture's number.
+    fn hash(&self, x: u16, y: u16) -> u32 {
+        let mut h = (u64::from(x) << 32 | u64::from(y) << 16) ^ self.number.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h = (h ^ (h >> 29)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        u32::try_from((h ^ (h >> 32)) & 0xFF_FFFF).unwrap()
+    }
+
+    /// `r` of the picture with the grain over it, as BGRA.
+    fn grain_rect(&self, r: Rect) -> Vec<u8> {
+        let table = grain_table();
+        let key = usize::try_from(self.number.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40).unwrap() % GRAIN_TABLE;
+        let mut out = Vec::with_capacity(usize::try_from(r.width * r.height * 4).unwrap());
+        for y in r.y..r.bottom() {
+            let amplitude = grain_amplitude(y);
+            for x in r.x..r.right() {
+                let base = self.pixel(x as u16, y as u16);
+                let g = if y >= u32::from(STRIP.1) && x < u32::from(STRIP.0) { 0 } else { table[(y as usize * usize::from(WIDTH) + x as usize + key) % GRAIN_TABLE] * amplitude / 128 };
+                let channel = |shift: u32| ((base >> shift) & 0xFF) as i16;
+                let add = |c: i16| (c + g).clamp(0, 255) as u8;
+                out.extend_from_slice(&[add(channel(0)), add(channel(8)), add(channel(16)), 0xFF]);
+            }
+        }
+        out
+    }
+
     fn pixel(&self, x: u16, y: u16) -> u32 {
         if y >= STRIP.1 && x < STRIP.0 {
             if self.number >> (x / COUNTER_BLOCK) & 1 == 1 { 0xFF_FFFF } else { 0 }
         } else if self.noise.is_some_and(|n| (n.x..n.right()).contains(&u32::from(x)) && (n.y..n.bottom()).contains(&u32::from(y))) {
-            // A cheap hash of the place and the picture's number.
-            let mut h = (u64::from(x) << 32 | u64::from(y) << 16) ^ self.number.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-            h = (h ^ (h >> 29)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            u32::try_from((h ^ (h >> 32)) & 0xFF_FFFF).unwrap()
+            self.hash(x, y)
         } else {
             pattern::screen_pixel(pattern::bar_x(self.number, WIDTH), x, y)
         }
@@ -841,7 +904,8 @@ impl ScreenSource for ClockSource {
         let number = 1 + u64::try_from(self.started.elapsed().as_millis() / pattern::FRAME_INTERVAL.as_millis()).unwrap();
         self.number = number;
         self.captured.lock().unwrap().insert(number, Instant::now());
-        let dirty = if before == 0 {
+        // The whole picture first, and every time with the grain.
+        let dirty = if before == 0 || self.grain {
             vec![Rect::new(0, 0, u32::from(WIDTH), u32::from(HEIGHT))]
         } else {
             let mut dirty = vec![self.bar(before), self.bar(number), Rect::new(0, u32::from(STRIP.1), u32::from(STRIP.0), u32::from(COUNTER_BLOCK))];
@@ -856,6 +920,9 @@ impl ScreenSource for ClockSource {
     }
 
     fn copy_to_memory(&mut self, rects: &[Rect]) -> Result<Vec<Vec<u8>>, CaptureError> {
+        if self.grain {
+            return Ok(rects.iter().map(|r| self.grain_rect(r.clip(u32::from(WIDTH), u32::from(HEIGHT)))).collect());
+        }
         Ok(rects
             .iter()
             .map(|r| r.clip(u32::from(WIDTH), u32::from(HEIGHT)))
@@ -875,12 +942,26 @@ impl ScreenSource for ClockSource {
 /// The clock screen's server, and our client with frame streams through the UDP relay; the
 /// sink's counter readings are kept.
 async fn clock_session(noise: Option<(u16, u16)>) -> (ClockScreen, TestServer, rmstsc_chaos::UdpChaos, SharedCanvas, Client) {
-    let screen = ClockScreen { noise, ..ClockScreen::default() };
-    let server = spawn_server(Arc::new(screen.clone()), |_| {}).await;
+    clock_session_of(ClockScreen { noise, ..ClockScreen::default() }, false).await
+}
+
+/// [`clock_session`] with `screen`; for the rate tests (`rate`) with the GPU's encoder, the
+/// relay's round trip of [`RATE_ROUND_TRIP`] from the start, and only the counter painted.
+async fn clock_session_of(screen: ClockScreen, rate: bool) -> (ClockScreen, TestServer, rmstsc_chaos::UdpChaos, SharedCanvas, Client) {
+    let server = spawn_server(Arc::new(screen.clone()), move |c| {
+        if rate {
+            c.encoder = rmstsc_server::h264::EncoderPreference::HardwareOnly;
+        }
+    })
+    .await;
     let relay = rmstsc_chaos::UdpChaos::start(server.quic).await.unwrap();
     relay.set_follow_client_moves(true);
     let canvas = SharedCanvas::default();
     canvas.lock().unwrap().stamps = Some(Vec::new());
+    if rate {
+        canvas.lock().unwrap().counter_only = true;
+        relay.set_delay(RATE_ROUND_TRIP / 2, RATE_ROUND_TRIP / 2);
+    }
     let target = Target { own_transport: Some(QuicOffer { port: relay.addr().port() }), ..target(&server, true, Some(&canvas)) };
     let c = connect(&target).await;
     eventually("frames on streams shown", || get(&server.stats.stream_frames_shown) >= 10).await;
@@ -983,6 +1064,193 @@ async fn a_slow_link_gets_fewer_frames_not_older_ones() {
         let limit = Duration::from_millis(250) + round_trip;
         assert!(sorted.last().is_some_and(|a| *a <= limit), "every frame shown is younger than {limit:?}: largest {:?}", sorted.last());
         assert!(shown.windows(2).all(|w| w[0].1 <= w[1].1), "in order");
+        stop(c).await;
+    })
+    .await;
+}
+
+// ---- The encoder follows the connection -------------------------------------------------------------
+
+/// The rate tests measure time: one at a time.
+static RATE_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// `screen` with the GPU's encoder (whose quantiser follows rate control), once the offset has
+/// settled at zero; `None` where there is no GPU encoder.
+async fn rate_session(screen: ClockScreen) -> Option<(ClockScreen, TestServer, rmstsc_chaos::UdpChaos, SharedCanvas, Client)> {
+    if let Err(why) = rmstsc_server::h264::hardware_encoder_available(u32::from(WIDTH), u32::from(HEIGHT)) {
+        eprintln!("SKIPPED: no GPU encoder here (OpenH264's quantiser does not follow rate control): {why}");
+        return None;
+    }
+    let session = clock_session_of(screen, true).await;
+    // The window starts small: the first frames are held back and go coarser until it has grown.
+    let settled = offset_back(&session.1.stats, Duration::from_secs(10)).await;
+    println!("the offset settled at zero {settled:?} after the start");
+    assert!(settled.is_some(), "the offset settles at zero on the free link");
+    Some(session)
+}
+
+/// Bytes and frames a second on streams over the next `time`.
+async fn rate_over(stats: &ServerStats, time: Duration) -> (f64, f64) {
+    let (frames, bytes, from) = (get(&stats.h264_stream_frames), get(&stats.h264_stream_bytes), Instant::now());
+    tokio::time::sleep(time).await;
+    let seconds = from.elapsed().as_secs_f64();
+    ((get(&stats.h264_stream_bytes) - bytes) as f64 / seconds, (get(&stats.h264_stream_frames) - frames) as f64 / seconds)
+}
+
+/// The ages of the frames shown after `from`, sorted.
+fn ages_after(screen: &ClockScreen, canvas: &SharedCanvas, from: Instant) -> Vec<Duration> {
+    let mut ages: Vec<Duration> = stamps_after(canvas, from).iter().filter_map(|(at, n)| Some(at.saturating_duration_since(screen.captured(*n)?))).collect();
+    ages.sort();
+    ages
+}
+
+/// The offset over its next `time`: the largest, and the last.
+async fn watch_offset(stats: &ServerStats, time: Duration) -> (u64, u64) {
+    let end = Instant::now() + time;
+    let mut largest = 0;
+    while Instant::now() < end {
+        largest = largest.max(get(&stats.h264_motion_qp_offset));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    (largest, get(&stats.h264_motion_qp_offset))
+}
+
+/// How long until the offset is back at zero (and stays so for half a second), at most `within`.
+async fn offset_back(stats: &ServerStats, within: Duration) -> Option<Duration> {
+    let start = Instant::now();
+    let mut zero_since: Option<Instant> = None;
+    while start.elapsed() < within + Duration::from_millis(500) {
+        if get(&stats.h264_motion_qp_offset) == 0 {
+            let since = *zero_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= Duration::from_millis(500) {
+                return Some(since - start).filter(|t| *t <= within);
+            }
+        } else {
+            zero_since = None;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    None
+}
+
+/// How long until the offset is at zero and the frames flow at half of `fps` or more, both for
+/// half a second, at most `within`: when that half second began.
+async fn quality_back(stats: &ServerStats, fps: f64, within: Duration) -> Option<Duration> {
+    let start = Instant::now();
+    let mut since = (Instant::now(), get(&stats.h264_stream_frames));
+    let mut trace = Vec::new();
+    while start.elapsed() < within + Duration::from_millis(500) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        if trace.last().is_none_or(|(at, _, _, _): &(Duration, u64, u64, u64)| start.elapsed() >= *at + Duration::from_millis(250)) {
+            trace.push((start.elapsed(), get(&stats.h264_motion_qp_offset), get(&stats.h264_stream_frames), get(&stats.h264_stream_bytes) / 1000));
+        }
+        if get(&stats.h264_motion_qp_offset) != 0 {
+            since = (Instant::now(), get(&stats.h264_stream_frames));
+            continue;
+        }
+        let span = since.0.elapsed();
+        if span >= Duration::from_millis(500) {
+            if (get(&stats.h264_stream_frames) - since.1) as f64 >= fps / 2.0 * span.as_secs_f64() {
+                return Some(since.0 - start).filter(|t| *t <= within);
+            }
+            since = (Instant::now(), get(&stats.h264_stream_frames));
+        }
+    }
+    println!("not back; every 250 ms (since, offset, frames sent): {trace:?}");
+    None
+}
+
+const FIVE_MEGABITS: u64 = 5_000_000;
+const RATE_ROUND_TRIP: Duration = Duration::from_millis(20);
+
+/// Limits the relay to 5 Mbit/s with a queue of 200 ms.
+fn five_megabits(relay: &rmstsc_chaos::UdpChaos) {
+    relay.set_rate_limit(Some(FIVE_MEGABITS), Duration::from_millis(200));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn at_five_megabits_the_picture_stays_under_the_limit_and_current() {
+    let _one = RATE_TESTS.lock().await;
+    limit(async {
+        let Some((screen, server, relay, canvas, c)) = rate_session(ClockScreen { grain: true, ..ClockScreen::default() }).await else { return };
+        let stats = server.stats.clone();
+        let (unlimited, unlimited_fps) = rate_over(&stats, Duration::from_secs(2)).await;
+        let unlimited = unlimited * 8.0 / 1000.0;
+        five_megabits(&relay);
+        let (settle_offset, _) = watch_offset(&stats, Duration::from_secs(3)).await;
+        let from = Instant::now();
+        let (frames, bytes, held) = (get(&stats.h264_stream_frames), get(&stats.h264_stream_bytes), get(&stats.stream_held_back));
+        let (largest_offset, _) = watch_offset(&stats, Duration::from_secs(10)).await;
+        let seconds = from.elapsed().as_secs_f64();
+        let kbps = (get(&stats.h264_stream_bytes) - bytes) as f64 * 8.0 / seconds / 1000.0;
+        let ages = ages_after(&screen, &canvas, from);
+        println!(
+            "unlimited: {unlimited:.0} kbit/s, {unlimited_fps:.1} frames/s; at 5 Mbit/s, {RATE_ROUND_TRIP:?} round trip, after 3 s (offset up to {settle_offset}): {kbps:.0} kbit/s, {:.1} frames/s, {} shown; age median {:?}, 95th {:?}, largest {:?}; offset up to {largest_offset}, {} waits for the window, {} stale",
+            (get(&stats.h264_stream_frames) - frames) as f64 / seconds,
+            ages.len(),
+            ages.get(ages.len() / 2),
+            ages.get(ages.len() * 95 / 100),
+            ages.last(),
+            get(&stats.stream_held_back) - held,
+            get(&stats.stream_stale)
+        );
+        assert!(unlimited > FIVE_MEGABITS as f64 / 1000.0 * 1.5, "the moving screen needs more than the limit at full quality: {unlimited:.0} kbit/s");
+        assert!(kbps <= FIVE_MEGABITS as f64 / 1000.0 * 1.2, "within the limit plus a fifth: {kbps:.0} kbit/s");
+        assert!(settle_offset.max(largest_offset) > 0, "motion frames went coarser");
+        assert!(ages.len() >= 20, "frames are shown: {}", ages.len());
+        let limit = Duration::from_millis(250) + RATE_ROUND_TRIP;
+        assert!(ages.last().is_some_and(|a| *a <= limit), "every frame shown is younger than {limit:?}: largest {:?}", ages.last());
+        stop(c).await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn when_the_limit_is_lifted_the_quality_returns_within_five_seconds() {
+    let _one = RATE_TESTS.lock().await;
+    limit(async {
+        let Some((_screen, server, relay, _canvas, c)) = rate_session(ClockScreen { grain: true, ..ClockScreen::default() }).await else { return };
+        let stats = server.stats.clone();
+        five_megabits(&relay);
+        let (largest, _) = watch_offset(&stats, Duration::from_secs(5)).await;
+        assert!(largest > 0, "motion frames went coarser at 5 Mbit/s");
+        relay.set_rate_limit(None, Duration::ZERO);
+        let back = offset_back(&stats, Duration::from_secs(5)).await;
+        println!("offset up to {largest} at 5 Mbit/s; back at zero {back:?} after the limit was lifted");
+        assert!(back.is_some(), "the offset is back at zero within 5 s");
+        stop(c).await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_a_pause_the_quality_is_back_within_five_seconds() {
+    let _one = RATE_TESTS.lock().await;
+    limit(async {
+        let Some((_screen, server, relay, canvas, c)) = rate_session(ClockScreen { noise: Some(NOISE), ..ClockScreen::default() }).await else { return };
+        let stats = server.stats.clone();
+        let (_, fps) = rate_over(&stats, Duration::from_secs(2)).await;
+        let (restarts, sharp_restarts) = (get(&stats.h264_restart_frames), get(&stats.h264_restart_frames_sharp));
+        // A pause: the client hears nothing for 4 s, the server stops; the window starts again at
+        // its minimum. (The moving pattern with an area of noise: the whole screen of grain needs
+        // more than 20 Mbit/s at full quality, and a window that grows back from its minimum
+        // takes longer than 5 s to carry that; measured separately.)
+        relay.set_silence(true);
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        relay.set_silence(false);
+        let back = Instant::now();
+        let returned = quality_back(&stats, fps, Duration::from_secs(5)).await;
+        let (_, fps_after) = rate_over(&stats, Duration::from_secs(1)).await;
+        println!(
+            "{fps:.1} frames/s before the pause; quality back {returned:?} after it (offset zero, at least half the frames), then {fps_after:.1} frames/s; {} restart frames ({} sharp), {} shown since",
+            get(&stats.h264_restart_frames) - restarts,
+            get(&stats.h264_restart_frames_sharp) - sharp_restarts,
+            stamps_after(&canvas, back).len()
+        );
+        assert_eq!(get(&stats.h264_restart_frames) - restarts, 1, "one restart frame");
+        assert_eq!(get(&stats.h264_restart_frames_sharp) - sharp_restarts, 0, "the restart goes at motion quality");
+        assert!(returned.is_some(), "the offset is back at zero and the frames flow at half their rate or more within 5 s");
+        assert_eq!(get(&stats.sessions_started), 1);
         stop(c).await;
     })
     .await;

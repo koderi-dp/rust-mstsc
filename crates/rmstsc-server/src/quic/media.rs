@@ -198,13 +198,16 @@ fn own_frames(agreement: Agreement) -> bool {
 /// Frames go on streams from now on: the capture thread finds them through the connection's
 /// frame link, and each frame it hands over is written here on a stream of its own. A stream is
 /// kept until the client has received it whole; when the carrier gives up the frames (they went
-/// stale), every stream still kept is reset. The connection's congestion window, round trip and
-/// the time of the client's last packet are read for the carrier every [`PATH_POLL`].
+/// stale), every stream still kept is reset. The connection's congestion window, round trip (and
+/// its lowest), lost packets and the time of the client's last packet are read for the carrier
+/// every [`PATH_POLL`].
 fn start_frames(connection: &quinn::Connection, link: &Arc<LinkState>, shared: &Arc<Shared>) {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Outgoing>();
     let own = OwnFrames::new(tx, shared.stats.clone());
     let path = own.path();
-    path.update(connection.stats().path.cwnd, connection.rtt());
+    let first = connection.stats().path;
+    path.update(first.cwnd, connection.rtt());
+    path.update_loss(first.min_rtt, first.lost_packets);
     path.heard(std::time::Instant::now());
     link.frames().set_own(own);
     info!(tag = link.tag, "the screen's frames go on streams of their own");
@@ -224,6 +227,7 @@ fn start_frames(connection: &quinn::Connection, link: &Arc<LinkState>, shared: &
                 path.heard(std::time::Instant::now());
             }
             path.update(stats.path.cwnd, stats.path.rtt);
+            path.update_loss(stats.path.min_rtt, stats.path.lost_packets);
         }
     }));
     let connection = connection.clone();

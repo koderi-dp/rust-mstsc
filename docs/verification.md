@@ -1026,6 +1026,37 @@ slow link are task 11's.
 
 Not checked: Linux and Windows x64 (CI); a real link.
 
+## Plan 7, task 11: the encoder follows the connection (2026-12-18)
+
+Snapdragon laptop (Windows 11 ARM64), toolchain 1.100.1, debug build, loopback through the UDP
+relay of `rmstsc-chaos` with 10 ms each way; the Qualcomm GPU encoder (memory pictures).
+
+| Check | Result |
+|---|---|
+| `just check` (x64 and ARM64, clippy `-D warnings`) | pass |
+| `just test` | pass; `rmstsc-server` 234 unit tests (7 new, 6 ignored); the rest unchanged |
+| `just e2e`, once | `e2e_input` 1, `e2e_reconnect` 27, `own_transport` 2, `e2e_frames` 12 (3 new), `e2e_own_transport` 11, `e2e_pause` 11, `e2e_quic` 12, `e2e_server` 51 (1 ignored), `e2e_wire_input` 6: all passed |
+| New tests seen to fail first | `rate.rs`'s 6 and the carrier's report test (against stubs or the rule before them); `when_the_limit_is_lifted_the_quality_returns_within_five_seconds` and `after_a_pause_the_quality_is_back_within_five_seconds` against `rate.rs` and `gfx.rs` before this task (the offset not back in 5 s; the restart a sharp frame) |
+| New test that passed before as well | `at_five_megabits_the_picture_stays_under_the_limit_and_current` (largest age 103 ms before; the RDP probe's round trip over the QUIC stream already held it) |
+
+A whole screen of moving grain (amplitude 4 to 48 by bands) at 25 to 27 frames a second; GPU
+frame sizes by quantiser: 30: 66 KB, 32: 47 KB, 34: 32 KB, 36: 20 KB, 38: 9 KB, 40: 2.7 KB.
+
+| Run | Figures |
+|---|---|
+| Unlimited, after the start settled (offset 0 after 0 to 3.8 s: the first window is small) | 13.4 to 13.7 Mbit/s, 25.4 to 26.0 frames/s |
+| 5 Mbit/s, queue 200 ms, after 3 s, over 10 s (5 runs) | 1.96 to 2.02 Mbit/s, 26.9 to 27.3 frames/s; frame age median 66 to 70 ms, 95th 151 to 161 ms, largest 184 to 187 ms; offset up to 10; no wait for the window (the round trip over its lowest raised it) |
+| The limit lifted | offset back at zero (and staying there 0.5 s) after 0.9 to 1.3 s (3 runs) |
+| After 4 s of silence (pattern with 96 x 72 of noise, 22 frames/s) | one restart frame, at motion quality; offset at zero and half the frame rate or more after 1.0 to 4.9 s (8 runs) |
+
+About 60 ms of every age is the debug build's own path here. Measured on the way, before the
+deviations in the plan's note: with a refusal counted at three quarters of the window, the pause
+test missed 5 s in most runs (the offset stayed raised 5 to 5.5 s); with the sharp pass running while held back, three 216 KB sharp
+frames went right after the restart.
+
+Not checked: OpenH264 under a limit (its quantiser does not follow the offset); loss as a signal;
+`nuck10` by hand; Linux and Windows x64 (CI).
+
 ## Hardware inventory
 
 For plans 2, 3, 5 and 8. Reported only; no code uses it yet.

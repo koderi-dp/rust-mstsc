@@ -17,7 +17,12 @@
 //! changed and the next frame is the newest picture; nothing stale waits in a queue. Before each
 //! frame, `rate::RateControl` looks at what the connection reports (the window, auto-detect's
 //! round trip and bandwidth, the acknowledgements' round trip) and tells an encoder whose
-//! quantiser is chosen per frame how much coarser motion frames must be.
+//! quantiser is chosen per frame how much coarser motion frames must be. On frame streams (the own
+//! transport) the carrier reports instead: whether the congestion window held the sender back,
+//! the bytes the client reported in the last second, the connection's round trip (in place of
+//! auto-detect's) and its loss (plan 7, recommendation 7). A restart after the frames went stale
+//! goes at motion quality with the offset at zero: the window is at its minimum then. Once a
+//! second the rate, the offset and the waits for the window are logged at debug level.
 //!
 //! A window that stays full for `liveness::STALL_LIMIT` (no frame acknowledged) means the client's
 //! pipeline is stuck or its graphics are lost (on the UDP side channel, say): the session is ended
@@ -40,9 +45,12 @@ use tracing::{debug, info, warn};
 use crate::carrier::{EgfxCarrier, Frame, FrameCarrier, FrameLink, StreamCarrier, flush};
 use crate::h264::{self, EncodeError, MOTION_QP, SHARP_QP, ScreenEncoder};
 use crate::liveness::{Ended, KillSwitch, STALL_LIMIT, Stall};
-use crate::rate::{Network, RateControl};
+use crate::rate::{self, Network, RateControl};
 use crate::refine::{Policy, Quality};
 use crate::stats::ServerStats;
+
+/// How soon the sharp pass is looked at again while the window holds captures back.
+const HELD_BACK_RETRY: Duration = Duration::from_millis(50);
 
 /// Where the connection's event sender is kept for the capture thread. The server hands it to the
 /// factory once, when it is built.
@@ -189,6 +197,20 @@ pub(crate) struct H264Stream {
     kill: Option<Arc<KillSwitch>>,
     /// The connection's frame epoch and numbers, and its frames on streams (QUIC only).
     link: Option<Arc<FrameLink>>,
+    /// The next key frame is the carrier's restart.
+    restart_next: bool,
+    /// The once-a-second figures: when last logged, the waits for the window and the loss since.
+    figures: Figures,
+}
+
+/// What the once-a-second debug line adds up between lines.
+#[derive(Debug)]
+struct Figures {
+    since: Instant,
+    waits: u64,
+    lost_packets: u64,
+    /// The carrier's last report, on frame streams.
+    path: Option<rate::PathReport>,
 }
 
 impl H264Stream {
@@ -217,6 +239,8 @@ impl H264Stream {
             unacknowledged: Stall::new(STALL_LIMIT),
             kill: None,
             link: None,
+            restart_next: false,
+            figures: Figures { since: Instant::now(), waits: 0, lost_packets: 0, path: None },
         })
     }
 
@@ -262,6 +286,7 @@ impl H264Stream {
         }
         let asked = self.carrier.take_key_request();
         let restart = self.carrier.restart_due();
+        self.restart_next |= restart;
         asked || restart
     }
 
@@ -360,8 +385,10 @@ impl H264Stream {
         let full = !self.carrier.ready();
         if full && !self.waiting {
             self.waiting = true;
+            self.figures.waits += 1;
             ServerStats::bump(&self.stats.h264_window_full);
         }
+        self.log_figures(Instant::now());
         // Inside QUIC a silent client is the stall rule's (`quic`), not this one's.
         if self.unacknowledged.observe(Instant::now(), full)
             && let Some(kill) = &self.kill
@@ -377,9 +404,12 @@ impl H264Stream {
         full
     }
 
-    /// When the next sharp pass may run, if anything was sent coarse.
+    /// When the next sharp pass may run, if anything was sent coarse. Not while the congestion
+    /// window holds captures back on frame streams: the screen is then not looked at, so it would
+    /// seem still, and a large sharp frame would wait for a window that has no room.
     pub fn next_sharp(&self, now: Instant) -> Option<Instant> {
-        self.policy.sharp_at(now)
+        let due = self.policy.sharp_at(now)?;
+        Some(if self.carrier.held_back(now) { due.max(now + HELD_BACK_RETRY) } else { due })
     }
 
     /// Puts changed areas into the picture: `rects` from [`h264::even`], `data` one tight BGRA
@@ -397,9 +427,15 @@ impl H264Stream {
     /// or when the encoder needs one.
     pub fn send_changes(&mut self, rects: &[Rect], key: bool, picture: Option<GpuFrame<'_>>) -> Result<(), SendError> {
         let now = Instant::now();
-        let quality = self.policy.frame(rects, key, now);
+        let mut quality = self.policy.frame(rects, key, now);
         if key {
             self.encoder.request_key_frame();
+        }
+        // After a pause the window is at its minimum: the restart goes at motion quality, and the
+        // offset starts from zero whatever the figures said before.
+        if key && std::mem::take(&mut self.restart_next) {
+            quality = Quality::Motion;
+            self.rate.restart();
         }
         let number = self.send(rects, quality, picture)?;
         self.policy.sent_numbered(rects, quality, now, number);
@@ -425,12 +461,18 @@ impl H264Stream {
         }
     }
 
-    /// What the connection reports now, for rate control.
-    fn network(&self) -> Network {
+    /// What the connection reports now, for rate control: on frame streams the carrier's figures.
+    fn network(&mut self) -> Network {
+        if let Some(path) = self.carrier.path_report() {
+            self.figures.lost_packets += path.lost_packets;
+            self.figures.path = Some(path);
+            return Network::on_path(path);
+        }
         let known = |value: u32| (value != u32::MAX).then_some(value);
         let load = |handle: &std::sync::Arc<std::sync::atomic::AtomicU32>| known(handle.load(std::sync::atomic::Ordering::Acquire));
         let ack_rtt = self.carrier.ack_rtt_ms();
         Network {
+            path: None,
             window_was_full: self.waiting,
             rtt_ms: self.autodetect.as_ref().and_then(|a| load(&a.rtt)),
             baseline_rtt_ms: self.autodetect.as_ref().and_then(|a| load(&a.baseline_rtt)),
@@ -526,6 +568,31 @@ impl H264Stream {
             "sent an H.264 frame"
         );
         Ok(number)
+    }
+
+    /// The once-a-second debug line: the rate sent, the offset, the waits for the window and, on
+    /// frame streams, what the carrier last reported and the packets lost in that second.
+    fn log_figures(&mut self, now: Instant) {
+        if now.saturating_duration_since(self.figures.since) < Duration::from_secs(1) {
+            return;
+        }
+        // Nothing on a still screen.
+        if self.rate.bits_per_second(now) > 0 || self.figures.waits > 0 {
+            let path = self.figures.path.filter(|_| self.carrier.on_streams());
+            let lost = self.figures.lost_packets;
+            debug!(
+                sent_kbps = self.rate.bits_per_second(now) / 1000,
+                offset = self.rate.offset(),
+                waits = self.figures.waits,
+                held_back = path.map(|p| p.held_back),
+                delivered_kbps = path.map(|p| p.delivered_bytes * 8 / 1000),
+                unacknowledged_bytes = path.map(|p| p.unacknowledged_bytes),
+                rtt_ms = path.map(|p| p.rtt.as_secs_f64() * 1000.0),
+                lost_packets = path.map(|_| lost),
+                "H.264 in the last second"
+            );
+        }
+        self.figures = Figures { since: now, waits: 0, lost_packets: 0, path: None };
     }
 }
 

@@ -23,10 +23,15 @@
 //!   "restart", and the client drops what it holds from before it. A slow link that still moves
 //!   is not stale: it gets fewer frames through the window rule instead.
 //!
+//!   **For rate control** it reports before each frame ([`FrameCarrier::path_report`]): whether a
+//!   capture was refused for lack of window in the last second, the bytes the client reported in
+//!   that second, the bytes it has not reported, the round trip and the packets lost since the
+//!   last report.
+//!
 //! Set-up commands (the reset of the output, a surface's creation and mapping) always travel in
 //! RDP's graphics channel; only the frames themselves go through a carrier.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -39,6 +44,7 @@ use tokio::sync::mpsc;
 use tracing::debug;
 
 use crate::gfx::{EventSlot, SendError};
+use crate::rate::PathReport;
 use crate::stats::ServerStats;
 
 /// The most frames awaiting the client's report before the stream carrier has no room.
@@ -50,6 +56,8 @@ const MAX_REPORTS: usize = 4096;
 pub(crate) const STALE_AFTER: Duration = Duration::from_millis(250);
 /// The share of the congestion window the unreported frames may fill before no frame is taken.
 const WINDOW_SHARE: (u64, u64) = (3, 4);
+/// How far back the path report looks for frames held back and bytes delivered.
+const RATE_SPAN: Duration = crate::rate::HELD_BACK_SPAN;
 /// The code a given-up frame stream is reset with.
 pub(crate) const GIVEN_UP: u32 = 1;
 
@@ -104,6 +112,17 @@ pub(crate) trait FrameCarrier: Send {
     /// The client stalled: the frames it has not reported are given up now, and nothing is sent
     /// until it is heard again (then [`FrameCarrier::restart_due`]).
     fn give_up(&mut self) {}
+
+    /// The connection's figures for rate control, read once before each frame, on a carrier that
+    /// has its own (the own transport): see [`PathReport`].
+    fn path_report(&mut self) -> Option<PathReport> {
+        None
+    }
+
+    /// Whether the congestion window refused a capture in the last second.
+    fn held_back(&self, _now: Instant) -> bool {
+        false
+    }
 }
 
 /// Frames in RDP's graphics channel: today's path through IronRDP.
@@ -166,6 +185,8 @@ fn clock_us(at: Instant) -> u64 {
 pub(crate) struct Reports {
     /// Frames sent and not reported yet: their bytes and when they were handed over.
     awaited: BTreeMap<u64, (u64, Instant)>,
+    /// The frames reported in the last second (or so): when, and their bytes.
+    delivered: VecDeque<(Instant, u64)>,
     reports: Vec<FrameReport>,
     key_wanted: bool,
 }
@@ -173,7 +194,11 @@ pub(crate) struct Reports {
 impl Reports {
     /// The client reported a frame.
     pub fn report(&mut self, report: FrameReport) {
-        self.awaited.remove(&report.number);
+        if let Some((bytes, _)) = self.awaited.remove(&report.number) {
+            let now = Instant::now();
+            self.forget_delivered(now);
+            self.delivered.push_back((now, bytes));
+        }
         if self.reports.len() >= MAX_REPORTS {
             self.reports.remove(0);
         }
@@ -188,6 +213,18 @@ impl Reports {
     /// The bytes of the frames not reported yet.
     fn unreported_bytes(&self) -> u64 {
         self.awaited.values().map(|(bytes, _)| bytes).sum()
+    }
+
+    /// The bytes of the frames reported in the second before `now`.
+    fn delivered_bytes(&mut self, now: Instant) -> u64 {
+        self.forget_delivered(now);
+        self.delivered.iter().filter(|(at, _)| now.saturating_duration_since(*at) < RATE_SPAN).map(|(_, bytes)| bytes).sum()
+    }
+
+    fn forget_delivered(&mut self, now: Instant) {
+        while self.delivered.front().is_some_and(|(at, _)| now.saturating_duration_since(*at) >= RATE_SPAN) {
+            self.delivered.pop_front();
+        }
     }
 }
 
@@ -209,6 +246,10 @@ pub(crate) struct PathFigures {
     rtt_us: AtomicU64,
     /// When a packet from the client last arrived ([`clock_us`]); 0 while none.
     heard_us: AtomicU64,
+    /// The lowest round trip, microseconds.
+    min_rtt_us: AtomicU64,
+    /// Packets lost so far.
+    lost: AtomicU64,
 }
 
 impl PathFigures {
@@ -216,6 +257,12 @@ impl PathFigures {
     pub fn update(&self, cwnd: u64, rtt: Duration) {
         self.cwnd.store(cwnd, Ordering::Relaxed);
         self.rtt_us.store(u64::try_from(rtt.as_micros()).unwrap_or(u64::MAX), Ordering::Relaxed);
+    }
+
+    /// The lowest round trip and the packets lost so far, as the connection counts them.
+    pub fn update_loss(&self, min_rtt: Duration, lost_packets: u64) {
+        self.min_rtt_us.store(u64::try_from(min_rtt.as_micros()).unwrap_or(u64::MAX), Ordering::Relaxed);
+        self.lost.store(lost_packets, Ordering::Relaxed);
     }
 
     /// A packet from the client arrived at `at`.
@@ -311,11 +358,19 @@ pub(crate) struct StreamCarrier {
     link: Arc<FrameLink>,
     own: OwnFrames,
     restart: Restart,
+    /// When a capture was last refused for lack of window, and whether the last look refused one.
+    held_back: Option<Instant>,
+    refusing: bool,
+    /// A capture was refused for lack of window since the last path report.
+    refused_now: bool,
+    /// The connection's lost packets at the last path report.
+    lost: u64,
 }
 
 impl StreamCarrier {
     pub fn new(link: Arc<FrameLink>, own: OwnFrames) -> Self {
-        Self { link, own, restart: Restart::No }
+        let lost = own.path.lost.load(Ordering::Relaxed);
+        Self { link, own, restart: Restart::No, held_back: None, refusing: false, refused_now: false, lost }
     }
 
     /// Gives up the unreported frames at `now`: their streams are reset, and their bytes no
@@ -348,7 +403,42 @@ impl StreamCarrier {
         }
         let unreported = reports.unreported_bytes();
         let window = path.cwnd.load(Ordering::Relaxed);
-        reports.awaited.len() < MAX_AWAITED && (unreported == 0 || unreported * WINDOW_SHARE.1 < window * WINDOW_SHARE.0)
+        let fits = unreported == 0 || unreported * WINDOW_SHARE.1 < window * WINDOW_SHARE.0;
+        let room = reports.awaited.len() < MAX_AWAITED;
+        drop(reports);
+        // Held back by the network only when the frames fill the whole window: between its three
+        // quarters and the whole the connection still has room, and the sender waits for the
+        // client's reports (which come after decoding, later than the connection's own
+        // acknowledgements).
+        let full = !fits && unreported >= window;
+        if full {
+            if !self.refusing {
+                ServerStats::bump(&self.own.stats.stream_held_back);
+            }
+            self.held_back = Some(now);
+            self.refused_now = true;
+        }
+        self.refusing = full;
+        room && fits
+    }
+
+    /// [`FrameCarrier::path_report`] at `now`.
+    fn path_report_at(&mut self, now: Instant) -> PathReport {
+        let path = &self.own.path;
+        let lost = path.lost.load(Ordering::Relaxed);
+        let lost_packets = lost.saturating_sub(self.lost);
+        self.lost = lost;
+        let (delivered_bytes, unacknowledged_bytes) =
+            self.own.reports.lock().map(|mut r| (r.delivered_bytes(now), r.unreported_bytes())).unwrap_or_default();
+        PathReport {
+            held_back: FrameCarrier::held_back(self, now),
+            refused_now: std::mem::take(&mut self.refused_now),
+            delivered_bytes,
+            unacknowledged_bytes,
+            rtt: Duration::from_micros(path.rtt_us.load(Ordering::Relaxed)),
+            min_rtt: Duration::from_micros(path.min_rtt_us.load(Ordering::Relaxed)),
+            lost_packets,
+        }
     }
 
     /// Whether the carrier is stale and the client not heard since; a client heard makes the
@@ -408,6 +498,9 @@ impl FrameCarrier for StreamCarrier {
             flags = flags.with(FrameFlags::RESTART);
             self.restart = Restart::No;
             ServerStats::bump(&self.own.stats.h264_restart_frames);
+            if frame.sharp {
+                ServerStats::bump(&self.own.stats.h264_restart_frames_sharp);
+            }
         }
         let number = self.link.next_number();
         let header = FrameHeader {
@@ -455,6 +548,14 @@ impl FrameCarrier for StreamCarrier {
         if !matches!(self.restart, Restart::Stale(_)) {
             self.go_stale(Instant::now());
         }
+    }
+
+    fn path_report(&mut self) -> Option<PathReport> {
+        Some(self.path_report_at(Instant::now()))
+    }
+
+    fn held_back(&self, now: Instant) -> bool {
+        self.held_back.is_some_and(|at| now.saturating_duration_since(at) < RATE_SPAN)
     }
 }
 
@@ -573,6 +674,62 @@ mod tests {
         let Ok(Outgoing::Frame(bytes)) = rx.try_recv() else { panic!("a frame") };
         let header = FrameHeader::decode(&mut BytesMut::from(&bytes[1..])).unwrap().unwrap();
         assert!(!header.flags.contains(FrameFlags::RESTART), "the next key frame is no restart");
+    }
+
+    #[test]
+    fn the_carrier_reports_holding_back_delivery_round_trip_and_loss_per_frame() {
+        let (mut carrier, own, _rx) = carrier();
+        let start = Instant::now();
+        own.path().update(1 << 20, Duration::from_millis(20));
+        own.path().update_loss(Duration::from_millis(10), 0);
+        own.path().heard(start);
+        // Four frames awaited with the window wide open: no room, but not for lack of window.
+        for _ in 0..MAX_AWAITED {
+            carrier.send(sized(100, true)).unwrap();
+        }
+        assert!(!carrier.ready_at(start));
+        assert!(!carrier.path_report_at(start).held_back, "refused for the count of frames, not the window");
+        assert!(!FrameCarrier::held_back(&carrier, start));
+        for number in 1..=4 {
+            report(&own, number);
+        }
+        // Two frames fill three quarters of 4 kB: no room, but the window itself is not full; the
+        // sender waits for the client's reports, not for the network.
+        own.path().update(4000, Duration::from_millis(20));
+        carrier.send(sized(1500, true)).unwrap();
+        let first = own.reports().lock().unwrap().unreported_bytes();
+        carrier.send(sized(1500, false)).unwrap();
+        let second = own.reports().lock().unwrap().unreported_bytes() - first;
+        assert!(!carrier.ready_at(start));
+        assert!(!carrier.path_report_at(start).held_back, "refused for the share, not for lack of window");
+        // A window of 3 kB is full with them: held back.
+        own.path().update(3000, Duration::from_millis(20));
+        assert!(!carrier.ready_at(start));
+        report(&own, 5);
+        own.path().update_loss(Duration::from_millis(10), 3);
+        assert_eq!(
+            carrier.path_report_at(Instant::now()),
+            PathReport {
+                held_back: true,
+                refused_now: true,
+                delivered_bytes: 4 * (first - 1400) + first,
+                unacknowledged_bytes: second,
+                rtt: Duration::from_millis(20),
+                min_rtt: Duration::from_millis(10),
+                lost_packets: 3,
+            }
+        );
+        let next = carrier.path_report_at(Instant::now());
+        assert_eq!(next.lost_packets, 0, "the loss since the last frame");
+        assert!(next.held_back && !next.refused_now, "held back in the last second, not since the last report");
+        own.path().update_loss(Duration::from_millis(10), 7);
+        assert_eq!(carrier.path_report_at(Instant::now()).lost_packets, 4);
+        // A second later: nothing held back or delivered in the last second.
+        assert!(FrameCarrier::held_back(&carrier, Instant::now()));
+        assert!(!FrameCarrier::held_back(&carrier, Instant::now() + Duration::from_millis(1100)));
+        let later = carrier.path_report_at(Instant::now() + Duration::from_millis(1100));
+        assert!(!later.held_back);
+        assert_eq!((later.delivered_bytes, later.unacknowledged_bytes), (0, second));
     }
 
     #[test]
