@@ -423,6 +423,15 @@ impl Handoff {
         }
     }
 
+    /// Whether the client's connection is the one from `peer`, and its logon was handed to Windows
+    /// (or it rejoined the session one was handed to): only such a connection carries anything
+    /// beside RDP inside QUIC (plan 7).
+    pub fn carries_the_client(&self, peer: Option<SocketAddr>) -> bool {
+        let Some(peer) = peer else { return false };
+        let state = self.lock();
+        state.current.and_then(|id| state.connections.get(&id)).is_some_and(|c| c.peer == Some(peer) && c.activated && !c.broken)
+    }
+
     /// The client sent its data: for the logon being made, or the connection announced last if it
     /// has none yet.
     pub fn set_client_data(&self, data: ClientData) {

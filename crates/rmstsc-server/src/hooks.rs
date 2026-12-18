@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ironrdp_server::{ConnectionHandler, ConnectionInfo, PostConnectionAction, ServerError};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::input::SharedInput;
 use crate::liveness::Connections;
@@ -108,9 +108,15 @@ impl ConnectionHandler for Hooks {
             }
         }
         // The logon is accepted: a QUIC connection with this tag (and only it) is no longer held
-        // to what a connection may do before its logon.
-        if !refused {
+        // to what a connection may do before its logon. In Windows sessions only once its logon was
+        // handed to Windows (or it rejoined its session): a session the handoff does not know of
+        // gets nothing beside RDP, and its logon's time ends it. (No TCP connection has a tag
+        // that this finds, so TCP is as before.)
+        let handed = self.handoff.as_ref().is_none_or(|handoff| handoff.handed_over(info.peer_addr));
+        if !refused && handed {
             self.connections.logged_on(info.tag);
+        } else if !refused {
+            debug!(peer = ?info.peer_addr, "a session started that no logon handed to Windows is known for: nothing beside RDP for it");
         }
         // A client that replaced another starts with nothing held.
         crate::input::release_all(self.injector.as_ref());

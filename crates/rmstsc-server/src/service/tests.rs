@@ -1829,6 +1829,8 @@ pub(crate) struct ServiceServer {
     pub(crate) addr: std::net::SocketAddr,
     pub(crate) sha256: [u8; 32],
     pub(crate) stats: Arc<crate::ServerStats>,
+    /// The QUIC endpoint, when the own transport is on.
+    pub(crate) quic: Option<std::net::SocketAddr>,
     dir: PathBuf,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
 }
@@ -1851,6 +1853,19 @@ fn spawn_service_server(service: &Arc<SessionService>, name: &str) -> ServiceSer
 
 /// As [`spawn_service_server`], with the logon checked by `authentication`.
 pub(crate) fn spawn_server_with(service: &Arc<SessionService>, name: &str, authentication: Authentication) -> ServiceServer {
+    spawn_server_configured(service, name, authentication, |_| {}, |_| {})
+}
+
+/// As [`spawn_server_with`], with the service's options changed by `options` (the own transport
+/// on, QUIC on any port when `options.own_transport` is set) and then the server's configuration
+/// by `config`.
+pub(crate) fn spawn_server_configured(
+    service: &Arc<SessionService>,
+    name: &str,
+    authentication: Authentication,
+    options_tweak: impl FnOnce(&mut ServiceOptions),
+    config_tweak: impl FnOnce(&mut ServerConfig),
+) -> ServiceServer {
     let dir = std::env::temp_dir().join(format!("rmstsc-service-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let mut options = ServiceOptions::new(dir.clone());
@@ -1858,8 +1873,11 @@ pub(crate) fn spawn_server_with(service: &Arc<SessionService>, name: &str, authe
     options.addresses = vec![std::net::IpAddr::from([127, 0, 0, 1])];
     options.h264 = false;
     options.udp = false;
+    options.quic_port = Some(0);
+    options_tweak(&mut options);
     let mut config = service.server_config(&options);
     config.authentication = authentication;
+    config_tweak(&mut config);
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let service = service.clone();
@@ -1868,15 +1886,15 @@ pub(crate) fn spawn_server_with(service: &Arc<SessionService>, name: &str, authe
         runtime.block_on(async move {
             let server = crate::Server::bind(config).await.unwrap();
             service.attach(&server);
-            ready_tx.send((server.local_addrs()[0], server.certificate_sha256(), server.stats())).unwrap();
+            ready_tx.send((server.local_addrs()[0], server.certificate_sha256(), server.stats(), server.quic_addrs().first().copied())).unwrap();
             tokio::select! {
                 result = server.run() => result.unwrap(),
                 _ = shutdown_rx => {}
             }
         });
     });
-    let (addr, sha256, stats) = ready_rx.recv().unwrap();
-    ServiceServer { addr, sha256, stats, dir, shutdown: Some(shutdown) }
+    let (addr, sha256, stats, quic) = ready_rx.recv().unwrap();
+    ServiceServer { addr, sha256, stats, quic, dir, shutdown: Some(shutdown) }
 }
 
 /// Our client (the supervisor, which resumes with the cookie on its own after a drop), pinning

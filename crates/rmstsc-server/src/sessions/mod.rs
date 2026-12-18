@@ -46,6 +46,12 @@
 //!   connection: Windows hears of the old one ending, then of the new one.
 //! - **Windows closes the client's connection**: the client is told why (`crate::EndReason`):
 //!   logged off, disconnected by Windows, or a logon Windows refused; none of them is retried.
+//! - **Inside QUIC** (plan 7): every rule here holds for a connection of the own transport as for a
+//!   TCP one. What it carries beside RDP (its input and frame streams) starts only once its logon
+//!   was handed to Windows, or it rejoined its session ([`LogonHandoff::handed_over`]). A pause
+//!   (the client silent) tells Windows nothing; at the idle time the connection ends as a dropped
+//!   link, whose grace counts from the start of the silence (75 s in all), and Windows is then told
+//!   it broke. Windows' reasons close the QUIC connection with their close codes.
 //! - **TermService stops or restarts** (its process is gone or another; its listener stopped):
 //!   the connections it knew of are gone, the client's ends with a reason, and the next logon goes
 //!   to the provider that asks next.
@@ -140,6 +146,13 @@ pub trait LogonHandoff: Send + Sync + 'static {
     /// `resumed`: it came back with a reconnect cookie the server verified. `false` ends it.
     fn session_started(&self, peer: Option<SocketAddr>, resumed: bool) -> bool {
         let _ = (peer, resumed);
+        true
+    }
+    /// Whether the session that started on the connection from `peer` is the one whose logon was
+    /// handed to Windows (or rejoined its session): only then does a QUIC connection carry media
+    /// beside RDP (its input and frame streams). Asked after [`LogonHandoff::session_started`].
+    fn handed_over(&self, peer: Option<SocketAddr>) -> bool {
+        let _ = peer;
         true
     }
     /// The server's connection from `peer` ended; `dropped`: not by the client's own disconnect
@@ -499,6 +512,10 @@ impl LogonHandoff for WindowsSessions {
             }
             handoff::Started::Unknown => true,
         }
+    }
+
+    fn handed_over(&self, peer: Option<SocketAddr>) -> bool {
+        self.handoff.carries_the_client(peer)
     }
 
     fn connection_ended(&self, peer: SocketAddr, dropped: bool) {

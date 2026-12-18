@@ -1221,6 +1221,31 @@ Not measured: loss on TCP (no packet-level tool); RDP's UDP side channel of Wind
 the 2560 x 1600 desktop of the targets table (the test screens are 800 x 600); a real link; the
 debug build (task 10's 85 ms are not in these figures); Linux and Windows x64.
 
+## Plan 7, task 13: the service and Windows sessions inside QUIC (2026-12-18)
+
+Snapdragon laptop (Windows 11 ARM64), toolchain 1.100.1, debug build, loopback; plan 6's fakes for
+the Remote Desktop service, its provider and the agents; the UDP relay of `rmstsc-chaos` for the
+pauses. Nothing was run on `nuck10`: the install, the firewall cuts of 26 s and 96 s, a second
+client, the logoff, the uninstall and the snapshot comparison move to the hand checks with task 14.
+
+| Check | Result |
+|---|---|
+| `just check` (x64 and ARM64, clippy `-D warnings`) | pass |
+| `cargo test -p rmstsc-server --lib` | 241 passed, 6 ignored (7 new; 6 of them run on Linux too); passed 3 times in a row after one fix to a test (below) |
+| `e2e_server`, `e2e_quic`, `e2e_own_transport`, `e2e_pause`, `e2e_frames`, once each | 51 (1 ignored), 12, 11, 11, 12: all passed |
+| New test seen to fail first | `media_is_allowed_only_after_the_handoff`: "media without a logon handed to Windows", phase `LoggedOn` for a session the handoff did not know |
+| New tests that passed before, each seen failing with its mechanism broken on purpose | `a_logon_over_quic_is_handed_to_windows_once` (credentials not taken out at the fetch: "the holder is empty after the fetch", 1 against 0); `a_second_logon_of_the_same_account_over_quic_replaces_the_first` (another account not refused: "bob is refused: Connected"; the live connection not broken first: order `incoming 1, incoming 2, broken 1`); `a_pause_inside_the_limit_tells_windows_nothing` (a stall closing the connection: "the agents stay with the session"); `a_pause_past_the_limit_tells_windows_the_connection_broke` (grace counted from the end: "not within 2s: Windows is told the connection broke"); `a_logoff_ends_the_quic_connection_with_logged_off` (logoff mapped to code 0: only `code=0` in the server's line); `the_screen_agents_frames_go_on_streams_over_quic` (the server's frame offer off: "not within 20s: the agent's frames on streams") |
+
+The pause tests scale the plan's times down: the server stalls a silent client after 1 s, ends it
+after 8 s (inside) or 6 s (past), and the grace is 4 s, counted from the stall. The test of a pause
+past the limit failed once in the whole suite (Windows not told): the server counts a connection
+ended a moment before its hooks report the end, and the test looked once; it now looks every
+iteration, as the service does every second, but within 2 s, so a grace counted from the end (4 s)
+still fails it.
+
+Not checked: the real Remote Desktop service and display driver, the times of 75 s and 60 s
+themselves, `nuck10` by hand; Linux and Windows x64 (CI).
+
 ## Hardware inventory
 
 For plans 2, 3, 5 and 8. Reported only; no code uses it yet.

@@ -1347,10 +1347,10 @@ stays opt-in and `--own-transport` stays; the last two boxes are open.
 `service/install.rs`); the `justfile`'s package recipe only if a file is added (none is
 expected).
 
-- [ ] The service's listener takes QUIC connections; media is allowed when the handoff is
+- [x] The service's listener takes QUIC connections; media is allowed when the handoff is
   complete. Takeover, the refusal of another account, logoff and its reason, and the cookie's
   rules apply to a QUIC connection exactly as to a TCP one.
-- [ ] The screen agent's frames go to the stream carrier; the user agent is untouched.
+- [x] The screen agent's frames go to the stream carrier; the user agent is untouched.
 
 **Failing tests first** (plan 6's fakes): `a_logon_over_quic_is_handed_to_windows_once`,
 `media_is_allowed_only_after_the_handoff`,
@@ -1366,6 +1366,38 @@ firewall cut of 26 s (no reconnect, no logon in Windows' log) and of 96 s (Windo
 75 s, a new logon joins the same session); a second client as the same account; logoff;
 uninstall, and the machine equal to the snapshot in all eleven comparisons plus the new rule
 gone.
+
+Done 2026-12-18 on the laptop (ARM64), automated part; the `nuck10` part moves to one hand-check
+session with task 14. Most of it was there already: the service has taken QUIC since task 4
+(`server_config` sets the own transport beside its TCP listeners with `--own-transport`, and
+`install --firewall` writes the QUIC rule), and every rule of plan 6 runs in the hooks and the
+handoff, which a QUIC connection goes through as a TCP one does; task 6 counted a Windows
+session's grace from the stall, and the capture loop takes the carrier from the connection's kill
+switch whatever the screen's source, so the screen agent's frames already went to the stream
+carrier. What was missing: a session the handoff knew nothing of (`Started::Unknown`, no logon of
+that address handed to Windows) still let its QUIC connection go of the limits before the logon,
+so it got the hellos, the input stream and frame streams. Now the hooks let a QUIC connection go
+only when `LogonHandoff::handed_over` says its address is the client's connection, whose logon was
+handed to Windows or which rejoined its session (`Handoff::carries_the_client`); such a session
+gets nothing beside RDP and its logon's time (90 s) closes the connection. TCP connections have no
+tag this finds, so TCP is as before. Tests, in `sessions/tests.rs` with plan 6's fakes (the
+service's server now optionally with QUIC on any port, `spawn_server_configured`; our client with
+the own transport): `media_is_allowed_only_after_the_handoff` (the hooks with the real Windows
+sessions: an unknown session, alice's handed logon, a cookie nobody checked) was seen failing
+("media without a logon handed to Windows", the phase `LoggedOn`). The other five passed on the
+code before and were each seen failing with the mechanism under them broken on purpose:
+`a_logon_over_quic_is_handed_to_windows_once` (credentials given out without taking them),
+`a_second_logon_of_the_same_account_over_quic_replaces_the_first` (another account not refused;
+the live connection not reported broken first), `a_pause_inside_the_limit_tells_windows_nothing`
+(a stall closing the connection), `a_pause_past_the_limit_tells_windows_the_connection_broke` (the
+grace counted from the connection's end), `a_logoff_ends_the_quic_connection_with_logged_off` (a
+logoff mapped to close code 0). Added, Windows only:
+`the_screen_agents_frames_go_on_streams_over_quic` (the fake agent's picture as H.264 on frame
+streams to a counting sink), passed before, failed with the server's frame offer switched off. The
+pause tests scale the plan's times down (stall 1 s, idle 6 or 8 s, grace 4 s); the test sees the
+close code of a logoff in the server's debug line, since our client reads RDP's own reason first.
+Not covered by a test: the real Remote Desktop service and display driver, and the times of 75 s
+and 60 s themselves. Linux and Windows x64 in CI.
 
 ### Task 14: Hand checks, documentation, merge
 
