@@ -1291,7 +1291,7 @@ measurement); `justfile` (`just loss`); `docs/verification.md`.
   presses' delay, bytes sent.
 - [x] The same runs over RDP in the QUIC stream (stage 1) and over TCP with RDP's UDP channel,
   for comparison.
-- [ ] The result against the targets table. If the 50 ms rows miss their limits, task 15 is
+- [x] The result against the targets table. If the 50 ms rows miss their limits, task 15 is
   proposed to the user with the numbers; if they hold, it is closed.
 - [ ] If the 5 ms rows and the hand checks of tasks 6 and 9 hold, the own transport becomes
   the default (decision 5) and `--own-transport` is removed.
@@ -1332,8 +1332,10 @@ offer (seen failing), the percentile and wait-behind helpers (seen failing again
 measured: TCP loss, Windows' own RDP UDP, 2560 x 1600, a real link, Linux and x64. The table and
 details are in `docs/verification.md`.
 
-**Waiting for the user:** whether task 15 is built (the 50 ms rows miss; the numbers above are the
-proposal), and the default. Decision 5's condition is not met: the 5 ms row holds only read as
+**Decided 2026-12-18 (the user):** task 15 is postponed, not closed: the 50 ms rows miss, but
+the goal is a 3 to 5 ms round trip, where frame streams hold. If slow links matter later, the
+cheaper first step is a larger window of frames awaiting the client's report, measured again
+with `just loss`, before datagrams. **Still waiting:** the default. Decision 5's condition is not met: the 5 ms row holds only read as
 added delay, and the hand checks of tasks 6 and 9 on `nuck10` are still open. So the own transport
 stays opt-in and `--own-transport` stays; the last two boxes are open.
 
@@ -1382,6 +1384,8 @@ gone.
 ## Conditional
 
 ### Task 15: Datagrams with repair data (only if task 12 calls for it and the user agrees)
+
+**Postponed 2026-12-18** (task 12's 50 ms rows miss; the user chose to postpone, see task 12).
 
 **Crates:** `rmstsc-wire` (`fragment.rs`), `rmstsc-server` (`carrier.rs`), `rmstsc-session`
 (`quic/frames.rs`); dependency `reed-solomon-simd`.
