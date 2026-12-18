@@ -51,6 +51,8 @@ const RETRY_INTERVAL: Duration = Duration::from_secs(1);
 /// How long a client must have asked for no output before capture pauses (mstsc pulses the
 /// request during its connect; see `DisplayContext::display_suppressed`).
 const SUPPRESS_AFTER: Duration = Duration::from_secs(1);
+/// How often a stalled client's capture loop looks whether it is heard again.
+const STALL_WAIT: Duration = Duration::from_millis(50);
 /// More rectangles than this in one frame are sent as their bounding box.
 pub(crate) const MAX_RECTS: usize = 16;
 /// How often to wake the display again while it is not on and the screen cannot be captured.
@@ -549,6 +551,7 @@ pub(crate) fn capture_loop(
     let mut full_frame = true;
     let mut sent_any = false;
     let mut suppressed_since: Option<Instant> = None;
+    let mut stalled = false;
     let mut unavailable = false;
     let mut pointer = PointerTracker::default();
     // While the client's pipeline takes H.264, the picture goes there instead of as bitmaps.
@@ -573,6 +576,25 @@ pub(crate) fn capture_loop(
             }
         } else {
             suppressed_since = None;
+        }
+        // A stalled client (inside QUIC: no packet from it for a few seconds) gets nothing encoded;
+        // when it is heard again its picture restarts with a whole frame (a key frame).
+        if kill.as_ref().is_some_and(|k| k.stalled()) {
+            if let Some(stream) = h264.as_mut() {
+                stream.pause_watch();
+            }
+            if !stalled {
+                debug!("the client is silent: nothing is encoded until it is heard again");
+            }
+            stalled = true;
+            if !sleep_unless_stopped(stop, STALL_WAIT) {
+                return;
+            }
+            continue;
+        }
+        if std::mem::take(&mut stalled) {
+            debug!("the client is heard again: the whole picture follows");
+            full_frame = true;
         }
         // H.264 once the client's pipeline is ready for it; bitmaps before, and again if it closes.
         if let Some((events, handle)) = &pipeline {
@@ -733,6 +755,7 @@ pub(crate) fn capture_loop(
         }
         if !batch.is_empty() {
             sent_any = true;
+            ServerStats::bump(&shared.stats.screen_batches);
             permit.send(batch);
         }
     }

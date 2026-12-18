@@ -113,6 +113,8 @@ async fn run(args: Args, password: String) -> anyhow::Result<u8> {
             SessionEvent::FrameReady | SessionEvent::InputReset | SessionEvent::Pointer(_) | SessionEvent::CertificateRejected(_) => {}
             SessionEvent::Connecting { attempt } => tracing::info!(attempt, "connecting"),
             SessionEvent::Connected => tracing::info!("connected"),
+            SessionEvent::Paused => tracing::info!("paused: no packet from the server; the session is kept"),
+            SessionEvent::Resumed => tracing::info!("resumed"),
             SessionEvent::Reconnecting { attempt, delay } => {
                 tracing::info!(attempt, delay_ms = delay.as_millis(), "reconnecting");
             }

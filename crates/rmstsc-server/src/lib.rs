@@ -514,6 +514,11 @@ impl Server {
             }
             (None, DisplaySource::Screen | DisplaySource::TestPattern { .. } | DisplaySource::Injected(_), _) => None,
         };
+        // A client that stalls inside QUIC holds nothing from then on: a key held when its link
+        // went must not repeat in the session until the connection ends (plan 7).
+        if let Some(injector) = injector.clone() {
+            connections.set_on_stall(Arc::new(move || input::release_all(Some(&injector))));
+        }
         let gfx_events: Option<gfx::EventSlot> = config.h264.then(Default::default);
         let mut gfx_factory: Option<Box<dyn ironrdp_server::GfxServerFactory>> = None;
         let kind = match (screen, &config.display) {

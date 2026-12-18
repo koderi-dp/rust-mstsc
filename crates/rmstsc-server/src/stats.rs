@@ -49,6 +49,16 @@ pub struct ServerStats {
     pub quic_unexpected_streams: AtomicU64,
     /// QUIC: connections closed because their logon did not finish in time.
     pub quic_logons_timed_out: AtomicU64,
+    /// QUIC: logged-on clients that went silent (stalled; their keys let go, encoding stopped).
+    pub quic_stalls: AtomicU64,
+    /// QUIC: stalled clients heard again (their picture restarts with a whole frame).
+    pub quic_stalls_ended: AtomicU64,
+    /// QUIC: logged-on connections that went on from a new client address.
+    pub quic_paths_changed: AtomicU64,
+    /// QUIC: of those, closed because the address policy refuses the new address.
+    pub quic_paths_refused: AtomicU64,
+    /// Batches of bitmaps (and pointer updates) the screen capture handed to the RDP server.
+    pub screen_batches: AtomicU64,
     /// Keyboard events received (any kind).
     pub keyboard_events: AtomicU64,
     /// Mouse events received (any kind).

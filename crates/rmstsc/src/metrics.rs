@@ -26,8 +26,14 @@ pub struct Metrics {
     pub bytes_out: u64,
     /// With `--own-transport`: each connection's transport in order, `quic` or `tcp`.
     pub transports: Vec<String>,
+    /// With `--own-transport`: each pause of a connection inside QUIC (no packet for 3 s), from
+    /// `Paused` to `Resumed`, or to the reconnect or the stop that ended it. Not outages: nothing
+    /// was reconnected.
+    pub pauses_ms: Vec<u64>,
     #[serde(skip)]
     outage_started: Option<Duration>,
+    #[serde(skip)]
+    pause_started: Option<Duration>,
     /// The current connection's byte counters at the last sample.
     #[serde(skip)]
     link_seen: (u64, u64),
@@ -68,8 +74,18 @@ impl Metrics {
         self.transports.push(name.to_owned());
     }
 
+    fn pause_over(&mut self, now: Duration) {
+        if let Some(start) = self.pause_started.take() {
+            self.pauses_ms.push(millis(now.saturating_sub(start)));
+        }
+    }
+
     pub fn record(&mut self, event: &SessionEvent, elapsed_since_start: Duration) {
         match event {
+            SessionEvent::Paused => {
+                self.pause_started.get_or_insert(elapsed_since_start);
+            }
+            SessionEvent::Resumed => self.pause_over(elapsed_since_start),
             // The headless client does not ask about certificates, so none is reported.
             SessionEvent::Connecting { .. } | SessionEvent::InputReset | SessionEvent::Pointer(_) | SessionEvent::CertificateRejected(_) => {}
             SessionEvent::Connected => {
@@ -82,6 +98,8 @@ impl Metrics {
                 }
             }
             SessionEvent::Reconnecting { .. } => {
+                // A pause the connection did not come back from ends here.
+                self.pause_over(elapsed_since_start);
                 self.reconnect_attempts += 1;
                 // An outage spans all retries until the next Connected. Failed initial connects
                 // are not an outage: there was no session to lose.
@@ -91,6 +109,7 @@ impl Metrics {
             }
             SessionEvent::FrameReady => self.frames += 1,
             SessionEvent::Stopped(reason) => {
+                self.pause_over(elapsed_since_start);
                 if let StopReason::ServerClosed(why) = reason {
                     self.stop_reason = Some("ServerClosed".to_owned());
                     self.server_end_reason = Some(why.name().to_owned());

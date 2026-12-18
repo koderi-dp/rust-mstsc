@@ -877,6 +877,44 @@ the tests ask again until the supervisor reconnects.
 Not checked: Linux and Windows x64 (CI); against `nuck10` by hand (inside QUIC, and over TCP with
 the UDP port closed, with times); a real network.
 
+## Plan 7, task 6: pause and resume instead of reconnect (2026-12-18)
+
+Snapdragon laptop (Windows 11 ARM64), toolchain 1.100.1, loopback only. Our client's engine with
+the own transport on, against `rmstsc-server` with QUIC on, QUIC through `rmstsc-chaos`'s UDP relay
+(`crates/rmstsc-server/tests/e2e_pause.rs`), the relay set to move its upstream socket when the
+client takes a new one, as a NAT does. Most tests shorten the pause and stall times to 1 s; the
+ten-second silence and the held key keep the plan's 3 s.
+
+| Check | Result |
+|---|---|
+| `just check` (x64 and ARM64, clippy `-D warnings`) | pass |
+| `just test` | pass; `rmstsc-session` 123 unit tests, supervisor 32 (4 new), quic_gate 7; `rmstsc-resilience` 24 (3 new); `rmstsc-chaos` udp 14 (2 new); `rmstsc` 25 (1 new); `rmstsc-gui` 199 (1 new, 1 ignored); `rmstsc-server` 220 (3 new, 6 ignored) and 5 |
+| `just e2e` | first run: everything passed but `e2e_quic`'s `a_logoff_over_quic_is_shown_and_not_retried` (the client's QUIC connection saw no close within 5 s); that test then passed 13 times alone and in `e2e_quic` three times in a row; second full run: all passed (1, 27, 2 in `rmstsc-session`; 11, 10, 12, 51 with 1 ignored in `rmstsc-server`) |
+| `e2e_pause` (new, about 62 s) | 10 passed, in four full runs |
+| Silence of 10 s | Paused 2.5 to 4 s after the cut (the target: a card within 4 s), resumed when the link returned; one logon, no cookie resume, no connection ended on the server; the server saw one stall and its end |
+| A changed address (relay's new port) and a route change (a new socket of the client's own) | The server sees the client at the new address; pictures go on; one logon |
+| A server restarted during a pause (same port, same certificate) | A probe finds it; the paused connection is given up; IronRDP reconnects inside the probe's connection, no handshake of its own; the new server counts one logon |
+| A restarted server that refuses the password | Probes count no logon; the reconnect is refused once, `AuthFailed`, never retried |
+| A key held when the link goes | Let go on the server within 4 s of the cut |
+| A still and a moving screen | Both stall and resume; with H.264 a key frame after the stall |
+| A stalled client | Kept below the idle time (6 s in the test), nothing captured for it meanwhile; ended at the idle time |
+| A client returning from an address the policy refuses (127.0.0.2) | Closed with `Refused`; the client reconnects |
+| `--silence-timeout 2 s`, silence of 4 s | Paused and resumed, not reconnected |
+| The grace of a Windows session | Counted from the stall (unit test with the service's stand-ins) |
+| Each new end-to-end test seen to fail | With the client's pause rule off: 7 of 10; with the server's key release, the path check, the probes, the rebind after a route change, the silence-timeout exemption and the whole picture on return off: 7 of 10; with the capture going on during a stall: the stalled-client test. Never seen failing: `a_changed_address_keeps_the_session` (`quinn`'s migration does it; our code only counts it) |
+
+Found: after a silence of 10 s the server's `quinn` connection answers nothing, acknowledgements
+included, until its next loss probe (15 s and more later): its congestion window is full of the
+silence's unacknowledged packets, and while stream data waits `quinn` sends no acknowledgement
+alone. A new path starts its bytes in flight at zero, so the paused client takes a new socket every
+second. Seen in the trace of the first runs, where the ten-second test was given up by its probe
+instead of resumed; with it, every run resumed. The time from the link's return to the resume is
+not measured here (it is bounded by that second and a keep-alive).
+
+Not checked: Linux and Windows x64 (CI); against `nuck10` by hand (the firewall cut of 26 s, Wi-Fi off
+for 30 s, Wi-Fi to a cable, each with `metrics.json`); a real NAT; the 75 s idle end with the plan's
+times end to end.
+
 ## Hardware inventory
 
 For plans 2, 3, 5 and 8. Reported only; no code uses it yet.

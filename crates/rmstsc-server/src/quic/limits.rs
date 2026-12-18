@@ -1,6 +1,7 @@
 //! What a QUIC connection may do before its logon (plan 7, recommendation 9): how long each step
 //! may take, and how many connections that have not logged on may exist at once, in all and per
-//! address. Pure: no I/O, no clock.
+//! address; and after its logon, when a silent client counts as stalled and when it is gone
+//! (recommendation 8). Pure: no I/O, no clock.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -23,6 +24,14 @@ pub struct QuicLimits {
     pub pending: usize,
     /// Of those, from one address (IPv6: one /64 network, as the logon throttle counts).
     pub pending_per_address: usize,
+    /// A logged-on client from which no packet arrived for this long is stalled: encoding stops
+    /// and every key and button it held is let go; the session is kept.
+    pub stall: Duration,
+    /// How often a logged-on connection's receive counters are read.
+    pub stall_poll: Duration,
+    /// A connection from which nothing arrived for this long is gone (decision 3: the 15 s in
+    /// which a dead TCP client is noticed plus the 60 s of grace a Windows session is kept for it).
+    pub idle: Duration,
 }
 
 impl Default for QuicLimits {
@@ -33,6 +42,9 @@ impl Default for QuicLimits {
             logon: Duration::from_secs(60 + 30),
             pending: 16,
             pending_per_address: 2,
+            stall: Duration::from_secs(3),
+            stall_poll: Duration::from_millis(500),
+            idle: super::IDLE_TIMEOUT,
         }
     }
 }
@@ -113,6 +125,14 @@ mod tests {
         assert_eq!(limits.session_stream, Duration::from_secs(5));
         assert_eq!(limits.logon, Duration::from_secs(90), "what a TCP connection gets: 60 s to authenticate, 30 s for the rest");
         assert_eq!((limits.pending, limits.pending_per_address), (16, 2));
+    }
+
+    #[test]
+    fn a_silent_client_stalls_after_three_seconds_and_is_gone_after_seventy_five() {
+        let limits = QuicLimits::default();
+        assert_eq!(limits.stall, Duration::from_secs(3), "three keep-alives missed");
+        assert_eq!(limits.stall_poll, Duration::from_millis(500), "twice a second");
+        assert_eq!(limits.idle, Duration::from_secs(75), "decision 3");
     }
 
     #[test]

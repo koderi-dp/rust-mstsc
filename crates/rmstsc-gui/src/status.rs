@@ -1,4 +1,5 @@
-//! What the window shows about the session: nothing while connected, a card while reconnecting.
+//! What the window shows about the session: nothing while connected, a card while paused or
+//! reconnecting.
 
 use std::time::{Duration, Instant};
 
@@ -11,11 +12,21 @@ pub enum Status {
     Connected,
     /// The link dropped at `down_since`; attempt `attempt` starts at `next_try`.
     Reconnecting { attempt: u32, down_since: Instant, next_try: Instant },
+    /// The connection went silent at `since` and is kept (the own transport's pause): nothing is
+    /// retried, the picture stays.
+    Paused { since: Instant },
 }
 
 impl Status {
-    /// The reconnect card's title and detail line, or `None` when no card is shown.
+    /// The card's title and detail line, or `None` when no card is shown.
     pub fn text(&self, now: Instant) -> Option<(String, String)> {
+        if let Status::Paused { since } = *self {
+            let silent = now.saturating_duration_since(since).as_secs();
+            return Some((
+                "Network lost: waiting".to_owned(),
+                format!("No answer for {}:{:02} · the session is kept", silent / 60, silent % 60),
+            ));
+        }
         let Status::Reconnecting { attempt, down_since, next_try } = *self else { return None };
         let down = now.saturating_duration_since(down_since).as_secs();
         let next = if next_try > now {
@@ -33,6 +44,17 @@ impl Status {
     /// queued against a connection that is not there.
     pub fn accepts_input(&self) -> bool {
         matches!(self, Status::Connected)
+    }
+
+    /// Whether a card shown now offers "Try now" (the reconnect card, and the card of a display
+    /// being recovered): not while paused, which has nothing to try; the connection is still there.
+    pub fn offers_try_now(&self) -> bool {
+        !matches!(self, Status::Paused { .. })
+    }
+
+    /// Whether a card counts its time (and the window redraws for it twice a second).
+    pub fn ticks(&self) -> bool {
+        matches!(self, Status::Reconnecting { .. } | Status::Paused { .. })
     }
 }
 
@@ -113,6 +135,19 @@ mod tests {
         // Once the wait is over the attempt is running.
         let trying = Status::Reconnecting { attempt: 4, down_since: now - s(125), next_try: now - s(1) };
         assert_eq!(trying.text(now).unwrap().1, "Connection lost 2:05 ago · attempt 4 · trying now");
+    }
+
+    #[test]
+    fn a_pause_has_its_own_card_without_try_now_and_takes_no_input() {
+        let now = Instant::now();
+        let paused = Status::Paused { since: now - s(12) };
+        assert_eq!(paused.text(now), Some(("Network lost: waiting".to_owned(), "No answer for 0:12 · the session is kept".to_owned())));
+        assert!(!paused.accepts_input(), "input while paused is dropped");
+        assert!(!paused.offers_try_now());
+        assert!(paused.ticks());
+        let reconnecting = Status::Reconnecting { attempt: 1, down_since: now, next_try: now };
+        assert!(reconnecting.offers_try_now() && reconnecting.ticks());
+        assert!(!Status::Connected.ticks());
     }
 
     #[test]

@@ -30,7 +30,8 @@
 //! - **The client leaves on purpose** (its disconnect, or its socket closed in order): Windows is
 //!   told the connection broke at once; it disconnects the session and keeps it.
 //! - **The link drops** (the OS gave up on it, a reset, the stall watch): for the grace period
-//!   ([`GRACE_PERIOD`], from when the server noticed) Windows is told nothing and the session's
+//!   ([`GRACE_PERIOD`], from when the server noticed; inside QUIC from when the client went
+//!   silent, so a stall and its grace take 75 s in all) Windows is told nothing and the session's
 //!   screen and user agents stay. The same account coming back with its reconnect cookie rejoins
 //!   the same connection, session and agents; held keys were let go at the drop and the new
 //!   connection's capture starts with the whole picture. After the grace period Windows is told
@@ -145,6 +146,12 @@ pub trait LogonHandoff: Send + Sync + 'static {
     /// (the link failed, or the server ended it).
     fn connection_ended(&self, peer: SocketAddr, dropped: bool) {
         let _ = (peer, dropped);
+    }
+    /// As [`LogonHandoff::connection_ended`], for a client that had been silent since
+    /// `silent_since` (a stall inside QUIC): a grace period is counted from then, not from now.
+    fn connection_ended_after_silence(&self, peer: SocketAddr, dropped: bool, silent_since: Option<Instant>) {
+        let _ = silent_since;
+        self.connection_ended(peer, dropped);
     }
 }
 
@@ -495,7 +502,11 @@ impl LogonHandoff for WindowsSessions {
     }
 
     fn connection_ended(&self, peer: SocketAddr, dropped: bool) {
-        match self.handoff.connection_ended(peer, dropped) {
+        self.connection_ended_after_silence(peer, dropped, None);
+    }
+
+    fn connection_ended_after_silence(&self, peer: SocketAddr, dropped: bool, silent_since: Option<Instant>) {
+        match self.handoff.connection_ended_since(peer, dropped, silent_since) {
             Some(handoff::Ended::Parked(connection)) => {
                 info!(connection, grace = ?self.handoff.grace(), "the client's link dropped: its Windows session and agents wait for it; Windows is not told");
                 self.sync();

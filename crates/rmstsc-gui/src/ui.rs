@@ -1,4 +1,4 @@
-//! The egui overlay: connection dialog, reconnect card (with the picture dimmed behind it),
+//! The egui overlay: connection dialog, reconnect or pause card (with the picture dimmed behind it),
 //! scrollbars for native mode, and the full-screen pin bar. Drawing only; what the user clicked
 //! comes back as `UiAction`s for `app.rs` to carry out.
 
@@ -164,6 +164,8 @@ pub struct Overlay<'a> {
     /// How the server's certificate will be checked, in a few words.
     pub certificate: &'a str,
     pub card: Option<(String, String)>,
+    /// Whether the card offers "Try now" (not while paused).
+    pub card_try_now: bool,
     pub pin_bar: Option<PinBar<'a>>,
     pub scrollbars: Option<Scrollbars>,
 }
@@ -208,7 +210,7 @@ pub fn draw(ctx: &Context, overlay: Overlay<'_>) -> UiOutput {
                 ui.label(RichText::new(detail).color(style::secondary(ui.ctx())));
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Try now").clicked() {
+                    if overlay.card_try_now && ui.button("Try now").clicked() {
                         actions.push(UiAction::TryNow);
                     }
                     if ui.button("Disconnect").clicked() {

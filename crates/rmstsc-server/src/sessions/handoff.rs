@@ -439,6 +439,13 @@ impl Handoff {
     /// The client's connection whose link dropped, after its session started and while it holds
     /// the cookie, is kept for the grace period: Windows is not told. Any other is broken off.
     pub fn connection_ended(&self, peer: SocketAddr, dropped: bool) -> Option<Ended> {
+        self.connection_ended_since(peer, dropped, None)
+    }
+
+    /// As [`Handoff::connection_ended`]; a parked connection's grace period is counted from
+    /// `silent_since` when given (the moment a client inside QUIC went silent: the connection ends
+    /// only at its idle time, and the grace is part of that, not added to it), else from now.
+    pub fn connection_ended_since(&self, peer: SocketAddr, dropped: bool, silent_since: Option<Instant>) -> Option<Ended> {
         let mut state = self.lock();
         if state.logging_on == Some(peer) {
             state.logging_on = None;
@@ -454,7 +461,7 @@ impl Handoff {
         let keep = is_current && dropped && entry.activated && state.cookie_owner.as_ref() == Some(&entry.account);
         let ended = if keep {
             state.current = None;
-            state.parked = Some(Parked { connection: id, since: Instant::now() });
+            state.parked = Some(Parked { connection: id, since: silent_since.unwrap_or_else(Instant::now) });
             info!(connection = id, "the client's link dropped; its Windows session waits for it");
             Ended::Parked(id)
         } else {

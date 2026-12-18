@@ -686,6 +686,24 @@ impl App {
                 }
                 self.request_redraw();
             }
+            SessionEvent::Paused => {
+                tracing::info!("paused: no packet from the computer; the session is kept");
+                if self.status == Status::Connected {
+                    self.status = Status::Paused { since: Instant::now() };
+                    // Nothing goes to the session while paused; the held keys are forgotten here
+                    // and let go on the remote side (the server releases them, and the reset
+                    // before `Resumed` sends their release).
+                    drop(self.translator.focus_lost());
+                }
+                self.request_redraw();
+            }
+            SessionEvent::Resumed => {
+                tracing::info!("resumed");
+                if matches!(self.status, Status::Paused { .. }) {
+                    self.status = Status::Connected;
+                }
+                self.request_redraw();
+            }
             SessionEvent::Reconnecting { attempt, delay } => {
                 tracing::info!(attempt, delay_ms = delay.as_millis(), "reconnecting");
                 let now = Instant::now();
@@ -837,7 +855,7 @@ impl App {
         for _ in 0..missed {
             self.history.record(now, Moment::Waiting);
         }
-        let moment = if matches!(self.status, Status::Reconnecting { .. }) || self.recovering.is_some() {
+        let moment = if matches!(self.status, Status::Reconnecting { .. } | Status::Paused { .. }) || self.recovering.is_some() {
             Moment::Down
         } else if self.status != Status::Connected {
             Moment::Waiting
@@ -903,6 +921,7 @@ impl App {
         let state = match (link, &self.status) {
             (Link::Reconnecting, Status::Reconnecting { attempt, .. }) => format!("Reconnecting (attempt {attempt})"),
             (Link::Reconnecting, _) => "Reconnecting".to_owned(),
+            (Link::Connected, Status::Paused { .. }) => "Paused (network lost)".to_owned(),
             (Link::Connected, Status::Connected) => "Connected".to_owned(),
             (Link::Connected, _) => "Connecting".to_owned(),
         };
@@ -1368,6 +1387,7 @@ impl App {
             self.recovering.as_ref().map(|r| ("Reconnecting…".to_owned(), r.card.to_owned()))
         });
         let dim = if card.is_some() { RECONNECT_DIM } else { 0.0 };
+        let card_try_now = self.status.offers_try_now();
         let can_remember = self.store.is_available();
         let pinned = self.pin_bar_pinned;
         let smart = self.scale != ScaleMode::Native;
@@ -1387,6 +1407,7 @@ impl App {
                     monitor,
                     certificate: &certificate,
                     card: card.clone(),
+                    card_try_now,
                     pin_bar: show_pin_bar.then_some(PinBar {
                         host: &host,
                         pinned,
@@ -1427,7 +1448,7 @@ impl App {
         }
         let drawn = crate::reveal::Frame { presented: present.is_some(), settled: at_window_size && !resized };
         let repaint_delay = output.viewport_output.values().map(|v| v.repaint_delay).min().unwrap_or(Duration::MAX);
-        let tick = if matches!(self.status, Status::Reconnecting { .. }) || self.recovering.is_some() {
+        let tick = if self.status.ticks() || self.recovering.is_some() {
             Some(CARD_TICK)
         } else if show_pin_bar && self.info_open {
             Some(INFO_TICK)

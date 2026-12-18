@@ -307,6 +307,36 @@ async fn after_a_change_of_address_the_upstream_sees_a_new_source() {
 }
 
 #[tokio::test]
+async fn a_change_to_another_ip_address_shows_the_upstream_that_address() {
+    let e = ends().await;
+    e.introduce().await;
+    let local: std::net::SocketAddr = "127.0.0.2:0".parse().unwrap();
+    let new = e.relay.change_address_to(local).unwrap();
+    assert_eq!(new.ip(), local.ip());
+    e.up(b"from another address").await;
+    let (_, from) = recv(&e.upstream, Duration::from_secs(1)).await.expect("forwarded after the change");
+    assert_eq!(from, new);
+    e.down(new, b"back").await;
+    assert!(recv(&e.client, Duration::from_secs(1)).await.is_some(), "answers to it reach the client");
+}
+
+#[tokio::test]
+async fn following_client_moves_the_upstream_sees_a_moved_client_move_too() {
+    let e = ends().await;
+    e.relay.set_follow_client_moves(true);
+    let old = e.introduce().await;
+    let moved = socket().await;
+    moved.send_to(b"from a new socket", e.relay.addr()).await.unwrap();
+    let (data, from) = recv(&e.upstream, Duration::from_secs(1)).await.expect("forwarded");
+    assert_eq!(data, b"from a new socket");
+    assert_ne!(from, old, "a new upstream-facing socket");
+    assert_eq!(e.relay.upstream_facing_addr(), from);
+    e.down(from, b"back").await;
+    let (data, _) = recv(&moved, Duration::from_secs(1)).await.expect("answers reach the moved client");
+    assert_eq!(data, b"back");
+}
+
+#[tokio::test]
 async fn a_client_that_changes_its_own_address_is_followed() {
     let e = ends().await;
     let seen = e.introduce().await;

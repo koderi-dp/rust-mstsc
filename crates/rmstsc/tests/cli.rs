@@ -290,3 +290,24 @@ fn metrics_name_each_connections_transport() {
     assert_eq!(m.transports, ["quic", "tcp"]);
     assert!(serde_json::to_string(&m).unwrap().contains(r#""transports":["quic","tcp"]"#));
 }
+
+#[test]
+fn metrics_count_pauses_apart_from_outages() {
+    // A pause that ends, a pause that becomes a lost transport (counted up to the reconnect), and
+    // one still open at the stop.
+    let mut m = Metrics::default();
+    m.record(&SessionEvent::Connected, ms(400));
+    m.record(&SessionEvent::Paused, ms(10_000));
+    m.record(&SessionEvent::InputReset, ms(16_000));
+    m.record(&SessionEvent::Resumed, ms(16_000));
+    m.record(&SessionEvent::Paused, ms(20_000));
+    m.record(&SessionEvent::Reconnecting { attempt: 1, delay: Duration::ZERO }, ms(92_000));
+    m.record(&SessionEvent::Connected, ms(94_000));
+    m.record(&SessionEvent::Paused, ms(100_000));
+    m.record(&SessionEvent::Stopped(StopReason::UserClosed), ms(101_000));
+    assert_eq!(m.pauses_ms, vec![6_000, 72_000, 1_000]);
+    assert_eq!(m.outages_ms, vec![2_000], "a pause is no outage");
+    assert_eq!(m.reconnect_attempts, 1);
+    let json = serde_json::to_string(&m).unwrap();
+    assert!(json.contains("\"pauses_ms\""), "{json}");
+}

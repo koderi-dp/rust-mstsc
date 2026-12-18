@@ -160,7 +160,8 @@ pub struct Target {
     /// would be reconnected needlessly. IronRDP at the pinned commit exposes no client request that
     /// makes a healthy server answer (no Refresh Rect or Suppress Output input, no client-initiated
     /// echo), so no probe can tell the two cases apart. Set it only for links that really drop silently.
-    /// The connecting phase always has its own fixed timeout.
+    /// The connecting phase always has its own fixed timeout. Not applied to a connection inside
+    /// QUIC (the own transport), which is paused when silent and ended by its own idle time.
     pub silence_timeout: Option<Duration>,
     /// The local display's scale in percent (175 for 175%), sent at connect so the server draws text
     /// and controls at the same size, as mstsc does. `None` sends nothing (the server uses 100%).
@@ -539,6 +540,15 @@ impl IronRdpEngine {
     pub fn with_network_changes(self, network: crate::network::NetworkChanges) -> Self {
         if let Some(own) = &self.own {
             own.set_network_changes(network);
+        }
+        self
+    }
+
+    /// The times of the own transport's pause rule (the plan's by default; tests shorten them).
+    #[must_use]
+    pub fn with_pause_timing(self, timing: crate::quic::PauseTiming) -> Self {
+        if let Some(own) = &self.own {
+            own.set_pause_timing(timing);
         }
         self
     }
@@ -971,6 +981,13 @@ async fn drive(
     let mut connected = false;
     let mut prompt_pending = false;
     let mut deadline = Some(Instant::now() + CONNECT_TIMEOUT);
+    // `--silence-timeout` is not applied inside QUIC: there a silent connection is paused, and its
+    // own idle time ends it (plan 7, recommendation 8).
+    let silence = |own: &Option<std::sync::Arc<OwnTransport>>| if own.as_ref().is_some_and(|o| o.on_quic()) { None } else { silence_timeout };
+    // The own transport's pauses, and whether the last one was passed on (a resume is passed on
+    // only after it, and not once a reconnect prompt came in between).
+    let mut pauses = own.as_ref().map(|o| o.pauses());
+    let mut pause_forwarded = false;
     let (answered_tx, mut answered_rx) = mpsc::unbounded_channel::<()>();
     let mut frames = EverySecond::<SessionFrames>::new();
 
@@ -1004,7 +1021,30 @@ async fn drive(
                     return None;
                 }
                 if !prompt_pending {
-                    deadline = if connected { silence_timeout.map(|d| Instant::now() + d) } else { Some(Instant::now() + CONNECT_TIMEOUT) };
+                    deadline = if connected { silence(&own).map(|d| Instant::now() + d) } else { Some(Instant::now() + CONNECT_TIMEOUT) };
+                }
+                continue;
+            }
+            Some(paused) = async {
+                match pauses.as_mut() {
+                    Some(rx) => match rx.changed().await {
+                        Ok(()) => Some(*rx.borrow_and_update()),
+                        Err(_) => std::future::pending().await,
+                    },
+                    None => std::future::pending().await,
+                }
+            } => {
+                let event = match (paused, pause_forwarded) {
+                    (true, false) if connected && !prompt_pending => Some(EngineEvent::Paused),
+                    (false, true) => Some(EngineEvent::Resumed),
+                    _ => None,
+                };
+                if let Some(event) = event {
+                    pause_forwarded = matches!(event, EngineEvent::Paused);
+                    if events.send(event).await.is_err() {
+                        run.abort();
+                        return None;
+                    }
                 }
                 continue;
             }
@@ -1032,7 +1072,7 @@ async fn drive(
         };
         if event.is_some() && !prompt_pending {
             deadline = if connected {
-                silence_timeout.map(|d| Instant::now() + d)
+                silence(&own).map(|d| Instant::now() + d)
             } else {
                 Some(Instant::now() + CONNECT_TIMEOUT)
             };
@@ -1045,7 +1085,7 @@ async fn drive(
                 // A certificate met by an earlier UDP or redirection handshake is not this one.
                 drop(rejected.as_ref().and_then(RejectedSlot::take));
                 connected = true;
-                deadline = silence_timeout.map(|d| Instant::now() + d);
+                deadline = silence(&own).map(|d| Instant::now() + d);
                 Some(EngineEvent::Connected)
             }
             Action::Reconnected => {
@@ -1088,6 +1128,7 @@ async fn drive(
                 break end;
             }
             Action::Prompt { attempt, response } => {
+                pause_forwarded = false;
                 let (tx, rx) = oneshot::channel();
                 prompt_pending = true;
                 deadline = None;

@@ -26,7 +26,7 @@ pub use network::{NetworkChanges, watch_route};
 pub use rmstsc_platform::LinkStats;
 pub use input::{InputHandle, InputSource, SessionInput, input_channel};
 pub use pointer::{PointerEvent, PointerShape};
-pub use quic::{ChosenTransport, OwnTransportClose, OwnTransportCounts, OwnTransportState, QuicOffer};
+pub use quic::{ChosenTransport, OwnTransportClose, OwnTransportCounts, OwnTransportState, PauseTiming, QuicOffer};
 pub use supervisor::{DisplayReset, RetryNow, SessionEvent, Supervisor};
 pub use udp::{SharedUdp, UdpRoundTrip, UdpState, UdpTraffic};
 mod ironrdp_engine;

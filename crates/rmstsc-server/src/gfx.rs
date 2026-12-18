@@ -299,8 +299,10 @@ impl H264Stream {
             self.waiting = true;
             ServerStats::bump(&self.stats.h264_window_full);
         }
+        // Inside QUIC a silent client is the stall rule's (`quic`), not this one's.
         if self.unacknowledged.observe(Instant::now(), full)
             && let Some(kill) = &self.kill
+            && !kill.is_quic()
             && kill.ended().is_none()
         {
             warn!(

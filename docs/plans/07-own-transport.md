@@ -878,24 +878,24 @@ firewall it connects over TCP after the wait; the times of both. Linux and Windo
 (`quic/mod.rs`, `liveness.rs`, `hooks.rs`, `gfx.rs`, `sessions/handoff.rs`, `screen.rs`); `rmstsc-gui` (`ui.rs`,
 `app.rs`, `status.rs`); `rmstsc` (metrics `pauses_ms`).
 
-- [ ] Client: paused after 3 s without a packet (read from the connection's receive counters
+- [x] Client: paused after 3 s without a packet (read from the connection's receive counters
   twice a second), resumed at the next packet. `EngineEvent::Paused` and `Resumed`,
   `SessionEvent` the same. Input typed while paused is dropped, as while reconnecting, and
   held keys are released on resume.
-- [ ] On a route change while connected or paused: a new socket, `Endpoint::rebind`.
-- [ ] The dead-server probe of recommendation 8, in the QUIC module, paced by
+- [x] On a route change while connected or paused: a new socket, `Endpoint::rebind`.
+- [x] The dead-server probe of recommendation 8, in the QUIC module, paced by
   `rmstsc-resilience`'s backoff, never with a credential; its connection is the one handed to
   IronRDP's next request for a stream.
-- [ ] `--silence-timeout` is not applied on a QUIC connection.
-- [ ] After the idle time the connection ends as `TransportLost`; nothing else in the
+- [x] `--silence-timeout` is not applied on a QUIC connection.
+- [x] After the idle time the connection ends as `TransportLost`; nothing else in the
   supervisor changes.
-- [ ] Server: stalled after 3 s without a packet from the client. Encoding stops, every held
+- [x] Server: stalled after 3 s without a packet from the client. Encoding stops, every held
   key and button is released, the 15 s limit on unacknowledged frames (`gfx.rs`) is not applied
   on a QUIC connection; a key frame when packets return; the session and its agents are kept.
   A path from a new address is checked against the address policy. At the idle time
   the connection is ended; in a Windows session the park's grace is counted from the moment
   the stall began, so 75 s in all.
-- [ ] The window: a card for the pause, distinct from the reconnect card; the picture stays,
+- [x] The window: a card for the pause, distinct from the reconnect card; the picture stays,
   dimmed.
 
 **Failing tests first:**
@@ -918,6 +918,52 @@ firewall it connects over TCP after the wait; the times of both. Linux and Windo
 **Done:** automated checks pass. By hand on the laptop against `nuck10` (headless client,
 `metrics.json`): the firewall cut of 26 s, Wi-Fi off for 30 s, Wi-Fi to cable; each against
 the targets table.
+
+Done 2026-12-18 on the laptop (ARM64). Client: `quic/pause.rs` holds the times (`PauseTiming`: read
+twice a second, paused after 3 s, a probe's handshake 3 s, its confirmation 2 s, probes paced by the
+backoff rule from 0.5 s to 5 s, a new socket every second while paused); the silence rule itself is
+`rmstsc_resilience::Silence`, shared with the server. Each QUIC connection the client uses is watched
+on the QUIC thread: paused and resumed by its count of received datagrams, a new socket
+(`Endpoint::rebind`) after a route change, and while paused the probes. A probe that completes while
+the paused connection stays silent 2 s more closes the paused one; IronRDP then reconnects as after
+any lost transport, and its request for a stream gets the probe's connection (if under 4 s old: the
+server closes a connection without a session stream after 5 s). The engine passes the pauses on as
+`EngineEvent::Paused` and `Resumed` (a resume only after a pause it passed on and no reconnect prompt
+since) and applies `--silence-timeout` only outside QUIC; `IronRdpEngine::with_pause_timing` lets
+tests shorten the times. The supervisor counts nothing for a pause, drops input while paused, and
+sends `InputReset` before `Resumed`, so the window lets go of its keys. Server: `QuicLimits` gained
+`stall` (3 s), `stall_poll` (0.5 s) and `idle` (75 s, now the endpoint's idle time). After its logon a
+QUIC connection is watched on the QUIC thread: stalled after 3 s without a packet (its kill switch
+says so, the capture loop encodes nothing, every key and button is let go through a hook the server
+sets on `Connections`), heard again at the next packet (the capture loop restarts with the whole
+picture, a key frame with H.264), and closed with `Refused` when it goes on from an address the policy
+refuses. The kill switch knows a QUIC connection, and `gfx.rs` does not end one for unacknowledged
+frames. The moment a stall began is noted by the connection's address and handed with its end to
+`LogonHandoff::connection_ended_after_silence`; `Handoff::connection_ended_since` parks the Windows
+session from that moment, so the grace ends 60 s after the stall began, which the idle time (75 s)
+has passed when the connection ends. Window: `Status::Paused` with its own card ("Network lost:
+waiting", how long, no "Try now"), the picture dimmed; the info panel's state says "Paused (network
+lost)". CLI metrics: `pauses_ms`. `rmstsc-chaos`'s relay gained `change_address_to(address)` and
+`set_follow_client_moves`, which moves its upstream socket when the client takes a new socket, as a
+NAT does. Tests: 10 end to end in `rmstsc-server/tests/e2e_pause.rs` (added to `just e2e`, about 65 s;
+most with the times shortened to 1 s), 4 supervisor tests, unit tests for the silence rule (3), the
+probe pacing and the times (2), the limits (1), the hooks (1), the grace from the stall (1), the
+window's card (1), the metrics (1), the relay (2). Found while testing: after a silence of 10 s the
+server's `quinn` connection cannot answer at all, acknowledgements included, until its next loss
+probe, whose interval doubles with each one sent (15 s and more): its congestion window is full of
+the silence's unacknowledged packets and `quinn` sends no acknowledgement alone while stream data
+waits. A new path counts bytes in flight afresh, so the paused client takes a new socket every second
+(not in the plan; a route change alone would not do). Deviations: the end-to-end tests are in a file
+of their own rather than in `e2e_own_transport.rs`; a still screen's whole picture shows only as an
+H.264 key frame (IronRDP's bitmap encoder sends only changed tiles), so the still-screen test checks
+the key frame where the client decodes H.264 (Windows) and otherwise only the stall and its end;
+the stalled-client test runs on bitmaps and counts the capture's batches (new `screen_batches`),
+since with H.264 the client's full acknowledgement window stops encoding during a silence anyway;
+`network.rs` needed no change. No test covers the 75 s idle end end to end with the plan's times (the
+supervisor test and one with the server's idle time at 6 s do), nor a real Windows session's grace
+end to end. Still to do by hand on the laptop against `nuck10` (headless client, `metrics.json`):
+the firewall cut of 26 s, Wi-Fi off for 30 s, Wi-Fi to a cable; each against the targets table.
+Linux and Windows x64 in CI.
 
 ### Task 7: The connection's figures in the info panel and the metrics
 

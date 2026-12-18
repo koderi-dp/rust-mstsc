@@ -130,8 +130,11 @@ impl ConnectionHandler for Hooks {
             "connection ended"
         );
         crate::input::release_all(self.injector.as_ref());
+        // A client inside QUIC that went silent: its connection ends at the idle time, and a
+        // Windows session's grace period counts from when it went silent.
+        let silent_since = self.connections.take_stall(peer);
         if let Some(handoff) = &self.handoff {
-            handoff.connection_ended(peer, error.is_some_and(|e| !closed_by_the_client(e)));
+            handoff.connection_ended_after_silence(peer, error.is_some_and(|e| !closed_by_the_client(e)), silent_since);
         }
         PostConnectionAction::Continue
     }
@@ -288,5 +291,49 @@ mod tests {
         assert_eq!(start_session(Some(true), true), None, "resumed by the account that owns the session");
         assert_eq!(start_session(Some(false), false), None, "a logon checked as usual is not touched");
         assert_eq!(start_session(None, true), None, "plan 5's rule: one account, the cookie is kept as it was");
+    }
+
+    /// Plan 7: the end of a connection whose client inside QUIC had gone silent is reported with
+    /// the moment it went silent (a Windows session's grace counts from then); one that had not,
+    /// without.
+    #[test]
+    fn the_end_of_a_stalled_connection_says_since_when_its_client_was_silent() {
+        use ironrdp_server::ServerErrorExt as _;
+        #[derive(Default)]
+        struct Record(Mutex<Vec<(bool, Option<std::time::Instant>)>>);
+        impl crate::sessions::LogonHandoff for Record {
+            fn delegated(&self, _credentials: crate::sessions::DelegatedCredentials) -> std::io::Result<()> {
+                Ok(())
+            }
+
+            fn connection_ended_after_silence(&self, _peer: SocketAddr, dropped: bool, silent_since: Option<std::time::Instant>) {
+                self.0.lock().unwrap().push((dropped, silent_since));
+            }
+        }
+        let stats = Arc::new(ServerStats::default());
+        let connections = Arc::new(Connections::default());
+        let released = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let counted = released.clone();
+        connections.set_on_stall(Arc::new(move || {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        let peer: SocketAddr = "10.0.0.9:50000".parse().unwrap();
+        let kill = Arc::new(KillSwitch::new(stats));
+        connections.opened_tagged(peer, 3, &kill);
+        let record = Arc::new(Record::default());
+        let mut hooks = Hooks { handoff: Some(record.clone()), ..hooks(connections.clone()) };
+
+        let since = std::time::Instant::now();
+        connections.stall_began(3, Some(&kill), since);
+        assert!(kill.stalled(), "nothing is encoded for it");
+        assert_eq!(released.load(std::sync::atomic::Ordering::SeqCst), 1, "what it held is let go at once");
+        let timed_out = ServerError::io("read", std::io::Error::new(std::io::ErrorKind::TimedOut, "idle"));
+        hooks.on_disconnected(peer, Duration::from_secs(80), Some(&timed_out));
+        // Heard again before its end: no silence to report.
+        connections.stall_began(3, Some(&kill), since);
+        connections.stall_ended(3, Some(&kill));
+        assert!(!kill.stalled());
+        hooks.on_disconnected(peer, Duration::from_secs(80), Some(&timed_out));
+        assert_eq!(*record.0.lock().unwrap(), [(true, Some(since)), (true, None)]);
     }
 }

@@ -183,6 +183,8 @@ struct Shared {
     client: Mutex<Option<SocketAddr>>,
     back: Mutex<Back>,
     silent: AtomicBool,
+    /// See `UdpChaos::set_follow_client_moves`.
+    follow_moves: AtomicBool,
     burst_until: Mutex<Option<Instant>>,
     /// Loss in percent.
     loss: Mutex<f64>,
@@ -280,6 +282,7 @@ impl UdpChaos {
             client: Mutex::new(None),
             back: Mutex::new(Back { socket: Arc::clone(&back), generation: 0 }),
             silent: AtomicBool::new(false),
+            follow_moves: AtomicBool::new(false),
             burst_until: Mutex::new(None),
             loss: Mutex::new(0.0),
             rate: Mutex::new(None),
@@ -346,18 +349,22 @@ impl UdpChaos {
     /// client at a new address; nothing else is interrupted. What the upstream still sends to the
     /// old socket is dropped. Returns the new address. Call it inside the Tokio runtime.
     pub fn change_address(&self) -> io::Result<SocketAddr> {
-        let socket = Arc::new(bind(upstream_facing(self.shared.upstream))?);
-        let addr = socket.local_addr()?;
-        let generation = {
-            let mut back = lock(&self.shared.back);
-            back.generation += 1;
-            back.socket = Arc::clone(&socket);
-            back.generation
-        };
-        // The old socket stays open (a closed one would answer with ICMP); its task drops what
-        // arrives there.
-        tokio::spawn(from_upstream(Arc::clone(&self.shared), socket, generation));
-        Ok(addr)
+        new_upstream_socket(&self.shared, upstream_facing(self.shared.upstream))
+    }
+
+    /// As [`UdpChaos::change_address`], from a new socket bound to `local` (port 0 for any), so
+    /// the upstream sees the client at another IP address too (on loopback: another address of
+    /// 127.0.0.0/8).
+    pub fn change_address_to(&self, local: SocketAddr) -> io::Result<SocketAddr> {
+        new_upstream_socket(&self.shared, local)
+    }
+
+    /// While on, a client that moves to another source address (a new socket of its own) is
+    /// relayed on from a new upstream-facing socket too, as a NAT maps a new inside socket to a
+    /// new outside port; the upstream then sees the client move. Off (the default), the upstream
+    /// keeps seeing the relay's one socket.
+    pub fn set_follow_client_moves(&self, on: bool) {
+        self.shared.follow_moves.store(on, Ordering::SeqCst);
     }
 
     /// What the relay has forwarded and dropped so far.
@@ -390,6 +397,22 @@ impl Drop for UdpChaos {
 
 /// The local address for an upstream-facing socket: loopback for a loopback upstream (no
 /// firewall prompt for a test), any address otherwise.
+/// Goes on from a new upstream-facing socket bound to `local`; its address. Inside the runtime.
+fn new_upstream_socket(shared: &Arc<Shared>, local: SocketAddr) -> io::Result<SocketAddr> {
+    let socket = Arc::new(bind(local)?);
+    let addr = socket.local_addr()?;
+    let generation = {
+        let mut back = lock(&shared.back);
+        back.generation += 1;
+        back.socket = Arc::clone(&socket);
+        back.generation
+    };
+    // The old socket stays open (a closed one would answer with ICMP); its task drops what
+    // arrives there.
+    tokio::spawn(from_upstream(Arc::clone(shared), socket, generation));
+    Ok(addr)
+}
+
 fn upstream_facing(upstream: SocketAddr) -> SocketAddr {
     let ip = match (upstream.ip(), upstream.ip().is_loopback()) {
         (IpAddr::V4(_), true) => IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -431,7 +454,14 @@ async fn from_client(shared: Arc<Shared>) {
     let mut buf = vec![0u8; 65536];
     let front = Arc::clone(&shared.front);
     while let Some((n, from)) = receive(&shared, &front, &mut buf).await {
-        *lock(&shared.client) = Some(from);
+        let previous = lock(&shared.client).replace(from);
+        if shared.follow_moves.load(Ordering::SeqCst)
+            && previous.is_some_and(|previous| previous != from)
+            && let Err(error) = new_upstream_socket(&shared, upstream_facing(shared.upstream))
+        {
+            // The client is then relayed on from the socket it had; nothing else changes.
+            drop(error);
+        }
         shared.admit(Way::ToUpstream, buf[..n].to_vec());
     }
 }

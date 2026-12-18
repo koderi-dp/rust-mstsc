@@ -1387,3 +1387,28 @@ fn the_service_loop_serves_the_control_pipe_in_windows_sessions_and_stops() {
     assert_eq!(*host.reports.lock().unwrap(), ["running", "stopping"]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Plan 7: a client inside QUIC that went silent keeps its connection until the idle time (75 s);
+/// its Windows session's grace period counts from the moment it went silent, so the stall and the
+/// grace take 75 s in all, not 75 s plus 60 s.
+#[test]
+fn the_grace_period_is_counted_from_the_stall() {
+    let fixture = Fixture::new("stall-grace", CREDENTIALS_BOUND);
+    let stand_in = fixture.stand_in();
+    let alices = peer(50011);
+    fixture.sessions.before_logon(alices);
+    assert_eq!(fixture.logon("alice", None, "right"), CredentialDecision::Accept);
+    let one = stand_in.take_incoming();
+    stand_in.credentials(one);
+    stand_in.bind(one, 2);
+    assert!(fixture.sessions.session_started(Some(alices), false));
+
+    // Silent for the whole idle time when the connection ends: parked, Windows not told yet.
+    let silent_since = Instant::now().checked_sub(crate::quic::IDLE_TIMEOUT).unwrap();
+    fixture.sessions.connection_ended_after_silence(alices, true, Some(silent_since));
+    assert_eq!(stand_in.poll(), ServiceEvent::NoIncoming, "parked, Windows told nothing yet");
+    assert_eq!(fixture.sessions.handoff().served_session(), Some(2));
+    // The grace period ran from the stall: it is over already.
+    fixture.sessions.expire_grace(silent_since + GRACE_PERIOD);
+    assert!(matches!(stand_in.poll(), ServiceEvent::ConnectionBroken { connection_id: 1, .. }), "Windows is told 75 s after the stall began");
+}

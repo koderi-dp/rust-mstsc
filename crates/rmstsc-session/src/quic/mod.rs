@@ -14,8 +14,15 @@
 //!
 //! When a connection ends without RDP's own last messages, the server's close code says why
 //! ([`OwnTransportClose`]); a logoff is then shown as a logoff and not retried.
+//!
+//! A connection that goes silent is paused, not reconnected ([`pause`]): the engine hears of it
+//! through [`OwnTransport::pauses`]. A route change gives the endpoint a new socket, so the
+//! connection goes on from the new address. While paused, probes look for a server that was
+//! restarted; when one answers and the paused connection stays silent, the paused connection is
+//! closed and the probe's connection is the one IronRDP's next request gets.
 
 pub(crate) mod choose;
+pub(crate) mod pause;
 pub(crate) mod verify;
 
 use std::io;
@@ -30,9 +37,12 @@ use ironrdp_client::config::{Destination, StreamConnector, SuppliedStream};
 use quinn::{Connection, ConnectionError, Endpoint, VarInt};
 use rmstsc_resilience::{ServerEndReason, SessionEnd};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::watch;
 
 use crate::network::NetworkChanges;
 use choose::{Memory, Route};
+pub use pause::PauseTiming;
+use pause::{ProbePacing, Silence, SilenceChange};
 
 /// Each side sends a keep-alive after this long without sending anything (decision 3).
 pub(crate) const KEEP_ALIVE: Duration = Duration::from_secs(1);
@@ -49,6 +59,9 @@ const LATE_HANDSHAKE_LIMIT: Duration = Duration::from_secs(10);
 const CLOSE_WAIT: Duration = Duration::from_millis(1500);
 /// The close code the client sends: it ended the connection itself.
 const CLIENT_CLOSED: VarInt = VarInt::from_u32(0);
+/// How old a probe's connection may be when IronRDP asks for a stream: the server closes a
+/// connection that opens no session stream within 5 s of its handshake.
+const PREPARED_LIMIT: Duration = Duration::from_secs(4);
 
 /// The own transport asked for, to the server's QUIC port.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,6 +171,18 @@ pub struct OwnTransportCounts {
     pub late_handshakes_closed: u64,
     /// Handshakes that ended because the server's certificate was not accepted.
     pub certificates_rejected: u64,
+    /// Connections that went silent and were paused.
+    pub pauses: u64,
+    /// Handshakes a pause tried, to find a restarted server.
+    pub probes_started: u64,
+    /// Paused connections closed because a probe found the server answering on a new connection.
+    pub paused_connections_given_up: u64,
+    /// Probes' connections IronRDP's next request got.
+    pub probe_connections_used: u64,
+    /// New sockets after a route change.
+    pub rebinds: u64,
+    /// New sockets while paused (see `PauseTiming::rebind_every`).
+    pub paused_rebinds: u64,
 }
 
 #[derive(Default)]
@@ -168,6 +193,12 @@ struct Counters {
     skipped_while_sticky: AtomicU64,
     late_handshakes_closed: AtomicU64,
     certificates_rejected: AtomicU64,
+    pauses: AtomicU64,
+    probes_started: AtomicU64,
+    paused_connections_given_up: AtomicU64,
+    probe_connections_used: AtomicU64,
+    rebinds: AtomicU64,
+    paused_rebinds: AtomicU64,
 }
 
 fn bump(counter: &AtomicU64) {
@@ -200,7 +231,18 @@ impl OwnTransportState {
             skipped_while_sticky: get(&c.skipped_while_sticky),
             late_handshakes_closed: get(&c.late_handshakes_closed),
             certificates_rejected: get(&c.certificates_rejected),
+            pauses: get(&c.pauses),
+            probes_started: get(&c.probes_started),
+            paused_connections_given_up: get(&c.paused_connections_given_up),
+            probe_connections_used: get(&c.probe_connections_used),
+            rebinds: get(&c.rebinds),
+            paused_rebinds: get(&c.paused_rebinds),
         }
+    }
+
+    /// Whether the current connection is paused.
+    pub fn paused(&self) -> bool {
+        *self.0.paused.borrow()
     }
 }
 
@@ -233,6 +275,20 @@ struct Inner {
     network: Mutex<NetworkChanges>,
     chosen: Mutex<Option<ChosenTransport>>,
     counters: Counters,
+    timing: Mutex<PauseTiming>,
+    /// Whether the current QUIC connection is paused.
+    paused: watch::Sender<bool>,
+    /// A probe's connection to a server that answered while the paused connection did not, for
+    /// IronRDP's next request.
+    prepared: Mutex<Option<Prepared>>,
+}
+
+/// A probe's connection waiting for IronRDP's next request.
+struct Prepared {
+    key: (String, u16),
+    server: SocketAddr,
+    connection: Connection,
+    at: std::time::Instant,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -281,7 +337,25 @@ impl OwnTransport {
             network: Mutex::default(),
             chosen: Mutex::default(),
             counters: Counters::default(),
+            timing: Mutex::default(),
+            paused: watch::Sender::new(false),
+            prepared: Mutex::default(),
         })))
+    }
+
+    /// The times of the pause rule (tests shorten them).
+    pub(crate) fn set_pause_timing(&self, timing: PauseTiming) {
+        *lock(&self.0.timing) = timing;
+    }
+
+    /// Whether the current QUIC connection is paused, as it changes.
+    pub(crate) fn pauses(&self) -> watch::Receiver<bool> {
+        self.0.paused.subscribe()
+    }
+
+    /// Whether the current connection runs inside QUIC.
+    pub(crate) fn on_quic(&self) -> bool {
+        lock(&self.0.current).is_some()
     }
 
     pub(crate) fn state(&self) -> OwnTransportState {
@@ -336,9 +410,12 @@ impl OwnTransport {
         end
     }
 
-    /// The run is over: its connection goes.
+    /// The run is over: its connection goes, and a probe's connection nobody asked for.
     pub(crate) fn end_run(&self) {
         self.break_current();
+        if let Some(prepared) = lock(&self.0.prepared).take() {
+            prepared.connection.close(CLIENT_CLOSED, b"not needed");
+        }
     }
 }
 
@@ -350,6 +427,9 @@ impl Inner {
 
     fn chose(&self, chosen: ChosenTransport, connection: Option<Connection>) {
         *lock(&self.chosen) = Some(chosen);
+        // A new connection is not paused (the engine forwards this only after it forwarded a pause
+        // and no reconnect prompt came in between).
+        self.paused.send_replace(false);
         let earlier = std::mem::replace(&mut *lock(&self.current), connection);
         if let Some(earlier) = earlier {
             earlier.close(CLIENT_CLOSED, b"replaced");
@@ -381,6 +461,9 @@ impl Inner {
     /// One attempt's choice (runs on the QUIC thread).
     async fn choose(self: Arc<Self>, host: String) -> io::Result<Option<SuppliedStream>> {
         let key = (host.clone(), self.port);
+        if let Some(stream) = self.clone().take_prepared(&key).await {
+            return Ok(Some(stream));
+        }
         let route = self.route();
         let Some(wait) = lock(memory()).wait(&key, std::time::Instant::now(), route) else {
             tracing::info!("QUIC went unanswered recently; connecting by TCP");
@@ -409,21 +492,11 @@ impl Inner {
         match tokio::time::timeout(wait, &mut connecting).await {
             Ok(Ok(connection)) => {
                 lock(memory()).answered(&key);
-                let stream = match tokio::time::timeout(OPEN_STREAM_TIMEOUT, connection.open_bi()).await {
-                    Ok(Ok(stream)) => stream,
-                    _ => {
-                        tracing::warn!("QUIC connection without a session stream; connecting by TCP");
-                        connection.close(CLIENT_CLOSED, b"no session stream");
-                        return self.tcp();
-                    }
-                };
-                let local = SocketAddr::new(
-                    crate::network::local_address_towards(server).unwrap_or_else(|| connection.local_ip().unwrap_or(server.ip())),
-                    self.endpoint_for(server).and_then(|e| e.local_addr()).map(|a| a.port()).unwrap_or(0),
-                );
                 tracing::info!(handshake_ms = started.elapsed().as_millis(), "connecting inside QUIC");
-                self.chose(ChosenTransport::Quic, Some(connection));
-                Ok(Some(SuppliedStream::new(SessionStream { send: stream.0, recv: stream.1 }, local)))
+                match self.clone().use_connection(connection, server, host).await {
+                    Some(stream) => Ok(Some(stream)),
+                    None => self.tcp(),
+                }
             }
             Ok(Err(error)) if self.rejection.happened() => {
                 tracing::warn!(?error, "the server's certificate was not accepted in the QUIC handshake");
@@ -456,6 +529,153 @@ impl Inner {
                 });
                 self.tcp()
             }
+        }
+    }
+}
+
+impl Inner {
+    /// Opens the session stream on `connection` and makes it the current one, watched for pauses.
+    /// `None` (the connection closed) when no stream opened.
+    async fn use_connection(self: Arc<Self>, connection: Connection, server: SocketAddr, host: String) -> Option<SuppliedStream> {
+        let stream = match tokio::time::timeout(OPEN_STREAM_TIMEOUT, connection.open_bi()).await {
+            Ok(Ok(stream)) => stream,
+            _ => {
+                tracing::warn!("QUIC connection without a session stream; connecting by TCP");
+                connection.close(CLIENT_CLOSED, b"no session stream");
+                return None;
+            }
+        };
+        let local = SocketAddr::new(
+            crate::network::local_address_towards(server).unwrap_or_else(|| connection.local_ip().unwrap_or(server.ip())),
+            self.endpoint_for(server).and_then(|e| e.local_addr()).map(|a| a.port()).unwrap_or(0),
+        );
+        self.chose(ChosenTransport::Quic, Some(connection.clone()));
+        tokio::spawn(self.clone().watch(connection, server, host));
+        Some(SuppliedStream::new(SessionStream { send: stream.0, recv: stream.1 }, local))
+    }
+
+    /// A probe's connection to this server, if one waits and is still fresh.
+    async fn take_prepared(self: Arc<Self>, key: &(String, u16)) -> Option<SuppliedStream> {
+        let prepared = lock(&self.prepared).take()?;
+        let fresh = prepared.at.elapsed() < PREPARED_LIMIT && prepared.connection.close_reason().is_none();
+        if prepared.key != *key || !fresh {
+            prepared.connection.close(CLIENT_CLOSED, b"not needed");
+            return None;
+        }
+        tracing::info!("connecting inside the QUIC connection a probe made");
+        bump(&self.counters.probe_connections_used);
+        self.clone().use_connection(prepared.connection, prepared.server, key.0.clone()).await
+    }
+
+    fn is_current(&self, connection: &Connection) -> bool {
+        lock(&self.current).as_ref().is_some_and(|c| c.stable_id() == connection.stable_id())
+    }
+
+    /// Watches the current connection until it ends or is replaced: pauses it after silence and
+    /// resumes it at the next packet, probes for a restarted server while paused, and gives the
+    /// endpoint a new socket after a route change.
+    async fn watch(self: Arc<Self>, connection: Connection, server: SocketAddr, host: String) {
+        let timing = *lock(&self.timing);
+        let network = lock(&self.network).clone();
+        let mut changes = network.count();
+        let mut silence = Silence::new(timing.after);
+        let mut tick = tokio::time::interval(timing.poll);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut probe: Option<tokio::task::JoinHandle<()>> = None;
+        let mut last_rebind = std::time::Instant::now();
+        loop {
+            tokio::select! {
+                _ = connection.closed() => break,
+                _ = tick.tick() => {
+                    if !self.is_current(&connection) {
+                        break;
+                    }
+                    let now = std::time::Instant::now();
+                    if silence.silent() && now.saturating_duration_since(last_rebind) >= timing.rebind_every {
+                        last_rebind = now;
+                        if self.rebind_socket(server).is_ok() {
+                            bump(&self.counters.paused_rebinds);
+                        }
+                    }
+                    match silence.observe(now, connection.stats().udp_rx.datagrams) {
+                        Some(SilenceChange::Silent) => {
+                            tracing::info!(after_ms = timing.after.as_millis(), "no packet from the server; the connection is paused");
+                            bump(&self.counters.pauses);
+                            self.paused.send_replace(true);
+                            probe = Some(tokio::spawn(self.clone().probe(connection.clone(), server, host.clone(), timing)));
+                            last_rebind = now;
+                        }
+                        Some(SilenceChange::Heard) => {
+                            tracing::info!("packets from the server again; the connection resumes");
+                            self.paused.send_replace(false);
+                            if let Some(probe) = probe.take() {
+                                probe.abort();
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                () = network.changed_since(changes) => {
+                    changes = network.count();
+                    if self.is_current(&connection) {
+                        self.rebind(server);
+                    }
+                }
+            }
+        }
+        if let Some(probe) = probe {
+            probe.abort();
+        }
+    }
+
+    /// A new socket for the endpoint towards `server`: the connection goes on from the address the
+    /// route now gives, and the server validates the new path.
+    fn rebind(&self, server: SocketAddr) {
+        match self.rebind_socket(server) {
+            Ok(()) => {
+                bump(&self.counters.rebinds);
+                tracing::info!("the route changed; the QUIC connection goes on from a new socket");
+            }
+            Err(error) => tracing::warn!(kind = ?error.kind(), "cannot give the QUIC endpoint a new socket"),
+        }
+    }
+
+    fn rebind_socket(&self, server: SocketAddr) -> io::Result<()> {
+        let any: SocketAddr = if server.is_ipv4() { (Ipv4Addr::UNSPECIFIED, 0).into() } else { (Ipv6Addr::UNSPECIFIED, 0).into() };
+        self.endpoint_for(server)?.rebind(std::net::UdpSocket::bind(any)?)
+    }
+
+    /// While `old` is paused: fresh handshakes to the server, paced by the backoff rule, each with
+    /// no credential. When one completes and `old` is still paused after the confirmation time,
+    /// `old` is closed (IronRDP then reconnects as after any lost transport) and the probe's
+    /// connection waits for IronRDP's request.
+    async fn probe(self: Arc<Self>, old: Connection, server: SocketAddr, host: String, timing: PauseTiming) {
+        let mut pacing = ProbePacing::new(timing.probe_backoff);
+        loop {
+            tokio::time::sleep(pacing.next_wait(fastrand::f64())).await;
+            if old.close_reason().is_some() || !*self.paused.borrow() {
+                return;
+            }
+            if crate::network::local_address_towards(server).is_none() {
+                continue;
+            }
+            let connecting = match self.endpoint_for(server).and_then(|e| e.connect_with(self.config.clone(), server, &host).map_err(io::Error::other)) {
+                Ok(connecting) => connecting,
+                Err(_) => continue,
+            };
+            bump(&self.counters.probes_started);
+            let Ok(Ok(fresh)) = tokio::time::timeout(timing.probe_handshake, connecting).await else { continue };
+            tracing::info!("a probe reached the server while the connection is paused");
+            tokio::time::sleep(timing.probe_confirm).await;
+            if !*self.paused.borrow() || old.close_reason().is_some() {
+                fresh.close(CLIENT_CLOSED, b"not needed");
+                return;
+            }
+            tracing::info!("the server answers a new connection but not the paused one; giving the paused one up");
+            *lock(&self.prepared) = Some(Prepared { key: (host, self.port), server, connection: fresh, at: std::time::Instant::now() });
+            bump(&self.counters.paused_connections_given_up);
+            old.close(CLIENT_CLOSED, b"the server answers a new connection");
+            return;
         }
     }
 }

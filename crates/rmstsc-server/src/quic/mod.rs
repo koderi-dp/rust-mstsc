@@ -18,6 +18,13 @@
 //! numbering); when IronRDP reports the logon of a connection, only the QUIC connection with that
 //! tag is let go of the limits ([`crate::liveness::Connections::logged_on`]).
 //!
+//! After its logon a connection is watched for silence (plan 7, recommendation 8): no packet from
+//! the client for [`QuicLimits::stall`] stalls it (encoding stops, every key and button the client
+//! held is let go, the session and its agents are kept); the next packet ends the stall (the
+//! picture restarts with a whole frame); the idle time ([`QuicLimits::idle`]) ends the connection.
+//! A connection that goes on from a new client address is checked against the address policy
+//! again, and closed if the policy refuses it.
+//!
 //! When the RDP session ends, however it ends, the server finishes the session stream, waits at
 //! most [`FINISH_WAIT`] for the client to acknowledge all of it, and closes the connection with a
 //! [`CloseCode`] naming why. A QUIC connection that closes ends the RDP session (its stream fails).
@@ -44,6 +51,7 @@ pub(crate) use limits::{Pending, PendingSlot};
 
 use crate::address::AddressPolicy;
 use crate::liveness::{Connections, Ended, KillSwitch};
+use rmstsc_resilience::{Silence, SilenceChange};
 use crate::stats::ServerStats;
 
 /// The application protocol our client and server agree on in QUIC's TLS handshake.
@@ -51,7 +59,8 @@ pub const ALPN: &[u8] = b"rmstsc/1";
 /// Each side sends a keep-alive after this long without sending anything (decision 3).
 pub const KEEP_ALIVE: Duration = Duration::from_secs(1);
 /// A connection from which nothing arrived for this long is gone (decision 3: the 15 s in which a
-/// dead TCP client is noticed plus the 60 s of grace a Windows session is kept for it).
+/// dead TCP client is noticed plus the 60 s of grace a Windows session is kept for it); the default
+/// of [`QuicLimits::idle`].
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(75);
 /// How long the server waits for the client to acknowledge the end of the session stream before
 /// it closes the connection.
@@ -200,11 +209,13 @@ pub(crate) struct LinkState {
     phase: watch::Sender<Phase>,
     /// Why the server closes it, when decided before the session ends (the first counts).
     code: Mutex<Option<CloseCode>>,
+    /// Its kill switch, once it is handed to the server.
+    kill: Mutex<std::sync::Weak<KillSwitch>>,
 }
 
 impl LinkState {
     pub fn new(tag: u64) -> Self {
-        Self { tag, phase: watch::Sender::new(Phase::Waiting), code: Mutex::new(None) }
+        Self { tag, phase: watch::Sender::new(Phase::Waiting), code: Mutex::new(None), kill: Mutex::default() }
     }
 
     pub fn tag(&self) -> u64 {
@@ -246,6 +257,16 @@ impl LinkState {
     fn code(&self) -> Option<CloseCode> {
         self.code.lock().ok().and_then(|c| *c)
     }
+
+    fn set_kill(&self, kill: &Arc<KillSwitch>) {
+        if let Ok(mut slot) = self.kill.lock() {
+            *slot = Arc::downgrade(kill);
+        }
+    }
+
+    fn kill(&self) -> Option<Arc<KillSwitch>> {
+        self.kill.lock().ok().and_then(|k| k.upgrade())
+    }
 }
 
 /// The session stream of a QUIC connection, as the RDP server reads and writes it. Dropping it
@@ -264,6 +285,8 @@ pub struct QuicStream {
 impl QuicStream {
     /// Handed to the server with `kill`.
     pub(crate) fn handed(&mut self, kill: Arc<KillSwitch>) {
+        kill.mark_quic();
+        self.link.set_kill(&kill);
         self.kill = Some(kill);
         self.link.handed();
     }
@@ -419,11 +442,11 @@ struct Shared {
 /// The endpoint's transport settings: keep-alive and idle time (decision 3), no datagrams, and,
 /// until the logon, room for the session stream and one stream more of each kind (which closes
 /// the connection; with no room a peer's extra stream would wait unseen).
-fn transport_config() -> anyhow::Result<quinn::TransportConfig> {
+fn transport_config(limits: &QuicLimits) -> anyhow::Result<quinn::TransportConfig> {
     let mut transport = quinn::TransportConfig::default();
     transport
         .keep_alive_interval(Some(KEEP_ALIVE))
-        .max_idle_timeout(Some(quinn::IdleTimeout::try_from(IDLE_TIMEOUT).context("idle timeout")?))
+        .max_idle_timeout(Some(quinn::IdleTimeout::try_from(limits.idle).context("idle timeout")?))
         .datagram_receive_buffer_size(None)
         .max_concurrent_bidi_streams(quinn::VarInt::from_u32(2))
         .max_concurrent_uni_streams(quinn::VarInt::from_u32(1));
@@ -432,10 +455,10 @@ fn transport_config() -> anyhow::Result<quinn::TransportConfig> {
 
 /// The endpoint's configuration over `tls` (built by hand, see `certificate`): migration on (a
 /// client that changes address keeps its connection), the transport settings above.
-fn server_config(tls: Arc<rustls::ServerConfig>) -> anyhow::Result<quinn::ServerConfig> {
+fn server_config(tls: Arc<rustls::ServerConfig>, limits: &QuicLimits) -> anyhow::Result<quinn::ServerConfig> {
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).context("the QUIC TLS configuration")?;
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
-    config.transport_config(Arc::new(transport_config()?)).migration(true);
+    config.transport_config(Arc::new(transport_config(limits)?)).migration(true);
     Ok(config)
 }
 
@@ -463,7 +486,7 @@ pub(crate) fn start(
     stats: Arc<ServerStats>,
 ) -> anyhow::Result<Endpoints> {
     anyhow::ensure!(!listen.is_empty(), "no address to listen on for QUIC");
-    let config = server_config(tls)?;
+    let config = server_config(tls, &limits)?;
     let listen = listen.to_vec();
     let tags = Arc::new(AtomicU64::new(1));
     let (accepted_tx, accepted) = mpsc::unbounded_channel();
@@ -671,6 +694,58 @@ async fn connection(
     }
     debug!(%peer, tag, "a QUIC connection logged on");
     drop(slot);
+    after_logon(&connection, peer, &link, &shared).await;
+}
+
+/// A logged-on connection until it ends: stalled while its client is silent, and checked against
+/// the address policy when it goes on from a new address.
+async fn after_logon(connection: &quinn::Connection, peer: SocketAddr, link: &LinkState, shared: &Shared) {
+    let limits = shared.limits;
+    let mut silence = Silence::new(limits.stall);
+    let mut tick = tokio::time::interval(limits.stall_poll);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut address = connection.remote_address();
+    loop {
+        tokio::select! {
+            _ = connection.closed() => break,
+            _ = tick.tick() => {}
+        }
+        let now = std::time::Instant::now();
+        let kill = link.kill();
+        match silence.observe(now, connection.stats().udp_rx.datagrams) {
+            Some(SilenceChange::Silent) => {
+                ServerStats::bump(&shared.stats.quic_stalls);
+                info!(%peer, tag = link.tag, "no packet from the client; its session is kept, encoding stops and what it held is let go");
+                let since = now.checked_sub(limits.stall).unwrap_or(now);
+                shared.connections.stall_began(link.tag, kill.as_deref(), since);
+            }
+            Some(SilenceChange::Heard) => {
+                ServerStats::bump(&shared.stats.quic_stalls_ended);
+                info!(%peer, tag = link.tag, "the client is heard again; its picture restarts");
+                shared.connections.stall_ended(link.tag, kill.as_deref());
+            }
+            None => {}
+        }
+        let now_at = connection.remote_address();
+        if now_at != address {
+            address = now_at;
+            ServerStats::bump(&shared.stats.quic_paths_changed);
+            if !shared.policy.allows(now_at.ip()) {
+                ServerStats::bump(&shared.stats.quic_paths_refused);
+                info!(%peer, "closing a QUIC connection that went on from an address that is not allowed (see --allow-any-address)");
+                link.close_with(CloseCode::Refused);
+                connection.close(CloseCode::Refused.varint(), CloseCode::Refused.reason().as_bytes());
+                break;
+            }
+            debug!(%peer, "the QUIC connection goes on from a new client address");
+        }
+    }
+    // The connection is over: a stall ends with it (its start stays noted for the end's report).
+    if silence.silent()
+        && let Some(kill) = link.kill()
+    {
+        kill.set_stalled(None);
+    }
 }
 
 #[cfg(test)]
