@@ -29,6 +29,12 @@
 //! area is about half the bytes of a sharp one and not faster, so a change is worth the two key
 //! frames only when it goes on: as when scrolling, dragging a window or playing a video.
 //!
+//! **Sharp only once shown** (plan 7, frames on streams of their own): there the client reports
+//! every frame, and an area sent sharp counts as sharp only once the client reports that frame
+//! shown. Until then it is *awaited*: not due again by itself, so nothing is sent twice while the
+//! report is on its way. A frame reported dropped makes its areas due at once; areas still awaited
+//! [`ACK_WAIT`] after their frame are due again with the next change (the next frame sent).
+//!
 //! This module only decides; it holds no pixels and sends nothing.
 
 use std::collections::VecDeque;
@@ -43,6 +49,16 @@ pub const TILE: u32 = 64;
 pub const STILL_AFTER: Duration = Duration::from_millis(300);
 /// More rectangles than this in one sharp pass are sent as their bounding box.
 pub const MAX_REGIONS: usize = 64;
+/// How long an area sent sharp waits for its frame's report before the next change sends it
+/// sharp again.
+pub const ACK_WAIT: Duration = Duration::from_secs(1);
+
+/// A tile sent sharp in a frame whose report has not come yet.
+#[derive(Clone, Copy, Debug)]
+struct Awaited {
+    frame: u64,
+    sent: Instant,
+}
 
 /// The encoder settings a frame is encoded with. Two steps: the Windows host has more, but with
 /// OpenH264 every change of step costs a key frame (see `h264`), so the steps are few.
@@ -63,6 +79,10 @@ pub struct Refiner {
     /// Per tile, row by row: `Some(when it last changed)` while it is coarse; `None` once sharp
     /// (or never sent).
     coarse_since: Vec<Option<Instant>>,
+    /// Per tile: sent sharp in a frame not reported yet.
+    awaited: Vec<Option<Awaited>>,
+    /// The tiles the last [`Refiner::take_still`] took.
+    taken: Vec<usize>,
 }
 
 impl Refiner {
@@ -71,7 +91,7 @@ impl Refiner {
         let columns = width.div_ceil(TILE);
         let rows = height.div_ceil(TILE);
         let tiles = usize::try_from(columns * rows).unwrap_or(0);
-        Self { width, height, columns, coarse_since: vec![None; tiles] }
+        Self { width, height, columns, coarse_since: vec![None; tiles], awaited: vec![None; tiles], taken: Vec::new() }
     }
 
     /// `rects` were sent at motion quality at `now`: the tiles they touch are coarse and changed.
@@ -83,8 +103,9 @@ impl Refiner {
             }
             for row in rect.y / TILE..rect.bottom().div_ceil(TILE) {
                 for column in rect.x / TILE..rect.right().div_ceil(TILE) {
-                    if let Some(tile) = self.tile_mut(column, row) {
-                        *tile = Some(now);
+                    if let Some(index) = self.index(column, row) {
+                        self.coarse_since[index] = Some(now);
+                        self.awaited[index] = None;
                     }
                 }
             }
@@ -106,7 +127,10 @@ impl Refiner {
         let mut rects: Vec<Rect> = Vec::new();
         // Rectangles still open for growing downwards: those that ended on the previous row.
         let mut open: Vec<usize> = Vec::new();
-        for (row, tiles) in self.coarse_since.chunks_mut(usize::try_from(self.columns).unwrap_or(1).max(1)).enumerate() {
+        self.taken.clear();
+        let per_row = usize::try_from(self.columns).unwrap_or(1).max(1);
+        for (row, tiles) in self.coarse_since.chunks_mut(per_row).enumerate() {
+            let first = row * per_row;
             let row = u32::try_from(row).unwrap_or(u32::MAX);
             let mut runs = Vec::new();
             let mut column = 0;
@@ -115,6 +139,7 @@ impl Refiner {
                     let start = column;
                     while column < tiles.len() && due(&tiles[column]) {
                         tiles[column] = None;
+                        self.taken.push(first + column);
                         column += 1;
                     }
                     runs.push((start, column));
@@ -158,6 +183,12 @@ impl Refiner {
     /// `rects` were sent at sharp quality: the tiles they cover entirely are sharp. A tile they
     /// cover in part keeps its state (the rest of it is as coarse as it was).
     pub fn sent_sharp(&mut self, rects: &[Rect]) {
+        self.sent_sharp_in(rects, None);
+    }
+
+    /// Like [`Refiner::sent_sharp`], but the coarse tiles it covers are awaited in `frame` (see
+    /// the module's notes) instead of sharp at once.
+    fn sent_sharp_in(&mut self, rects: &[Rect], frame: Option<Awaited>) {
         for rect in rects {
             let rect = rect.clip(self.width, self.height);
             if rect.is_empty() {
@@ -168,21 +199,60 @@ impl Refiner {
                     let (right, bottom) = (((column + 1) * TILE).min(self.width), ((row + 1) * TILE).min(self.height));
                     if right <= rect.right()
                         && bottom <= rect.bottom()
-                        && let Some(tile) = self.tile_mut(column, row)
+                        && let Some(index) = self.index(column, row)
                     {
-                        *tile = None;
+                        if let Some(frame) = frame
+                            && self.coarse_since[index].is_some()
+                        {
+                            self.awaited[index] = Some(frame);
+                        }
+                        self.coarse_since[index] = None;
                     }
                 }
             }
         }
     }
 
-    fn tile_mut(&mut self, column: u32, row: u32) -> Option<&mut Option<Instant>> {
+    /// The tiles the last [`Refiner::take_still`] took are awaited in `frame`.
+    fn await_taken(&mut self, frame: Awaited) {
+        for &index in &self.taken {
+            if let Some(slot) = self.awaited.get_mut(index) {
+                *slot = Some(frame);
+            }
+        }
+    }
+
+    /// The client reported `frame` shown (its tiles are sharp) or dropped (due at `now`).
+    fn reported(&mut self, frame: u64, shown: bool, now: Instant) {
+        let due_now = now.checked_sub(STILL_AFTER).unwrap_or(now);
+        for (awaited, coarse) in self.awaited.iter_mut().zip(&mut self.coarse_since) {
+            if awaited.is_some_and(|a| a.frame == frame) {
+                *awaited = None;
+                if !shown {
+                    *coarse = Some(due_now);
+                }
+            }
+        }
+    }
+
+    /// Tiles awaited for [`ACK_WAIT`] or more at `now` are coarse again, as of their frame.
+    fn expire(&mut self, now: Instant) {
+        for (awaited, coarse) in self.awaited.iter_mut().zip(&mut self.coarse_since) {
+            if let Some(a) = *awaited
+                && now.saturating_duration_since(a.sent) >= ACK_WAIT
+            {
+                *awaited = None;
+                *coarse = Some(a.sent);
+            }
+        }
+    }
+
+    fn index(&self, column: u32, row: u32) -> Option<usize> {
         if column >= self.columns {
             return None;
         }
         let index = usize::try_from(row * self.columns + column).ok()?;
-        self.coarse_since.get_mut(index)
+        (index < self.coarse_since.len()).then_some(index)
     }
 }
 
@@ -214,6 +284,8 @@ pub struct Policy {
     step: Option<Quality>,
     /// Blocks changed per frame (at most half of `motion_blocks` each), oldest first.
     recent: VecDeque<(Instant, u64)>,
+    /// Areas count as sharp only once their frame is reported shown.
+    acknowledging: bool,
 }
 
 impl Policy {
@@ -228,6 +300,7 @@ impl Policy {
             calm_blocks: (blocks / CALM_SHARE).max(1),
             step: None,
             recent: VecDeque::new(),
+            acknowledging: false,
         }
     }
 
@@ -256,11 +329,7 @@ impl Policy {
 
     /// A frame with `rects` as its regions was sent at `quality` at `now`.
     pub fn sent(&mut self, rects: &[Rect], quality: Quality, now: Instant) {
-        self.step = Some(quality);
-        match quality {
-            Quality::Motion => self.tiles.sent_coarse(rects, now),
-            Quality::Sharp => self.tiles.sent_sharp(rects),
-        }
+        self.sent_numbered(rects, quality, now, None);
     }
 
     /// When the sharp pass may run, if any area is coarse. In the sharp step that is as soon as an
@@ -283,6 +352,41 @@ impl Policy {
     /// The sharp pass was sent.
     pub fn sharp_sent(&mut self) {
         self.step = Some(Quality::Sharp);
+    }
+
+
+    /// Areas count as sharp only once the client reports the frame that made them sharp shown
+    /// (frames on streams of their own).
+    pub fn wait_for_acknowledgements(&mut self) {
+        self.acknowledging = true;
+    }
+
+    /// A frame numbered `number` (on a carrier that numbers its frames) with `rects` as its
+    /// regions was sent at `quality` at `now`. Areas whose sharp frame went unreported for
+    /// [`ACK_WAIT`] are due again from now on.
+    pub fn sent_numbered(&mut self, rects: &[Rect], quality: Quality, now: Instant, number: Option<u64>) {
+        let awaited = number.filter(|_| self.acknowledging).map(|frame| Awaited { frame, sent: now });
+        if self.acknowledging {
+            self.tiles.expire(now);
+        }
+        self.step = Some(quality);
+        match quality {
+            Quality::Motion => self.tiles.sent_coarse(rects, now),
+            Quality::Sharp => self.tiles.sent_sharp_in(rects, awaited),
+        }
+    }
+
+    /// The sharp pass was sent as the frame numbered `number` at `now`.
+    pub fn sharp_sent_numbered(&mut self, number: Option<u64>, now: Instant) {
+        self.step = Some(Quality::Sharp);
+        if let Some(frame) = number.filter(|_| self.acknowledging) {
+            self.tiles.await_taken(Awaited { frame, sent: now });
+        }
+    }
+
+    /// The client reported the frame numbered `number` shown, or dropped, at `now`.
+    pub fn reported(&mut self, number: u64, shown: bool, now: Instant) {
+        self.tiles.reported(number, shown, now);
     }
 
     /// The sharp pass of `rects` could not be sent: they are coarse again, due after a new wait.
@@ -339,6 +443,63 @@ mod tests {
     use super::*;
 
     const LATER: Duration = Duration::from_millis(1);
+
+    /// Real motion over the whole desktop, then stillness: the sharp pass is sent as frame 10,
+    /// and acknowledged or not. Then, much later, a small change elsewhere (frame 11).
+    #[test]
+    fn an_area_is_sharp_only_after_its_sharp_frame_is_acknowledged() {
+        for acknowledged in [false, true] {
+            let mut policy = Policy::new(640, 480);
+            policy.wait_for_acknowledgements();
+            let whole = [Rect::new(0, 0, 640, 480)];
+            let start = Instant::now();
+            let mut now = start;
+            for number in 1..=5 {
+                let quality = policy.frame(&whole, false, now);
+                policy.sent_numbered(&whole, quality, now, Some(number));
+                policy.reported(number, true, now);
+                now += Duration::from_millis(16);
+            }
+            assert_eq!(policy.step(), Some(Quality::Motion), "the motion step");
+            let due = policy.sharp_at(now).unwrap();
+            let sharp = policy.take_sharp(due);
+            assert!(!sharp.is_empty());
+            policy.sharp_sent_numbered(Some(10), due);
+            if acknowledged {
+                policy.reported(10, true, due + Duration::from_millis(5));
+            }
+            let later = due + Duration::from_secs(3);
+            assert_eq!(policy.sharp_at(later), None, "acknowledged {acknowledged}: nothing more is due while nothing changes");
+            // The next change: a cursor, sent sharp as an ordinary frame.
+            let cursor = [Rect::new(600, 440, 2, 20)];
+            let quality = policy.frame(&cursor, false, later);
+            assert_eq!(quality, Quality::Sharp);
+            policy.sent_numbered(&cursor, quality, later, Some(11));
+            policy.reported(11, true, later);
+            if acknowledged {
+                assert_eq!(policy.sharp_at(later), None, "the acknowledged sharp pass is not sent again");
+            } else {
+                let due = policy.sharp_at(later).expect("the unacknowledged area is due again");
+                assert!(due <= later + STILL_AFTER);
+                assert_eq!(policy.take_sharp(due), sharp, "the same areas, sent sharp again");
+            }
+        }
+    }
+
+    #[test]
+    fn a_sharp_frame_reported_dropped_is_due_again() {
+        let mut policy = Policy::new(640, 480);
+        policy.wait_for_acknowledgements();
+        let start = Instant::now();
+        let area = [Rect::new(0, 0, 64, 64)];
+        policy.tiles.sent_coarse(&area, start);
+        let due = policy.sharp_at(start).unwrap();
+        assert_eq!(policy.take_sharp(due), area.to_vec());
+        policy.sharp_sent_numbered(Some(1), due);
+        assert_eq!(policy.sharp_at(due), None, "awaited, not due");
+        policy.reported(1, false, due + LATER);
+        assert_eq!(policy.take_sharp(policy.sharp_at(due + LATER).unwrap()), area.to_vec(), "dropped: due again");
+    }
 
     #[test]
     fn nothing_is_due_before_anything_was_sent() {

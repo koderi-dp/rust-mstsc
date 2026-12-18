@@ -55,8 +55,8 @@ pub(crate) trait FrameCarrier: Send {
     /// Whether the client has room for another frame: none may be encoded while it has not.
     fn ready(&mut self) -> bool;
 
-    /// Hands `frame` to the client.
-    fn send(&mut self, frame: Frame<'_>) -> Result<(), SendError>;
+    /// Hands `frame` to the client; its number, on a carrier whose client reports each frame.
+    fn send(&mut self, frame: Frame<'_>) -> Result<Option<u64>, SendError>;
 
     /// The round trip the client's frame acknowledgements show, on average and at least, in
     /// milliseconds, when it has any.
@@ -65,6 +65,11 @@ pub(crate) trait FrameCarrier: Send {
     /// Whether the client asked for a key frame since the last call.
     fn take_key_request(&mut self) -> bool {
         false
+    }
+
+    /// What the client reported since the last call.
+    fn take_reports(&mut self) -> Vec<FrameReport> {
+        Vec::new()
     }
 
     /// Whether frames go on streams of their own.
@@ -90,13 +95,13 @@ impl FrameCarrier for EgfxCarrier {
         !self.pipeline.lock().is_ok_and(|p| p.should_backpressure())
     }
 
-    fn send(&mut self, frame: Frame<'_>) -> Result<(), SendError> {
+    fn send(&mut self, frame: Frame<'_>) -> Result<Option<u64>, SendError> {
         let mut pipeline = self.pipeline.lock().map_err(|_| SendError::Pipeline("lock poisoned".into()))?;
         let millis = u32::try_from(frame.timestamp.as_millis() % u128::from(u32::MAX)).unwrap_or(0);
         pipeline
             .try_send_avc420_frame(frame.surface, frame.data, frame.regions, millis)
             .map_err(|e| SendError::Pipeline(e.to_string()))?;
-        flush(&mut pipeline, &self.events)
+        flush(&mut pipeline, &self.events).map(|()| None)
     }
 
     fn ack_rtt_ms(&self) -> Option<(f32, f32)> {
@@ -250,7 +255,7 @@ impl FrameCarrier for StreamCarrier {
         self.own.reports.lock().is_ok_and(|r| r.awaited.len() < MAX_AWAITED)
     }
 
-    fn send(&mut self, frame: Frame<'_>) -> Result<(), SendError> {
+    fn send(&mut self, frame: Frame<'_>) -> Result<Option<u64>, SendError> {
         let length = u32::try_from(frame.data.len())
             .ok()
             .filter(|l| *l as usize <= rmstsc_wire::MAX_ACCESS_UNIT)
@@ -280,7 +285,8 @@ impl FrameCarrier for StreamCarrier {
         if let Ok(mut reports) = self.own.reports.lock() {
             reports.awaited.insert(number);
         }
-        self.own.tx.send(bytes.freeze()).map_err(|_| SendError::Pipeline("the QUIC connection is gone".into()))
+        self.own.tx.send(bytes.freeze()).map_err(|_| SendError::Pipeline("the QUIC connection is gone".into()))?;
+        Ok(Some(number))
     }
 
     fn ack_rtt_ms(&self) -> Option<(f32, f32)> {
@@ -289,6 +295,10 @@ impl FrameCarrier for StreamCarrier {
 
     fn take_key_request(&mut self) -> bool {
         self.own.reports.lock().is_ok_and(|mut r| std::mem::take(&mut r.key_wanted))
+    }
+
+    fn take_reports(&mut self) -> Vec<FrameReport> {
+        self.own.reports.lock().map(|mut r| std::mem::take(&mut r.reports)).unwrap_or_default()
     }
 
     fn on_streams(&self) -> bool {
@@ -330,6 +340,8 @@ mod tests {
         assert_eq!(&rest[..], &[1, 2, 3]);
         own.reports().lock().unwrap().report(FrameReport { number: 2, arrived_us: 0, decode_us: 0, shown: true });
         assert!(carrier.ready(), "a report makes room");
+        assert_eq!(carrier.take_reports().iter().map(|r| r.number).collect::<Vec<_>>(), vec![2]);
+        assert!(carrier.take_reports().is_empty());
         own.reports().lock().unwrap().key_wanted();
         assert!(carrier.take_key_request());
         assert!(!carrier.take_key_request(), "asked once, taken once");

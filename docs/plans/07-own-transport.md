@@ -1074,15 +1074,15 @@ answered after the server's 5 s. Open: Windows x64 and Linux (CI).
 `refine.rs`); `rmstsc-session` (new `quic/frames.rs`, `graphics_adapter.rs`, `media.rs`,
 `ironrdp_engine.rs`); `rmstsc` (a counting sink for the headless client).
 
-- [ ] Server: the carrier interface; `EgfxCarrier` is today's code moved, `StreamCarrier` the
+- [x] Server: the carrier interface; `EgfxCarrier` is today's code moved, `StreamCarrier` the
   new one. Frame numbers, the epoch count, capture time. A key frame at the start of every
   epoch and whenever the client asks.
-- [ ] Client: the reader, ordering, the epoch rule, the decoder from the engine's factory, the
+- [x] Client: the reader, ordering, the epoch rule, the decoder from the engine's factory, the
   shared sink, feedback per frame. A decode error asks for a key frame and shows nothing until
   it arrives.
-- [ ] The sharp pass counts an area sharp only when its sharp frame is acknowledged as shown.
-- [ ] Frame timings (`SharedMedia`) and the codec row work as on RDP.
-- [ ] Offered only with GPU composition or the headless sink; otherwise H.264 stays in RDP's
+- [x] The sharp pass counts an area sharp only when its sharp frame is acknowledged as shown.
+- [x] Frame timings (`SharedMedia`) and the codec row work as on RDP.
+- [x] Offered only with GPU composition or the headless sink; otherwise H.264 stays in RDP's
   channel.
 
 **Failing tests first:**
@@ -1104,6 +1104,53 @@ answered after the server's 5 s. Open: Windows x64 and Linux (CI).
 **Done:** automated checks pass. By hand: the window against plan 5's server on `nuck10`,
 scrolling console text and a full screen of moving text: 60 frames per second in each second,
 the picture checked by eye, the info panel's rows.
+
+Done 2026-12-18 on the laptop (ARM64), apart from the hand check on `nuck10`, which is open. The
+server's capture thread hands each frame to a carrier (`carrier.rs`): `EgfxCarrier` is the code
+that sent frames in RDP's graphics channel, moved unchanged; `StreamCarrier` writes each frame on
+a unidirectional stream of its own at the session stream's priority (kind byte, `FrameHeader`,
+access unit) from the QUIC thread. The client has room while fewer than 4 frames await its
+report. Numbers count from 1 per connection and the epoch is the number of surfaces the
+connection's graphics channel made (each comes after a reset); both live in the connection's
+`FrameLink`, so a mode change's new capture thread goes on counting. A key frame starts every
+epoch (as before) and follows every request on the feedback stream. Surfaces, resets and
+mapping stay in RDP's channel. Frames move to streams once both hellos offer own frames and
+every frame sent in RDP's channel is acknowledged, starting with a key frame; in the tests the
+hellos always came before the client's graphics pipeline, so no frame ever went in RDP's
+channel except in the test that delays the client's hello. The server offers own frames always;
+the client offers them only with a graphics sink, H.264 and a decoder (the window has a sink only
+with GPU composition; the headless client now has a counting sink, `rmstsc::sink`, with the own
+transport only). On the client, the QUIC thread reads each frame stream whole and hands it to a
+thread per connection ("rmstsc-frames"), where `quic::frames::Reader` orders by number, keeps the
+epoch rule (older: dropped and reported dropped; newer: held until RDP's channel made the
+surface), decodes with a decoder from the engine's factory (the timed one, so `SharedMedia`'s
+decode times include these frames) and draws through the connection's `SinkAdapter`, so the frame
+record, the codec row and `FrameReady` are as on RDP. That adapter is shared
+(`graphics_adapter::SharedAdapter`): IronRDP's handler (`RdpSide`) forwards every call to it and
+marks RDP's own frame from start to end; the reader draws a whole frame under the lock and waits
+while RDP's channel is inside a frame (at most 1 s). A decode error asks for a key frame once,
+resets the decoder and shows nothing until a key frame. Every frame is reported (arrival time,
+decode time, shown or dropped). The sharp pass on streams (`refine::Policy`): an area sent sharp
+is awaited until its frame is reported shown; reported dropped, it is due at once; still awaited
+1 s after its frame, it is due again with the next frame sent. RDP's channel keeps counting it
+sharp at once. A client frame stream, a second feedback stream or one the hellos did not agree on
+closes the connection with code 20. Counters: `h264_rdp_frames`/`_bytes`,
+`h264_stream_frames`/`_bytes`, `stream_frames_shown`/`_dropped`, `stream_key_frames_asked`,
+`quic_feedback_streams`. Tests: the reader's 4 (in order, without the sink, epochs, decode error)
+and the shared adapter's interleaving test, all seen failing against stubs; the policy's 2
+(acknowledged sharp pass, dropped sharp frame), seen failing against stubs; the headless
+counting sink, seen failing (missing); the stream carrier's unit test, written with its code.
+New `e2e_frames.rs`, 6 tests: the pattern through frame streams equals the one through RDP's
+channel in the still parts (OpenH264: identical; the GPU encoder: mean difference 0.004, largest
+8 of 255), no picture data in RDP's channel on the own carrier, ten blinks are ten small frames
+on streams (675 bytes, no key frame), a client without composition keeps H.264 in RDP, a
+resolution change (two of them) draws only onto the surface of the current epoch, and frames
+move from RDP's channel to streams when the client's hello comes 1.5 s late. Four of them were
+seen failing (no frame on a stream) against a server that did not offer own frames; the one
+without composition passes either way, and the late-hello test was written after the code. Not
+covered by a test: the frame timings and codec row in the info panel (they go through the same
+adapter code as RDP's frames), a reset frame stream (task 10), and a GPU picture from the
+decoder on a frame stream. Open: Windows x64 and Linux (CI), the hand check on `nuck10`.
 
 ### Task 10: After a stall, one fresh frame
 

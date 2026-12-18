@@ -632,9 +632,10 @@ pub(crate) fn capture_loop(
                     continue;
                 }
             }
-            // Frames move to streams of their own once the connection agrees on them; the client
-            // asks for a key frame when it could not decode one.
-            if stream.move_to_streams() || stream.take_key_request() {
+            // Frames move to streams of their own once the connection agrees on them; there the
+            // client reports each frame (for the sharp pass) and asks for a key frame when it
+            // could not decode one.
+            if stream.move_to_streams() || stream.client_feedback() {
                 full_frame = true;
             }
             // No frame is encoded while the client's acknowledgement window is full; what changes

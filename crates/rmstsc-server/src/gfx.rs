@@ -246,13 +246,19 @@ impl H264Stream {
             return false;
         }
         self.carrier = Box::new(StreamCarrier::new(link, own));
+        self.policy.wait_for_acknowledgements();
         self.waiting = false;
         info!("the screen's frames go on streams of their own from now on");
         true
     }
 
-    /// Whether the client asked for a key frame since the last look.
-    pub fn take_key_request(&mut self) -> bool {
+    /// Takes in what the client reported since the last look (the sharp pass counts an area sharp
+    /// once its frame is shown); whether it asked for a key frame.
+    pub fn client_feedback(&mut self) -> bool {
+        let now = Instant::now();
+        for report in self.carrier.take_reports() {
+            self.policy.reported(report.number, report.shown, now);
+        }
         self.carrier.take_key_request()
     }
 
@@ -325,6 +331,9 @@ impl H264Stream {
         self.surface = Some(id);
         self.encoder.request_key_frame();
         self.policy = Policy::new(u32::from(width), u32::from(height));
+        if self.carrier.on_streams() {
+            self.policy.wait_for_acknowledgements();
+        }
         flush(&mut pipeline, &self.events)?;
         ServerStats::bump(&self.stats.h264_surfaces_created);
         debug!(surface = id, width, height, "made the graphics surface");
@@ -378,8 +387,8 @@ impl H264Stream {
         if key {
             self.encoder.request_key_frame();
         }
-        self.send(rects, quality, picture)?;
-        self.policy.sent(rects, quality, now);
+        let number = self.send(rects, quality, picture)?;
+        self.policy.sent_numbered(rects, quality, now, number);
         Ok(())
     }
 
@@ -389,13 +398,17 @@ impl H264Stream {
         if rects.is_empty() {
             return Ok(());
         }
-        let sent = self.send(&rects, Quality::Sharp, picture);
-        match sent {
-            Ok(()) => self.policy.sharp_sent(),
+        match self.send(&rects, Quality::Sharp, picture) {
+            Ok(number) => {
+                self.policy.sharp_sent_numbered(number, now);
+                Ok(())
+            }
             // Still coarse: due again after the next wait.
-            Err(_) => self.policy.sharp_failed(&rects, now),
+            Err(error) => {
+                self.policy.sharp_failed(&rects, now);
+                Err(error)
+            }
         }
-        sent
     }
 
     /// What the connection reports now, for rate control.
@@ -416,7 +429,8 @@ impl H264Stream {
         }
     }
 
-    fn send(&mut self, rects: &[Rect], quality: Quality, picture: Option<GpuFrame<'_>>) -> Result<(), SendError> {
+    /// Encodes and sends a frame; its number on a carrier that numbers frames.
+    fn send(&mut self, rects: &[Rect], quality: Quality, picture: Option<GpuFrame<'_>>) -> Result<Option<u64>, SendError> {
         let surface = self.surface.ok_or_else(|| SendError::Pipeline("no surface yet".into()))?;
         let captured = Instant::now();
         let timestamp = self.started.elapsed();
@@ -447,7 +461,7 @@ impl H264Stream {
             return Err(SendError::Pipeline("the encoder gave no frame".into()));
         }
         let regions = regions(rects, quality, self.encoder.size());
-        self.carrier.send(Frame {
+        let number = self.carrier.send(Frame {
             surface,
             data: &frame.data,
             regions: &regions,
@@ -494,9 +508,10 @@ impl H264Stream {
             bytes,
             regions = regions.len(),
             encode_ms = frame.took.as_secs_f64() * 1000.0,
+            number,
             "sent an H.264 frame"
         );
-        Ok(())
+        Ok(number)
     }
 }
 

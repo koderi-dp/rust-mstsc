@@ -958,6 +958,39 @@ debug level): it failed on the code of a typed character. Not checked: Linux and
 (CI); the other end-to-end files (`e2e_server`, `e2e_quic`, `e2e_pause`, `e2e_own_transport`) were
 not run.
 
+## Plan 7, task 9: a stream per frame (2026-12-18)
+
+Snapdragon laptop (Windows 11 ARM64), toolchain 1.100.1, loopback only.
+
+| Check | Result |
+|---|---|
+| `just check` (x64 and ARM64, clippy `-D warnings`) | pass |
+| `just test` | pass; `rmstsc-session` 132 unit tests (5 new); `rmstsc-server` 224 (3 new, 6 ignored); `rmstsc` `cli` 28 (1 new); the rest unchanged |
+| `just e2e`, once | `e2e_input` 1, `e2e_reconnect` 27, `own_transport` 2, `e2e_frames` (new) 6, `e2e_own_transport` 11, `e2e_pause` 11, `e2e_quic` 12 passed; `e2e_server` 50 passed, 1 failed (`a_wrong_password_is_refused_and_not_retried`: `logons_failed` read 0, wanted 1), 1 ignored; `e2e_wire_input` not reached |
+| The failed test alone, five times | 5 passed |
+| `e2e_server` and `e2e_wire_input` again | 51 passed, 1 ignored; 6 passed |
+| New tests seen to fail first | The reader's 4 and the shared adapter's interleaving test (against stubs), the sharp pass's 2 (against stubs), the headless sink's (missing); 4 of the 6 end-to-end tests (no frame on a stream, against a server that did not offer own frames) |
+
+The failure looks like a race in that plan 5 test, which this task did not change: the server
+counts a failed logon in its hook after CredSSP refuses it, and the client can report the
+refusal before that. No own transport is involved.
+
+The still pattern through frame streams against RDP's graphics channel, both composed by the
+test's CPU sink, compared where the parked bar is the same in both:
+
+| Encoder | Pixels compared | Mean difference | Largest |
+|---|---|---|---|
+| OpenH264 | 480000 | 0.000 | 0 |
+| The GPU's (Adreno) | 470400 | 0.004 | 8 |
+
+Ten blinks of plan 5's cursor on streams: 10 frames, no key frame, 675 bytes of access units (the
+same as plan 5 measured in RDP's channel). With the client's hello 1.5 s late: 44 frames in RDP's
+channel, then only on streams. A resolution change twice: one surface each, nothing drawn on a
+surface that was gone.
+
+Not checked: the window against `nuck10` (60 frames per second, by eye, the info panel); Linux
+and Windows x64 (CI).
+
 ## Hardware inventory
 
 For plans 2, 3, 5 and 8. Reported only; no code uses it yet.
