@@ -57,6 +57,20 @@ pub struct ServerStats {
     pub quic_paths_changed: AtomicU64,
     /// QUIC: of those, closed because the address policy refuses the new address.
     pub quic_paths_refused: AtomicU64,
+    /// QUIC: hellos sent to logged-on clients.
+    pub quic_hellos_sent: AtomicU64,
+    /// QUIC: hellos received from clients.
+    pub quic_hellos_received: AtomicU64,
+    /// QUIC: clients whose hello did not come within 5 s of ours (RDP carries everything).
+    pub quic_hellos_missing: AtomicU64,
+    /// QUIC: input streams opened by clients.
+    pub quic_input_streams: AtomicU64,
+    /// QUIC: connections closed for a malformed, oversized or unexpected message or stream beside
+    /// RDP.
+    pub quic_protocol_errors: AtomicU64,
+    /// Keyboard and mouse events that came on the input stream (they are also counted in
+    /// `keyboard_events` and `mouse_events`).
+    pub stream_input_events: AtomicU64,
     /// Batches of bitmaps (and pointer updates) the screen capture handed to the RDP server.
     pub screen_batches: AtomicU64,
     /// Keyboard events received (any kind).

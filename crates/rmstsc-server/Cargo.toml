@@ -53,6 +53,9 @@ async-trait = "0.1"
 # The own transport (plan 7): QUIC with rustls on aws-lc-rs only; its TLS configuration is built
 # here by hand (`certificate`), never by quinn's convenience constructors.
 quinn.workspace = true
+# The protocol beside RDP inside QUIC (plan 7): its messages and limits, shared with the other side.
+rmstsc-wire = { path = "../rmstsc-wire" }
+bytes = "1"
 # The silence rule of the own transport's stall, shared with the client's pause.
 rmstsc-resilience = { path = "../rmstsc-resilience" }
 tokio = { workspace = true, features = ["signal"] }

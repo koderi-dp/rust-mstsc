@@ -37,6 +37,9 @@ smallvec = "1.15"
 # The own transport (plan 7): the session inside QUIC; its TLS is built from rustls, which quinn
 # re-exports, on aws-lc-rs (see `quic/verify.rs`).
 quinn.workspace = true
+# The protocol beside RDP inside QUIC (plan 7): its messages and limits, shared with the other side.
+rmstsc-wire = { path = "../rmstsc-wire" }
+bytes = "1"
 
 [features]
 # Tests in other crates only: the graphics sink adapter as an IronRDP graphics pipeline handler, so

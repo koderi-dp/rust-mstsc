@@ -1013,10 +1013,10 @@ the panel's layout of the new rows (`app.rs`, `ui.rs`). Still to do: `--log-info
 `rmstsc-session` (`quic/media.rs`, `ironrdp_engine.rs`); `rmstsc-server` (`quic/media.rs`,
 `input.rs` or where RDP input is handled).
 
-- [ ] `rmstsc-wire`: all four message kinds with encode, decode and limits (the frame and
+- [x] `rmstsc-wire`: all four message kinds with encode, decode and limits (the frame and
   feedback kinds are used from task 9).
-- [ ] Hello each way after the logon; the fallback to RDP for everything when it is missing.
-- [ ] Input on its stream at the highest priority; the switch rule (only with nothing held).
+- [x] Hello each way after the logon; the fallback to RDP for everything when it is missing.
+- [x] Input on its stream at the highest priority; the switch rule (only with nothing held).
 
 **Failing tests first:**
 
@@ -1030,6 +1030,43 @@ the panel's layout of the new rows (`app.rs`, `ui.rs`). Still to do: `--log-info
 - `input_is_never_logged` (the log of a test session is searched for a typed marker).
 
 **Done:** automated checks pass on Windows and Linux.
+
+Done 2026-12-18 on the laptop (ARM64). New crate `rmstsc-wire` (std and `bytes`, no I/O): the
+stream kinds (a unidirectional stream's first byte), `Hello` (version, features, codecs, behind a
+length so a later version's fields are skipped; unknown bits dropped; `agree` takes the lower
+version and what both offer), `InputMessage` (encoded fast-path events with a length, at most
+1 KiB; its `Debug` shows only the size), `FrameHeader` (number, epoch, codec, flags, capture time,
+surface, up to 256 regions, the access unit's length up to 32 MiB) and `Feedback` (a frame's
+report, "key frame needed"). Decoding works on a growing buffer; a size over its limit is refused
+as soon as it is known, a stream that ends inside a message is truncated. The order of the hellos:
+the server sends its hello when the logon is accepted and raises the client's limit to 4
+unidirectional streams; the client answers with its own on a stream of its own, so it never
+opens a stream before its logon (which still closes the connection). A side without the other's
+hello within 5 s (the client counts from its `Connected`) uses RDP for everything; on the server
+this is logged and counted, and it matters for the picture from task 9, since the server reads
+input on whichever path the client sends it. With both offering own input the client opens the
+input stream at priority 100 (hellos 50, the session stream 0). The client routes its input in a
+task on the caller's runtime (`quic/media.rs`, `route_input`), not in the engine's loop on
+IronRDP's thread: with the routing there a key waited up to 46 ms for that thread while it
+prepared a 20 MB paste, and the first measurement was 327 ms. `InputSwitch` moves input from RDP
+to the stream at the first batch sent while nothing is held (keys, Unicode keys, buttons), keeps
+it there for that connection, and starts over at every logon. The server decodes the events with
+`ironrdp-pdu` and gives them to the same input handler RDP's input reaches (now shared behind a
+lock, `input::SharedInputHandler`), only while that connection carries the session. A malformed
+or oversized message, a second hello or input stream, an input stream the hellos did not agree
+on, a frame or feedback stream from the client, or a bidirectional stream after the logon closes
+the connection with the new close code 20 (`BrokenProtocol`, in both tables). The chaos relay
+already limited rate with a queue; nothing was added to it. Tests: `rmstsc-wire` 16 (13 seen
+failing first with the decoders disabled; the stream-kind, `Debug` and "only what both offer"
+tests passed from the start); 6 in the new `e2e_wire_input.rs`, all seen failing first against
+stubs; 3 unit tests of the switch and the encoding in `rmstsc-session` and 1 of event decoding in
+`rmstsc-server`, written with their code. `input_is_never_logged` captures every thread's log at
+every level and searches it for three typed characters and their codes; with a log line of the
+decoded events added on purpose it failed, and passes without it. A key press during a 20 MB paste
+(5 Mbit/s, 10 ms each way, 50 ms queue) reached the sink in 44 to 70 ms on the stream (four runs), 33.5 to
+36.5 s on RDP, after the paste had ended (the recorded comparison). Not covered by a test: the
+server's 5 s without a client hello (no client of ours omits its hello), and a client hello
+answered after the server's 5 s. Open: Windows x64 and Linux (CI).
 
 ### Task 9: A stream per frame
 

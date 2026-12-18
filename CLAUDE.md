@@ -19,6 +19,7 @@ Snapdragon. The server is Windows-only. Stack and decode per platform: "Platform
 | `rmstsc-resilience` | Pure reconnect policy: backoff, retry-or-stop rules, budgets. Std only. |
 | `rmstsc-session` | Supervisor, IronRDP adapter, end-to-end tests. |
 | `rmstsc-chaos` | TCP and UDP fault-injection proxy for tests. |
+| `rmstsc-wire` | The protocol beside RDP inside QUIC: messages, limits, version. Std and `bytes`, no I/O. |
 | `rmstsc` | Headless command-line client with metrics. |
 | `rmstsc-input` | winit keys and mouse to RDP input events. |
 | `rmstsc-render` | wgpu renderer: the desktop texture, scaling and dimming in a shader. |

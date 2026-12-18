@@ -22,6 +22,7 @@
 //! closed and the probe's connection is the one IronRDP's next request gets.
 
 pub(crate) mod choose;
+pub(crate) mod media;
 pub(crate) mod pause;
 pub(crate) mod stats;
 pub(crate) mod verify;
@@ -95,6 +96,7 @@ pub enum OwnTransportClose {
     NoSessionStream,
     LogonTimedOut,
     UnexpectedStream,
+    BrokenProtocol,
     ServerStopping,
 }
 
@@ -113,6 +115,7 @@ impl OwnTransportClose {
             17 => Self::NoSessionStream,
             18 => Self::LogonTimedOut,
             19 => Self::UnexpectedStream,
+            20 => Self::BrokenProtocol,
             32 => Self::ServerStopping,
             _ => return None,
         })
@@ -134,6 +137,7 @@ impl OwnTransportClose {
             | Self::NoSessionStream
             | Self::LogonTimedOut
             | Self::UnexpectedStream
+            | Self::BrokenProtocol
             | Self::ServerStopping => None,
         }
     }
@@ -185,6 +189,10 @@ pub struct OwnTransportCounts {
     pub rebinds: u64,
     /// New sockets while paused (see `PauseTiming::rebind_every`).
     pub paused_rebinds: u64,
+    /// Keyboard and mouse events sent on the input stream.
+    pub input_events_on_stream: u64,
+    /// Keyboard and mouse events sent by RDP (on TCP, or inside QUIC before the switch).
+    pub input_events_on_rdp: u64,
 }
 
 #[derive(Default)]
@@ -239,7 +247,14 @@ impl OwnTransportState {
             probe_connections_used: get(&c.probe_connections_used),
             rebinds: get(&c.rebinds),
             paused_rebinds: get(&c.paused_rebinds),
+            input_events_on_stream: self.0.media.counts().0,
+            input_events_on_rdp: self.0.media.counts().1,
         }
+    }
+
+    /// Whether the hellos of the current connection agreed on the input stream and it is open.
+    pub fn input_on_stream(&self) -> bool {
+        self.0.media.input_on_stream()
     }
 
     /// Whether the current connection is paused.
@@ -291,6 +306,8 @@ struct Inner {
     /// A probe's connection to a server that answered while the paused connection did not, for
     /// IronRDP's next request.
     prepared: Mutex<Option<Prepared>>,
+    /// The protocol beside RDP: the hellos and the input stream.
+    media: Arc<media::Media>,
 }
 
 /// A probe's connection waiting for IronRDP's next request.
@@ -350,6 +367,7 @@ impl OwnTransport {
             timing: Mutex::default(),
             paused: watch::Sender::new(false),
             prepared: Mutex::default(),
+            media: Arc::default(),
         })))
     }
 
@@ -366,6 +384,15 @@ impl OwnTransport {
     /// Whether the current connection runs inside QUIC.
     pub(crate) fn on_quic(&self) -> bool {
         lock(&self.0.current).is_some()
+    }
+
+    /// The hellos and the input stream, for the engine.
+    pub(crate) fn media(&self) -> &media::Media {
+        &self.0.media
+    }
+
+    pub(crate) fn media_shared(&self) -> Arc<media::Media> {
+        self.0.media.clone()
     }
 
     pub(crate) fn state(&self) -> OwnTransportState {
@@ -560,6 +587,7 @@ impl Inner {
             self.endpoint_for(server).and_then(|e| e.local_addr()).map(|a| a.port()).unwrap_or(0),
         );
         self.chose(ChosenTransport::Quic, Some(connection.clone()));
+        tokio::spawn(media::run(self.media.clone(), connection.clone()));
         tokio::spawn(self.clone().watch(connection, server, host));
         Some(SuppliedStream::new(SessionStream { send: stream.0, recv: stream.1 }, local))
     }
@@ -734,7 +762,7 @@ mod tests {
         assert_eq!(end(2), Some(SessionEnd::ServerClosed(ServerEndReason::LogonRefused)));
         assert_eq!(end(3), Some(SessionEnd::ServerClosed(ServerEndReason::Disconnected)));
         assert_eq!(end(4), Some(SessionEnd::ServerClosed(ServerEndReason::Disconnected)));
-        for code in [0, 5, 6, 16, 17, 18, 19, 32, 7, 1000] {
+        for code in [0, 5, 6, 16, 17, 18, 19, 20, 32, 7, 1000] {
             assert_eq!(end(code), None, "code {code}");
         }
     }

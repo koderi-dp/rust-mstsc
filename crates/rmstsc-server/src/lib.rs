@@ -519,6 +519,15 @@ impl Server {
         if let Some(injector) = injector.clone() {
             connections.set_on_stall(Arc::new(move || input::release_all(Some(&injector))));
         }
+        // One input handler for RDP's input and the own transport's input stream (plan 7).
+        let input_handler: input::SharedHandler = Arc::new(Mutex::new(input::InputHandler {
+            stats: stats.clone(),
+            injector: injector.clone(),
+            echo: echo.clone(),
+            failing: false,
+            attention: config.attention.as_ref().map(|a| input::AttentionFilter::new(a.0.clone())),
+        }));
+        connections.set_input_handler(input_handler.clone());
         let gfx_events: Option<gfx::EventSlot> = config.h264.then(Default::default);
         let mut gfx_factory: Option<Box<dyn ironrdp_server::GfxServerFactory>> = None;
         let kind = match (screen, &config.display) {
@@ -581,13 +590,7 @@ impl Server {
         let builder = RdpServer::builder()
             .with_addr(local_addrs[0])
             .with_hybrid(identity.acceptor, identity.public_key)
-            .with_input_handler(input::InputHandler {
-                stats: stats.clone(),
-                injector: injector.clone(),
-                echo,
-                failing: false,
-                attention: config.attention.as_ref().map(|a| input::AttentionFilter::new(a.0.clone())),
-            })
+            .with_input_handler(input::SharedInputHandler(input_handler))
             .with_display_handler(display)
             // Built for each authenticated connection; see `clipboard` and `sound`.
             .with_cliprdr_factory(cliprdr_factory)

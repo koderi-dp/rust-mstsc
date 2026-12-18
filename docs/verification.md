@@ -929,6 +929,35 @@ Snapdragon laptop (Windows 11 ARM64), toolchain 1.100.1, loopback only.
 Not checked: the panel by eye, and `--log-info-panel` against `nuck10` over the own transport;
 Linux and Windows x64 (CI).
 
+## Plan 7, task 8: the hellos, and input on its own stream (2026-12-18)
+
+Snapdragon laptop (Windows 11 ARM64), toolchain 1.100.1, loopback only.
+
+| Check | Result |
+|---|---|
+| `just check` (x64 and ARM64, clippy `-D warnings`) | pass |
+| `just test` | pass; `rmstsc-wire` 16 unit tests (new crate); `rmstsc-session` 127 (3 new); `rmstsc-server` 221 (1 new); the rest unchanged |
+| `e2e_wire_input` (new) | 6 passed |
+| `e2e_own_transport`, only `the_client_and_the_server_agree_on_the_close_codes` | pass (close code 20 added on both sides) |
+| New tests seen to fail first | 13 of the 16 wire tests (decoders disabled), all 6 end-to-end tests (against stubs) |
+
+A key press while the client pastes 20 MB to the server, QUIC through the chaos UDP relay at
+5 Mbit/s with 10 ms each way and a 50 ms queue, the key pressed once the client had sent 1 MB of
+the paste; from the press to the server's input sink:
+
+| Input on | Time | Note |
+|---|---|---|
+| The input stream | 44, 48, 52, 70 ms (four runs) | The paste still running; no relay drop while the key travelled (the relay dropped 30 to 64 packets of the paste) |
+| RDP, inside the session stream | 33.5 s, 36.2 s, 36.5 s | After the whole paste; recorded, not a limit |
+
+Before the client's input was routed off IronRDP's thread, the first run on the stream took
+327 ms, of which up to 46 ms the key waited for that thread.
+
+`input_is_never_logged` checked once against a deliberate leak (the decoded events logged at
+debug level): it failed on the code of a typed character. Not checked: Linux and Windows x64
+(CI); the other end-to-end files (`e2e_server`, `e2e_quic`, `e2e_pause`, `e2e_own_transport`) were
+not run.
+
 ## Hardware inventory
 
 For plans 2, 3, 5 and 8. Reported only; no code uses it yet.

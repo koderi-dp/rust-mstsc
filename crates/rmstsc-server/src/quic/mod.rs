@@ -25,6 +25,9 @@
 //! A connection that goes on from a new client address is checked against the address policy
 //! again, and closed if the policy refuses it.
 //!
+//! After its logon a connection also carries the protocol beside RDP ([`media`]): the hellos each
+//! way, and the client's input stream, whose events reach the same input handler as RDP's.
+//!
 //! When the RDP session ends, however it ends, the server finishes the session stream, waits at
 //! most [`FINISH_WAIT`] for the client to acknowledge all of it, and closes the connection with a
 //! [`CloseCode`] naming why. A QUIC connection that closes ends the RDP session (its stream fails).
@@ -32,6 +35,7 @@
 //! Nothing here names an OS type.
 
 mod limits;
+mod media;
 
 use std::io;
 use std::net::SocketAddr;
@@ -107,12 +111,15 @@ pub enum CloseCode {
     LogonTimedOut,
     /// More than the session stream before the logon.
     UnexpectedStream,
+    /// A malformed, oversized or unexpected message or stream beside RDP after the logon
+    /// (`rmstsc-wire`).
+    BrokenProtocol,
     /// The server is stopping.
     ServerStopping,
 }
 
 impl CloseCode {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::SessionEnded,
         Self::LoggedOff,
         Self::LogonRefused,
@@ -124,6 +131,7 @@ impl CloseCode {
         Self::NoSessionStream,
         Self::LogonTimedOut,
         Self::UnexpectedStream,
+        Self::BrokenProtocol,
         Self::ServerStopping,
     ];
 
@@ -141,6 +149,7 @@ impl CloseCode {
             Self::NoSessionStream => 17,
             Self::LogonTimedOut => 18,
             Self::UnexpectedStream => 19,
+            Self::BrokenProtocol => 20,
             Self::ServerStopping => 32,
         }
     }
@@ -164,6 +173,7 @@ impl CloseCode {
             Self::NoSessionStream => "no session stream in time",
             Self::LogonTimedOut => "logon not finished in time",
             Self::UnexpectedStream => "unexpected stream before the logon",
+            Self::BrokenProtocol => "broken protocol beside RDP",
             Self::ServerStopping => "server stopping",
         }
     }
@@ -694,7 +704,10 @@ async fn connection(
     }
     debug!(%peer, tag, "a QUIC connection logged on");
     drop(slot);
+    // The protocol beside RDP: the hellos and the input stream (see `media`).
+    let beside = tokio::spawn(media::run(connection.clone(), peer, link.clone(), shared.clone()));
     after_logon(&connection, peer, &link, &shared).await;
+    beside.abort();
 }
 
 /// A logged-on connection until it ends: stalled while its client is silent, and checked against

@@ -553,6 +553,25 @@ impl IronRdpEngine {
         self
     }
 
+    /// Whether the client offers its keyboard and mouse on the input stream (on by default).
+    #[must_use]
+    pub fn with_own_input(self, on: bool) -> Self {
+        if let Some(own) = &self.own {
+            own.media().set_offer_input(on);
+        }
+        self
+    }
+
+    /// Tests only: answers the server's hello this much later.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_hello_reply_delay(self, delay: Duration) -> Self {
+        if let Some(own) = &self.own {
+            own.media().set_reply_delay(delay);
+        }
+        self
+    }
+
     /// The own transport's choices, with `Target::own_transport`. Clone it before handing the
     /// engine to the supervisor.
     pub fn own_transport(&self) -> Option<OwnTransportState> {
@@ -751,6 +770,12 @@ impl Engine for IronRdpEngine {
         let graphics_frames = self.graphics_frames.clone();
         let rejected = self.rejected.clone();
         let own = self.own.clone();
+        // With the own transport, keyboard and mouse are routed here, on the caller's runtime, so a
+        // key for the input stream never waits for IronRDP's thread (busy with a large paste, say).
+        let input = match &own {
+            Some(own) => crate::quic::media::route_input(own.media_shared(), input),
+            None => input,
+        };
         let (done_tx, done_rx) = oneshot::channel::<()>();
         // `RdpClient::run` is not `Send`, so each run lives on its own thread with a
         // current-thread runtime and a `LocalSet`.
@@ -1086,10 +1111,16 @@ async fn drive(
                 drop(rejected.as_ref().and_then(RejectedSlot::take));
                 connected = true;
                 deadline = silence(&own).map(|d| Instant::now() + d);
+                if let Some(own) = &own {
+                    own.media().logged_on();
+                }
                 Some(EngineEvent::Connected)
             }
             Action::Reconnected => {
                 drop(rejected.as_ref().and_then(RejectedSlot::take));
+                if let Some(own) = &own {
+                    own.media().logged_on();
+                }
                 Some(EngineEvent::Reconnected)
             }
             Action::Update(update) => {

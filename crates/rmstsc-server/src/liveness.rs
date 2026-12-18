@@ -369,6 +369,8 @@ pub(crate) type StallHook = Arc<dyn Fn() + Send + Sync>;
 pub(crate) struct Connections {
     state: Mutex<ConnectionsState>,
     on_stall: Mutex<Option<StallHook>>,
+    /// The input handler RDP's input reaches, for the own transport's input stream.
+    input: Mutex<Option<crate::input::SharedHandler>>,
 }
 
 impl Connections {
@@ -460,6 +462,31 @@ impl Connections {
         let mut state = self.state.lock().ok()?;
         let index = state.stalls.iter().position(|(p, _)| *p == peer)?;
         Some(state.stalls.remove(index).1)
+    }
+
+    /// The input handler RDP's input reaches; the input stream's events go there too.
+    pub fn set_input_handler(&self, handler: crate::input::SharedHandler) {
+        if let Ok(mut slot) = self.input.lock() {
+            *slot = Some(handler);
+        }
+    }
+
+    /// Events from the input stream of the connection tagged `tag`, in order: given to the input
+    /// handler while that connection carries the session, dropped otherwise (a connection another
+    /// one replaced). Whether they were given.
+    pub fn stream_input(&self, tag: u64, events: Vec<ironrdp_pdu::input::fast_path::FastPathInputEvent>) -> bool {
+        let carries = self.state.lock().ok().is_some_and(|state| {
+            state.current.strong_count() > 0 && state.open.iter().any(|o| o.tag == tag && Weak::ptr_eq(&o.kill, &state.current))
+        });
+        if !carries {
+            return false;
+        }
+        let Some(handler) = self.input.lock().ok().and_then(|h| h.clone()) else { return false };
+        let Ok(mut handler) = handler.lock() else { return false };
+        for event in events {
+            crate::input::fast_path_event(&mut *handler, event);
+        }
+        true
     }
 
     /// The logon of the connection tagged `tag` was accepted: if it is a QUIC connection, that
