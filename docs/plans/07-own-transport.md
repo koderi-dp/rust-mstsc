@@ -1157,14 +1157,14 @@ decoder on a frame stream. Open: Windows x64 and Linux (CI), the hand check on `
 **Crates:** `rmstsc-server` (`carrier.rs`, `screen.rs`, `quic/media.rs`); `rmstsc-session`
 (`quic/frames.rs`).
 
-- [ ] The carrier's own account of frames and bytes the client has not acknowledged, and
+- [x] The carrier's own account of frames and bytes the client has not acknowledged, and
   `ready()`: those bytes under three quarters of the congestion window and fewer than 4 frames
   awaiting the client (recommendation 7, first use).
-- [ ] Stale: when the oldest unfinished frame is older than the larger of 250 ms and four
+- [x] Stale: when the oldest unfinished frame is older than the larger of 250 ms and four
   round trips, the server stops encoding; when the connection moves again it resets the
   unfinished frame streams and sends a key frame flagged "restart" of the screen as it is. The
   client drops what it holds from before the restart and starts its decoder over.
-- [ ] Nothing is captured while not ready, so Windows keeps adding up the changed areas, as
+- [x] Nothing is captured while not ready, so Windows keeps adding up the changed areas, as
   today.
 
 **Failing tests first:**
@@ -1178,6 +1178,43 @@ decoder on a frame stream. Open: Windows x64 and Linux (CI), the hand check on `
   (shown time minus capture time) stays under 250 ms plus the round trip.
 
 **Done:** automated checks pass on Windows and Linux.
+
+Done 2026-12-18 on the laptop (ARM64); Windows x64 and Linux are CI's. The stream carrier keeps
+each frame it has not had reported with its bytes and when it was handed over, and takes a frame
+only while fewer than 4 await and their bytes are under three quarters of the connection's
+congestion window (no bytes awaited is always room). The QUIC side reads the window, the
+smoothed round trip and the time of the client's last packet (quinn's receive counters) every
+10 ms for it. Stale is read as "the link stopped moving": the oldest awaited frame is older than
+the larger of 250 ms and four round trips **and** nothing came from the client for as long. Read
+literally (the frame's age alone), a key frame that takes longer than 250 ms on a slow link would
+be given up and sent again without end; a slow link that still moves gets fewer frames through
+the window rule instead. When stale, the carrier gives the awaited frames up (the QUIC side
+resets every frame stream still in flight with code 1; a stream is kept until quinn reports the
+client received it whole) and takes nothing until a packet comes from the client after that; the
+capture thread then sends the whole picture as a key frame, which the carrier flags "restart".
+The connection's stall rule (task 6) is folded in on frame streams: a stall gives the frames up
+the same way, and its end no longer asks for a whole frame there (the carrier's restart is that
+frame), so one key frame follows; in RDP's graphics channel the stall rule is as before. The
+client's reader, on a restart frame, drops what it holds from before (reported dropped), moves its
+next number to it, ignores frames from before that come later and starts its decoder over; a
+reset stream never reaches it (as before). Counters: `stream_stale`, `stream_frames_reset`,
+`h264_restart_frames`. `FrameFlags::RESTART` was already in `rmstsc-wire` with its round trip.
+Tests: the carrier's 3 (window share, stale and restart, a stall gives up at once), seen failing
+against stubs; the reader's `a_reset_frame_stream_is_not_decoded`, seen failing (the restart frame
+waited for the frames given up). In `e2e_frames.rs`, with a new test screen that writes its
+picture's number in blocks along the bottom (so the sink tells each shown frame's age), through
+the UDP relay: `after_silence_one_restart_frame_arrives_and_it_shows_the_current_screen` was seen
+failing against the code before this task (the first frame shown after 3 s of silence had been
+captured 3.05 s before the link came back); `while_the_link_is_silent_nothing_is_encoded` passed
+before as well (4 frames in the first 400 ms of silence, then none: the window of 4 already
+stopped it); `a_slow_link_gets_fewer_frames_not_older_ones` (1 Mbit/s with a queue of 200 ms,
+20 ms round trip, a 96 x 72 area of new noise in every picture, about 7 KB a frame) passed before
+as well (largest age 246 ms; now 211 to 242 ms in five runs, about 14 frames a second instead of
+30). With larger frames neither holds the limit: 10 KB frames, largest 289 to 369 ms (before
+510 ms), 24 KB frames 708 ms (before 1065 ms); making frames smaller on a slow link is task 11's.
+On this laptop's debug build a frame is about 85 ms old when shown even on an unlimited link,
+most of it on the test's CPU path; that is part of every figure above. Not covered by a test: a
+frame stream reset after its last byte was sent but before the client acknowledged it.
 
 ### Task 11: The encoder follows the connection
 

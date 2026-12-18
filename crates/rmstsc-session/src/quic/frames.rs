@@ -14,7 +14,10 @@
 //!   connection's sink as one whole frame, never between RDP's own start and end of a frame
 //!   (`graphics_adapter::SharedAdapter`);
 //! - reports each frame (shown or dropped, when it arrived, how long it took to decode) as
-//!   feedback. A decode error asks for a key frame and shows nothing until one arrives.
+//!   feedback. A decode error asks for a key frame and shows nothing until one arrives;
+//! - starts over at a frame flagged "restart" (the server gave up the frames before it after a
+//!   stall and reset their streams, which never reach the reader): what it holds from before is
+//!   dropped, frames from before that come later are ignored, and the decoder starts over.
 //!
 //! Nothing here logs a frame's content: only numbers, sizes and kinds.
 
@@ -75,24 +78,37 @@ pub(crate) struct Reader {
     awaiting_key: bool,
     /// The decoder could not be made (said once).
     no_decoder: bool,
+    /// Frames dropped at a restart, to be reported with the next round of work.
+    given_up: Vec<FrameReport>,
 }
 
 impl Reader {
     /// Frames are numbered from 1 on each connection.
     pub(crate) fn new(make: MakeDecoder) -> Self {
-        Self { make, decoder: None, next: 1, pending: BTreeMap::new(), awaiting_key: false, no_decoder: false }
+        Self { make, decoder: None, next: 1, pending: BTreeMap::new(), awaiting_key: false, no_decoder: false, given_up: Vec::new() }
     }
 
-    /// A frame arrived; one already passed is ignored.
+    /// A frame arrived; one already passed is ignored. A restart frame passes every frame before
+    /// it: those held are dropped (and reported so), and those not here never come.
     pub(crate) fn arrive(&mut self, frame: Arrived) {
-        if frame.header.number >= self.next {
-            self.pending.insert(frame.header.number, frame);
+        let number = frame.header.number;
+        if number < self.next {
+            return;
         }
+        if frame.header.flags.contains(FrameFlags::RESTART) {
+            let kept = self.pending.split_off(&number);
+            let older = std::mem::replace(&mut self.pending, kept);
+            tracing::debug!(number, dropped = older.len(), skipped = number - self.next - older.len() as u64, "a restart frame: the frames before it are given up");
+            self.given_up.extend(older.into_values().map(|f| FrameReport { number: f.header.number, arrived_us: clock_us(f.arrived), decode_us: 0, shown: false }));
+            self.next = number;
+        }
+        self.pending.insert(number, frame);
     }
 
     /// Shows what can be shown now, in order (with no target yet, nothing).
     pub(crate) fn work(&mut self, target: Option<&dyn FrameTarget>) -> Work {
         let mut work = Work::default();
+        work.feedback.extend(self.given_up.drain(..).map(Feedback::Frame));
         while let Some(frame) = self.pending.remove(&self.next) {
             let Some(target) = target else {
                 self.pending.insert(frame.header.number, frame);
@@ -112,6 +128,11 @@ impl Reader {
             } else if self.awaiting_key && !frame.header.flags.contains(FrameFlags::KEY) {
                 (false, Duration::ZERO)
             } else {
+                if frame.header.flags.contains(FrameFlags::RESTART)
+                    && let Some(decoder) = self.decoder.as_mut()
+                {
+                    decoder.reset();
+                }
                 let started = Instant::now();
                 match self.decode(&frame.data) {
                     Some(picture) => {
@@ -397,5 +418,48 @@ mod tests {
         let work = reader.work(Some(&sink));
         assert_eq!(*sink.drawn.lock().unwrap(), vec![1, 4, 5]);
         assert_eq!(shown(&work), vec![(4, true), (5, true)]);
+    }
+
+    /// The server gave up frames 2 to 4 after a stall (reset their streams): 2 never arrives, 3
+    /// arrived before the restart, 4 arrives after it. Restart frame 5 is shown at once, the
+    /// decoder starts over for it, and nothing from before it is decoded or shown.
+    #[test]
+    fn a_reset_frame_stream_is_not_decoded() {
+        let (mut reader, resets) = reader();
+        let decoded = Arc::new(Mutex::new(Vec::new()));
+        let d = decoded.clone();
+        let r = resets.clone();
+        reader.make = Box::new(move || Some(Box::new(Counting(Fake(r.clone()), d.clone())) as Box<dyn H264Decoder>));
+        let sink = Sink::default();
+        reader.arrive(frame(1, 0, true, 1));
+        reader.work(Some(&sink));
+        reader.arrive(frame(3, 0, false, 3));
+        assert!(shown(&reader.work(Some(&sink))).is_empty(), "3 waits for 2");
+        let mut restart = frame(5, 0, true, 5);
+        restart.header.flags = FrameFlags::KEY.with(FrameFlags::RESTART);
+        reader.arrive(restart);
+        let work = reader.work(Some(&sink));
+        assert_eq!(*sink.drawn.lock().unwrap(), vec![1, 5], "the restart frame does not wait for the frames given up");
+        assert_eq!(shown(&work), vec![(3, false), (5, true)], "what was held from before is dropped");
+        assert_eq!(*resets.lock().unwrap(), 1, "the decoder starts over for the restart frame");
+        reader.arrive(frame(4, 0, false, 4));
+        reader.arrive(frame(6, 0, false, 6));
+        let work = reader.work(Some(&sink));
+        assert_eq!(shown(&work), vec![(6, true)], "a frame from before the restart that comes late is ignored");
+        assert_eq!(*sink.drawn.lock().unwrap(), vec![1, 5, 6]);
+        assert_eq!(*decoded.lock().unwrap(), vec![1, 5, 6], "nothing given up is decoded");
+    }
+
+    /// Records the first byte of each access unit it decodes.
+    struct Counting(Fake, Arc<Mutex<Vec<u8>>>);
+
+    impl H264Decoder for Counting {
+        fn decode(&mut self, data: &[u8]) -> DecoderResult<DecodedFrame> {
+            self.1.lock().unwrap().extend(data.first());
+            self.0.decode(data)
+        }
+        fn reset(&mut self) {
+            self.0.reset();
+        }
     }
 }

@@ -578,10 +578,13 @@ pub(crate) fn capture_loop(
             suppressed_since = None;
         }
         // A stalled client (inside QUIC: no packet from it for a few seconds) gets nothing encoded;
-        // when it is heard again its picture restarts with a whole frame (a key frame).
+        // when it is heard again its picture restarts with a whole frame (a key frame). On frame
+        // streams that is the carrier's restart: the frames in flight are given up now, and the
+        // key frame flagged "restart" follows when the carrier hears the client.
         if kill.as_ref().is_some_and(|k| k.stalled()) {
             if let Some(stream) = h264.as_mut() {
                 stream.pause_watch();
+                stream.give_up();
             }
             if !stalled {
                 debug!("the client is silent: nothing is encoded until it is heard again");
@@ -592,7 +595,7 @@ pub(crate) fn capture_loop(
             }
             continue;
         }
-        if std::mem::take(&mut stalled) {
+        if std::mem::take(&mut stalled) && !h264.as_ref().is_some_and(H264Stream::on_streams) {
             debug!("the client is heard again: the whole picture follows");
             full_frame = true;
         }
@@ -634,7 +637,7 @@ pub(crate) fn capture_loop(
             }
             // Frames move to streams of their own once the connection agrees on them; there the
             // client reports each frame (for the sharp pass) and asks for a key frame when it
-            // could not decode one.
+            // could not decode one, and a restart after the frames went stale is a whole frame.
             if stream.move_to_streams() || stream.client_feedback() {
                 full_frame = true;
             }

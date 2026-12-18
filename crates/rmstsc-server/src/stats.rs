@@ -85,6 +85,14 @@ pub struct ServerStats {
     pub stream_frames_dropped: AtomicU64,
     /// Key frames the client asked for on its feedback stream (a decoder error).
     pub stream_key_frames_asked: AtomicU64,
+    /// Times the frames on streams went stale: the oldest unreported frame and the client's last
+    /// packet were both older than the larger of 250 ms and four round trips (or the client
+    /// stalled). Encoding stops until the client is heard again.
+    pub stream_stale: AtomicU64,
+    /// Frame streams the server gave up (reset) because they went stale.
+    pub stream_frames_reset: AtomicU64,
+    /// Key frames flagged "restart" sent after the frames went stale.
+    pub h264_restart_frames: AtomicU64,
     /// Batches of bitmaps (and pointer updates) the screen capture handed to the RDP server.
     pub screen_batches: AtomicU64,
     /// Keyboard events received (any kind).

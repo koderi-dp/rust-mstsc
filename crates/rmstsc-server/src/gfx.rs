@@ -253,13 +253,27 @@ impl H264Stream {
     }
 
     /// Takes in what the client reported since the last look (the sharp pass counts an area sharp
-    /// once its frame is shown); whether it asked for a key frame.
+    /// once its frame is shown); whether the whole picture must follow as a key frame: the client
+    /// asked for one, or it is heard again after its frames went stale (the restart).
     pub fn client_feedback(&mut self) -> bool {
         let now = Instant::now();
         for report in self.carrier.take_reports() {
             self.policy.reported(report.number, report.shown, now);
         }
-        self.carrier.take_key_request()
+        let asked = self.carrier.take_key_request();
+        let restart = self.carrier.restart_due();
+        asked || restart
+    }
+
+    /// The client stalled: on frame streams, the frames in flight are given up and the picture
+    /// restarts when it is heard again (see [`H264Stream::client_feedback`]).
+    pub fn give_up(&mut self) {
+        self.carrier.give_up();
+    }
+
+    /// Whether frames go on streams of their own.
+    pub fn on_streams(&self) -> bool {
+        self.carrier.on_streams()
     }
 
     /// Stops counting a full window as stuck until the next look (the client shows nothing).

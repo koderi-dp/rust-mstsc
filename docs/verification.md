@@ -991,6 +991,41 @@ surface that was gone.
 Not checked: the window against `nuck10` (60 frames per second, by eye, the info panel); Linux
 and Windows x64 (CI).
 
+## Plan 7, task 10: after a stall, one fresh frame (2026-12-18)
+
+Snapdragon laptop (Windows 11 ARM64), toolchain 1.100.1, loopback only, the UDP relay of
+`rmstsc-chaos` between client and server.
+
+| Check | Result |
+|---|---|
+| `just check` (x64 and ARM64, clippy `-D warnings`) | pass |
+| `just test` | pass; `rmstsc-session` 133 unit tests (1 new); `rmstsc-server` 227 (3 new, 6 ignored); the rest unchanged |
+| `just e2e`, once | `e2e_input` 1, `e2e_reconnect` 27, `own_transport` 2, `e2e_frames` 9 (3 new), `e2e_own_transport` 11, `e2e_pause` 11, `e2e_quic` 12, `e2e_server` 51 (1 ignored), `e2e_wire_input` 6: all passed |
+| New tests seen to fail first | The carrier's 3 (against stubs); the reader's restart test (the restart frame waited for the frames given up); `after_silence_one_restart_frame_arrives_and_it_shows_the_current_screen` against the code before this task (the first frame shown after the silence was captured 3.05 s before the link came back) |
+| New tests that passed before as well | `while_the_link_is_silent_nothing_is_encoded` (4 frames in the first 400 ms of silence, none after, before and after this task); `a_slow_link_gets_fewer_frames_not_older_ones` at the size chosen (below) |
+
+After 3 s of silence (moving pattern with a frame counter, OpenH264): the first frame shown came
+172 to 384 ms after the link returned, captured 33 to 184 ms after it, one restart frame, 4 frame
+streams reset.
+
+Frame age (shown minus captured, by the counter in the picture) through the relay at 1 Mbit/s
+each way, 20 ms round trip, a queue of 200 ms, after 3 s to settle, over 10 s:
+
+| Picture | Before this task | With it |
+|---|---|---|
+| Pattern and counter only (40 kbit/s; the link does not limit) | median 100 ms, largest 123 ms | not measured at 1 Mbit/s; on an unlimited link median 85 to 91 ms, largest 105 to 119 ms |
+| 96 x 72 of noise, about 7 KB a frame (the test) | 14 frames/s, median 174 ms, largest 246 ms | 14 frames/s, median 165 ms, largest 211 to 242 ms (5 runs) |
+| 112 x 84 of noise, about 10 KB a frame | 11 frames/s, median 307 ms, largest 510 ms | 11 frames/s, median 221 to 227 ms, largest 289 to 369 ms |
+| 160 x 120 of noise, about 24 KB a frame | 4.9 frames/s, median 857 ms, largest 1065 ms | 2.9 frames/s, median 355 ms, largest 708 ms |
+
+With a 50 ms or 100 ms queue the frames were not younger (loss and retransmission instead of
+queueing): 7 KB frames largest 264 and 305 ms, 14 KB frames 320 and 504 ms. About 85 ms of every
+age is the debug build's own path on this laptop (an unlimited link shows it). The limit of the
+plan (250 ms plus the round trip) holds up to about 7 KB a frame at 1 Mbit/s; smaller frames on a
+slow link are task 11's.
+
+Not checked: Linux and Windows x64 (CI); a real link.
+
 ## Hardware inventory
 
 For plans 2, 3, 5 and 8. Reported only; no code uses it yet.

@@ -15,8 +15,9 @@
 //! [`CloseCode::BrokenProtocol`].
 //!
 //! When both hellos offer own frames, the capture thread's frames go on streams of their own
-//! (`carrier::StreamCarrier`): this side opens one per frame and writes it, and reads the client's
-//! feedback stream, whose reports and key frame requests reach the carrier.
+//! (`carrier::StreamCarrier`): this side opens one per frame and writes it, resets the ones still
+//! in flight when the carrier gives them up, reads the connection's figures for the carrier, and
+//! reads the client's feedback stream, whose reports and key frame requests reach the carrier.
 //!
 //! Nothing here logs what was typed: only kinds, sizes and counts.
 
@@ -25,7 +26,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use bytes::{Bytes, BytesMut};
+use bytes::BytesMut;
 use ironrdp_pdu::input::fast_path::FastPathInputEvent;
 use rmstsc_wire::{
     Agreement, Codecs, Feedback, Features, Hello, InputMessage, MAX_HELLO, MAX_INPUT, Message, StreamKind, WireError, agree, decode_all,
@@ -35,6 +36,7 @@ use tokio::task::JoinSet;
 use tracing::{debug, info};
 
 use super::{CloseCode, LinkState, Shared};
+use crate::carrier::{GIVEN_UP, OwnFrames, Outgoing};
 use crate::stats::ServerStats;
 
 /// How long after its own hello the server waits for the client's.
@@ -43,6 +45,8 @@ pub(crate) const HELLO_WAIT: Duration = Duration::from_secs(5);
 const HELLO_PRIORITY: i32 = 50;
 /// A frame stream's priority: the session stream's, so a large file and the picture share.
 const FRAME_PRIORITY: i32 = 0;
+/// How often the connection's figures are read for the frame carrier.
+const PATH_POLL: Duration = Duration::from_millis(10);
 /// Unidirectional streams a logged-on client may have open at once: its hello, its input, its
 /// feedback (task 9) and one more.
 const UNI_STREAMS_AFTER_LOGON: u32 = 4;
@@ -192,21 +196,67 @@ fn own_frames(agreement: Agreement) -> bool {
 }
 
 /// Frames go on streams from now on: the capture thread finds them through the connection's
-/// frame link, and each frame it hands over is written here on a stream of its own.
+/// frame link, and each frame it hands over is written here on a stream of its own. A stream is
+/// kept until the client has received it whole; when the carrier gives up the frames (they went
+/// stale), every stream still kept is reset. The connection's congestion window, round trip and
+/// the time of the client's last packet are read for the carrier every [`PATH_POLL`].
 fn start_frames(connection: &quinn::Connection, link: &Arc<LinkState>, shared: &Arc<Shared>) {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
-    link.frames().set_own(crate::carrier::OwnFrames::new(tx));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Outgoing>();
+    let own = OwnFrames::new(tx, shared.stats.clone());
+    let path = own.path();
+    path.update(connection.stats().path.cwnd, connection.rtt());
+    path.heard(std::time::Instant::now());
+    link.frames().set_own(own);
     info!(tag = link.tag, "the screen's frames go on streams of their own");
+    let watched = connection.clone();
+    drop(tokio::spawn(async move {
+        let mut tick = tokio::time::interval(PATH_POLL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut datagrams = watched.stats().udp_rx.datagrams;
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {}
+                _ = watched.closed() => return,
+            }
+            let stats = watched.stats();
+            if stats.udp_rx.datagrams != datagrams {
+                datagrams = stats.udp_rx.datagrams;
+                path.heard(std::time::Instant::now());
+            }
+            path.update(stats.path.cwnd, stats.path.rtt);
+        }
+    }));
     let connection = connection.clone();
     let stats = shared.stats.clone();
+    let tag = link.tag;
     drop(tokio::spawn(async move {
-        while let Some(bytes) = rx.recv().await {
+        // Counts the times the frames were given up; a stream resets when it changes.
+        let (given_up, _) = tokio::sync::watch::channel(0u64);
+        while let Some(item) = rx.recv().await {
+            let bytes = match item {
+                Outgoing::Frame(bytes) => bytes,
+                Outgoing::GiveUp => {
+                    debug!(tag, "the frames in flight went stale: their streams are reset");
+                    given_up.send_modify(|count| *count += 1);
+                    continue;
+                }
+            };
             let Ok(mut send) = connection.open_uni().await else { return };
             drop(send.set_priority(FRAME_PRIORITY));
             let length = bytes.len();
+            let mut later = given_up.subscribe();
+            let stats_here = stats.clone();
             drop(tokio::spawn(async move {
-                if send.write_all(&bytes).await.is_ok() {
-                    drop(send.finish());
+                let reset = tokio::select! {
+                    () = async {
+                        if send.write_all(&bytes).await.is_ok() && send.finish().is_ok() {
+                            drop(send.stopped().await);
+                        }
+                    } => false,
+                    changed = later.changed() => changed.is_ok(),
+                };
+                if reset && send.reset(quinn::VarInt::from_u32(GIVEN_UP)).is_ok() {
+                    ServerStats::bump(&stats_here.stream_frames_reset);
                 }
             }));
             ServerStats::bump(&stats.h264_stream_frames);

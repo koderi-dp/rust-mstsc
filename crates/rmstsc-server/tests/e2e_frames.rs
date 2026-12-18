@@ -39,6 +39,11 @@ struct Canvas {
     pictures: u64,
     /// Pictures for a surface the sink does not have, or larger than it.
     stray: u64,
+    /// With [`ClockScreen`]: each frame that drew the counter, when it ended and the counter's
+    /// value then (`None`: unreadable).
+    stamps: Option<Vec<(Instant, Option<u64>)>>,
+    /// The frame being drawn drew over the counter.
+    counter_drawn: bool,
 }
 
 impl Canvas {
@@ -148,6 +153,9 @@ impl GraphicsSink for CanvasSink {
     fn cache_to_surface(&mut self, _: u16, _: u16, _: &[Point]) {}
     fn evict(&mut self, _: u16) {}
     fn avc420(&mut self, surface: u16, picture: Picture<'_>, regions: &[Region]) {
+        if regions.iter().any(|r| r.rect.bottom > STRIP.1 && r.rect.left < STRIP.0) {
+            self.0.lock().unwrap().counter_drawn = true;
+        }
         for region in regions {
             self.paint(surface, &picture, region.rect, (region.rect.left, region.rect.top));
         }
@@ -160,7 +168,12 @@ impl GraphicsSink for CanvasSink {
     }
     fn start_frame(&mut self) {}
     fn end_frame(&mut self) {
-        self.0.lock().unwrap().frames += 1;
+        let mut canvas = self.0.lock().unwrap();
+        canvas.frames += 1;
+        if std::mem::take(&mut canvas.counter_drawn) && canvas.stamps.is_some() {
+            let value = canvas.picture().and_then(|(w, _, pixels)| read_counter(w, &pixels));
+            canvas.stamps.as_mut().unwrap().push((Instant::now(), value));
+        }
     }
 }
 
@@ -714,6 +727,262 @@ async fn a_resolution_change_starts_a_new_epoch_and_frames_follow_it() {
         assert_eq!(get(&stats.h264_rdp_frames), rdp, "none in RDP's channel");
         assert_eq!(canvas.lock().unwrap().stray, 0, "no picture for a surface that is gone or of another size");
         assert_eq!(get(&stats.sessions_started), 1, "the same session, reactivated");
+        stop(c).await;
+    })
+    .await;
+}
+
+// ---- After a stall, one fresh frame ---------------------------------------------------------------
+
+/// Where the counter's strip starts: its blocks lie left of `.0`, below `.1`.
+const STRIP: (u16, u16) = (COUNTER_BITS * COUNTER_BLOCK, HEIGHT - COUNTER_BLOCK);
+const COUNTER_BITS: u16 = 16;
+const COUNTER_BLOCK: u16 = 32;
+
+/// The counter's value in a picture `width` wide, when every block is plainly black or white.
+fn read_counter(width: u16, pixels: &[u32]) -> Option<u64> {
+    let mut value = 0;
+    for bit in 0..COUNTER_BITS {
+        let (x, y) = (bit * COUNTER_BLOCK + COUNTER_BLOCK / 2, STRIP.1 + COUNTER_BLOCK / 2);
+        let pixel = *pixels.get(usize::from(y) * usize::from(width) + usize::from(x))?;
+        if distance(pixel, 0xFF_FFFF) <= 48 {
+            value |= 1 << bit;
+        } else if distance(pixel, 0) > 48 {
+            return None;
+        }
+    }
+    Some(value)
+}
+
+/// The moving pattern with a counter along the bottom: the number of the picture in sixteen black
+/// or white blocks. The picture moves on with the clock, as the pattern's does; when each one was
+/// captured is noted, so the client's sink can tell a shown frame's age. With `noise`, an area of
+/// that size in the middle is new noise in every picture, which no encoder makes small.
+#[derive(Clone, Default)]
+struct ClockScreen {
+    captured: Arc<Mutex<HashMap<u64, Instant>>>,
+    noise: Option<(u16, u16)>,
+}
+
+/// Where the noise lies, for a size.
+fn noise_rect((width, height): (u16, u16)) -> Rect {
+    Rect::new(u32::from((WIDTH - width) / 2), u32::from((HEIGHT - height) / 2), u32::from(width), u32::from(height))
+}
+
+impl ClockScreen {
+    fn captured(&self, number: u64) -> Option<Instant> {
+        self.captured.lock().unwrap().get(&number).copied()
+    }
+}
+
+impl ScreenAccess for ClockScreen {
+    fn primary_output(&self) -> Result<OutputInfo, CaptureError> {
+        Ok(output())
+    }
+    fn open(&self) -> Result<Box<dyn ScreenSource>, CaptureError> {
+        Ok(Box::new(ClockSource { captured: self.captured.clone(), noise: self.noise.map(noise_rect), started: Instant::now(), number: 0 }))
+    }
+    fn display_state(&self) -> Option<DisplayState> {
+        Some(DisplayState::On)
+    }
+    fn wake_display(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn keep_display_on(&self) -> std::io::Result<Box<dyn std::any::Any>> {
+        Ok(Box::new(()))
+    }
+}
+
+struct ClockSource {
+    captured: Arc<Mutex<HashMap<u64, Instant>>>,
+    noise: Option<Rect>,
+    started: Instant,
+    /// The picture the capture has; 0 before the first.
+    number: u64,
+}
+
+impl ClockSource {
+    fn bar(&self, number: u64) -> Rect {
+        Rect::new(u32::from(pattern::bar_x(number, WIDTH)), 0, u32::from(pattern::BAR_WIDTH), u32::from(HEIGHT))
+    }
+
+    fn pixel(&self, x: u16, y: u16) -> u32 {
+        if y >= STRIP.1 && x < STRIP.0 {
+            if self.number >> (x / COUNTER_BLOCK) & 1 == 1 { 0xFF_FFFF } else { 0 }
+        } else if self.noise.is_some_and(|n| (n.x..n.right()).contains(&u32::from(x)) && (n.y..n.bottom()).contains(&u32::from(y))) {
+            // A cheap hash of the place and the picture's number.
+            let mut h = (u64::from(x) << 32 | u64::from(y) << 16) ^ self.number.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            h = (h ^ (h >> 29)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            u32::try_from((h ^ (h >> 32)) & 0xFF_FFFF).unwrap()
+        } else {
+            pattern::screen_pixel(pattern::bar_x(self.number, WIDTH), x, y)
+        }
+    }
+}
+
+impl ScreenSource for ClockSource {
+    fn output(&self) -> OutputInfo {
+        output()
+    }
+
+    fn next_event(&mut self, timeout: Duration) -> Result<SourceEvent, CaptureError> {
+        let due = |n: u64| self.started + pattern::FRAME_INTERVAL * u32::try_from(n).unwrap();
+        if self.number > 0 {
+            let next = due(self.number);
+            let now = Instant::now();
+            if now < next {
+                std::thread::sleep((next - now).min(timeout));
+                if Instant::now() < next {
+                    return Ok(SourceEvent::NoChange);
+                }
+            }
+        }
+        let before = self.number;
+        let number = 1 + u64::try_from(self.started.elapsed().as_millis() / pattern::FRAME_INTERVAL.as_millis()).unwrap();
+        self.number = number;
+        self.captured.lock().unwrap().insert(number, Instant::now());
+        let dirty = if before == 0 {
+            vec![Rect::new(0, 0, u32::from(WIDTH), u32::from(HEIGHT))]
+        } else {
+            let mut dirty = vec![self.bar(before), self.bar(number), Rect::new(0, u32::from(STRIP.1), u32::from(STRIP.0), u32::from(COUNTER_BLOCK))];
+            dirty.extend(self.noise);
+            dirty
+        };
+        Ok(SourceEvent::Frame(FrameInfo { desktop_updated: true, dirty, ..FrameInfo::default() }))
+    }
+
+    fn has_image(&self) -> bool {
+        self.number > 0
+    }
+
+    fn copy_to_memory(&mut self, rects: &[Rect]) -> Result<Vec<Vec<u8>>, CaptureError> {
+        Ok(rects
+            .iter()
+            .map(|r| r.clip(u32::from(WIDTH), u32::from(HEIGHT)))
+            .map(|r| {
+                (r.y..r.bottom())
+                    .flat_map(|y| (r.x..r.right()).map(move |x| (x, y)))
+                    .flat_map(|(x, y)| {
+                        let [_, r, g, b] = self.pixel(u16::try_from(x).unwrap(), u16::try_from(y).unwrap()).to_be_bytes();
+                        [b, g, r, 0xFF]
+                    })
+                    .collect()
+            })
+            .collect())
+    }
+}
+
+/// The clock screen's server, and our client with frame streams through the UDP relay; the
+/// sink's counter readings are kept.
+async fn clock_session(noise: Option<(u16, u16)>) -> (ClockScreen, TestServer, rmstsc_chaos::UdpChaos, SharedCanvas, Client) {
+    let screen = ClockScreen { noise, ..ClockScreen::default() };
+    let server = spawn_server(Arc::new(screen.clone()), |_| {}).await;
+    let relay = rmstsc_chaos::UdpChaos::start(server.quic).await.unwrap();
+    relay.set_follow_client_moves(true);
+    let canvas = SharedCanvas::default();
+    canvas.lock().unwrap().stamps = Some(Vec::new());
+    let target = Target { own_transport: Some(QuicOffer { port: relay.addr().port() }), ..target(&server, true, Some(&canvas)) };
+    let c = connect(&target).await;
+    eventually("frames on streams shown", || get(&server.stats.stream_frames_shown) >= 10).await;
+    (screen, server, relay, canvas, c)
+}
+
+/// The counter readings shown after `from`.
+fn stamps_after(canvas: &SharedCanvas, from: Instant) -> Vec<(Instant, u64)> {
+    canvas.lock().unwrap().stamps.as_ref().unwrap().iter().filter(|(at, _)| *at > from).filter_map(|(at, n)| Some((*at, (*n)?))).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn while_the_link_is_silent_nothing_is_encoded() {
+    limit(async {
+        let (_screen, server, relay, _canvas, c) = clock_session(None).await;
+        let stats = server.stats.clone();
+        let before = get(&stats.h264_frames);
+        relay.set_silence(true);
+        let cut = Instant::now();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let early = get(&stats.h264_frames);
+        tokio::time::sleep(Duration::from_secs(3).saturating_sub(cut.elapsed())).await;
+        let late = get(&stats.h264_frames);
+        relay.set_silence(false);
+        println!("frames encoded in the first 400 ms of silence: {}, in the rest of the 3 s: {}", early - before, late - early);
+        assert_eq!(late, early, "nothing is encoded once the frames in flight are stale");
+        assert!(early - before <= 4, "at most the frames the client had room for: {}", early - before);
+        eventually("the picture goes on", || get(&stats.h264_frames) > late + 5).await;
+        assert_eq!(get(&stats.sessions_started), 1);
+        stop(c).await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_silence_one_restart_frame_arrives_and_it_shows_the_current_screen() {
+    limit(async {
+        let (screen, server, relay, canvas, c) = clock_session(None).await;
+        let stats = server.stats.clone();
+        let (restarts, keys) = (get(&stats.h264_restart_frames), get(&stats.h264_key_frames));
+        relay.set_silence(true);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        relay.set_silence(false);
+        let back = Instant::now();
+        eventually("frames shown after the silence", || stamps_after(&canvas, back).len() >= 10).await;
+        let shown = stamps_after(&canvas, back);
+        let (first_at, first) = shown[0];
+        let captured = screen.captured(first).expect("the first frame's picture was captured");
+        println!(
+            "first frame shown {:?} after the silence: picture {first}, captured {:?} after the silence; {} restart frames, {} key frames, {} streams reset",
+            first_at - back,
+            captured.saturating_duration_since(back),
+            get(&stats.h264_restart_frames) - restarts,
+            get(&stats.h264_key_frames) - keys,
+            get(&stats.stream_frames_reset)
+        );
+        assert!(captured >= back, "the first frame shown after the silence shows the screen as it is after it, not from before: picture {first} captured {:?} before the link came back", back - captured);
+        assert!(shown.windows(2).all(|w| w[0].1 <= w[1].1), "no frame from before is shown after it: {:?}", shown.iter().map(|s| s.1).collect::<Vec<_>>());
+        assert_eq!(get(&stats.h264_restart_frames) - restarts, 1, "one restart frame");
+        assert!(get(&stats.stream_stale) >= 1);
+        assert_eq!(get(&stats.sessions_started), 1);
+        assert_eq!(canvas.lock().unwrap().stray, 0);
+        stop(c).await;
+    })
+    .await;
+}
+
+/// The noise in the slow link's picture: more than 1 Mbit/s at 30 pictures a second.
+const NOISE: (u16, u16) = (96, 72);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_link_gets_fewer_frames_not_older_ones() {
+    limit(async {
+        let (screen, server, relay, canvas, c) = clock_session(Some(NOISE)).await;
+        let stats = server.stats.clone();
+        let round_trip = Duration::from_millis(20);
+        relay.set_delay(round_trip / 2, round_trip / 2);
+        relay.set_rate_limit(Some(1_000_000), Duration::from_millis(200));
+        // The link settles: what was in flight drains, the window adapts.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let from = Instant::now();
+        let (frames, bytes) = (get(&stats.h264_stream_frames), get(&stats.h264_stream_bytes));
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let shown = stamps_after(&canvas, from);
+        let ages: Vec<Duration> = shown.iter().filter_map(|(at, n)| Some(at.saturating_duration_since(screen.captured(*n)?))).collect();
+        let mut sorted = ages.clone();
+        sorted.sort();
+        let seconds = from.elapsed().as_secs_f64();
+        println!(
+            "1 Mbit/s, {round_trip:?} round trip: {:.1} frames/s sent, {:.0} kbit/s, {} frames shown with the counter; age median {:?}, 95th {:?}, largest {:?}; {} stale",
+            (get(&stats.h264_stream_frames) - frames) as f64 / seconds,
+            (get(&stats.h264_stream_bytes) - bytes) as f64 * 8.0 / seconds / 1000.0,
+            ages.len(),
+            sorted.get(sorted.len() / 2),
+            sorted.get(sorted.len() * 95 / 100),
+            sorted.last(),
+            get(&stats.stream_stale)
+        );
+        assert!(ages.len() >= 10, "frames are shown");
+        let limit = Duration::from_millis(250) + round_trip;
+        assert!(sorted.last().is_some_and(|a| *a <= limit), "every frame shown is younger than {limit:?}: largest {:?}", sorted.last());
+        assert!(shown.windows(2).all(|w| w[0].1 <= w[1].1), "in order");
         stop(c).await;
     })
     .await;
