@@ -276,6 +276,9 @@ async fn a_wrong_password_is_refused_and_not_retried() {
         assert!(matches!(ev, SessionEvent::Stopped(StopReason::AuthFailed)), "got {ev:?}");
         assert_eq!(c.task.await.unwrap(), StopReason::AuthFailed);
         assert_eq!(proxy.connections_accepted(), 1, "the wrong password must not be tried again");
+        // The server counts the failed logon when its authentication step ends, which can come
+        // after the client has already stopped: wait for it, then check it is exactly one.
+        eventually("the failed logon is counted", || ServerStats::get(&server.stats.logons_failed) >= 1).await;
         assert_eq!(ServerStats::get(&server.stats.logons_failed), 1);
         assert_eq!(ServerStats::get(&server.stats.sessions_started), 0);
     })
@@ -293,6 +296,9 @@ async fn another_accounts_right_password_is_refused_and_not_retried() {
         let ev = wait_for(&mut c.rx, |e| matches!(e, SessionEvent::Stopped(_) | SessionEvent::Connected)).await;
         assert!(matches!(ev, SessionEvent::Stopped(StopReason::AuthFailed)), "got {ev:?}");
         assert_eq!(proxy.connections_accepted(), 1, "a refused account must not be tried again");
+        // The server counts the failed logon when its authentication step ends, which can come
+        // after the client has already stopped: wait for it, then check it is exactly one.
+        eventually("the failed logon is counted", || ServerStats::get(&server.stats.logons_failed) >= 1).await;
         assert_eq!(ServerStats::get(&server.stats.logons_failed), 1);
         assert_eq!(ServerStats::get(&server.stats.sessions_started), 0);
     })
