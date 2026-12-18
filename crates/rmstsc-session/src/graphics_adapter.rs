@@ -10,12 +10,13 @@
 //! Media Foundation decoder's `SharedNv12Picture`) becomes a plain-data [`GpuPicture`].
 
 use std::borrow::Cow;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use ironrdp_client::config::{
     AlphaUpdate, Avc420Update, Avc444Layout, Avc444Update, BitmapUpdate, CacheToSurfacePdu, CapabilitySet, DecodedFrame,
     DecodedPicture, EvictCacheEntryPdu, ExclusiveRectangle, GfxPdu, GraphicsPipelineHandler, H264View,
-    MapSurfaceToScaledOutputPdu, MapSurfaceToScaledWindowPdu, MapSurfaceToWindowPdu, OpaquePicture, SolidFillPdu, Surface,
+    MapSurfaceToScaledOutputPdu, MapSurfaceToScaledWindowPdu, MapSurfaceToWindowPdu, OpaquePicture, QuantQuality, SolidFillPdu, Surface,
     SurfaceToCachePdu, SurfaceToSurfacePdu, Timestamp,
 };
 use tokio::sync::mpsc::UnboundedSender;
@@ -278,6 +279,70 @@ impl SinkAdapter {
     }
 }
 
+impl SinkAdapter {
+    /// An AVC420 picture for `surface`: `rects` (with their `quant` values) of the picture, or
+    /// without rectangles `dest` from its corner. RDP's graphics channel and the frame streams
+    /// both paint through here.
+    pub(crate) fn paint_avc420(
+        &mut self,
+        surface: u16,
+        dest: &ExclusiveRectangle,
+        rects: &[ExclusiveRectangle],
+        quant: &[QuantQuality],
+        picture: &DecodedPicture,
+    ) {
+        self.frame.codecs.insert(Codec::Avc420);
+        if QuantStats::enabled() {
+            self.quant.avc420(Instant::now(), rect_quants(rects, quant));
+        }
+        let passed = match (picture, passed(picture)) {
+            (_, Ok(picture)) => picture,
+            (DecodedPicture::Rgba(frame), _) => return self.avc420_rgba(surface, dest, rects, frame),
+            (_, Err(NotPassed::UnknownGpuPicture)) => return self.skip_opaque(),
+            (_, Err(NotPassed::NotYuv)) => return tracing::debug!(surface, "AVC420 picture of an unknown kind; skipped"),
+        };
+        self.count(&passed);
+        if rects.is_empty() {
+            let dest = rect(dest);
+            self.timed(|sink| sink.avc420_at(surface, passed.picture(), dest));
+        } else {
+            let regions = regions(rects, quant);
+            self.timed(|sink| sink.avc420(surface, passed.picture(), &regions));
+        }
+    }
+
+    /// A frame starts.
+    pub(crate) fn begin_frame(&mut self) {
+        self.timed(|sink| sink.start_frame());
+    }
+
+    /// The frame is complete: the sink ends it, and it is recorded and announced.
+    pub(crate) fn finish_frame(&mut self) {
+        self.timed(|sink| sink.end_frame());
+        let mut frame = std::mem::take(&mut self.frame);
+        // Progressive tiles arrive as uncompressed bitmap updates: a frame with Progressive counts
+        // its uncompressed updates as Progressive (a real uncompressed update beside it is not told).
+        if frame.codecs.contains(Codec::Progressive) {
+            frame.codecs.remove(Codec::Uncompressed);
+        }
+        if let Some(media) = &self.media {
+            media.frame_done(FrameRecord {
+                codecs: frame.codecs,
+                gpu_pictures: frame.gpu_pictures,
+                plane_pictures: frame.plane_pictures,
+                ..FrameRecord::default()
+            });
+        }
+        if QuantStats::enabled() {
+            self.quant.end_frame_and_log(Instant::now());
+        }
+        if let Some(frames) = &self.frames {
+            // The session loop may have ended; the frame then has nobody to tell.
+            let _ = frames.send(frame);
+        }
+    }
+}
+
 impl GraphicsPipelineHandler for SinkAdapter {
     // `capabilities` stays IronRDP's default; the session's own sets take precedence over it.
 
@@ -374,34 +439,18 @@ impl GraphicsPipelineHandler for SinkAdapter {
     }
 
     fn on_avc420_picture(&mut self, update: &Avc420Update<'_>) {
-        self.frame.codecs.insert(Codec::Avc420);
-        let surface = update.surface_id;
         let view = &update.view;
-        if QuantStats::enabled() {
-            self.quant.avc420(Instant::now(), rect_quants(view));
-        }
-        let picture = match (view.picture, passed(view.picture)) {
-            (_, Ok(picture)) => picture,
-            (DecodedPicture::Rgba(frame), _) => {
-                return self.avc420_rgba(surface, update.destination_rectangle, view.region_rectangles, frame);
-            }
-            (_, Err(NotPassed::UnknownGpuPicture)) => return self.skip_opaque(),
-            (_, Err(NotPassed::NotYuv)) => return tracing::debug!(surface, "AVC420 picture of an unknown kind; skipped"),
-        };
-        self.count(&picture);
-        if view.region_rectangles.is_empty() {
-            let dest = rect(update.destination_rectangle);
-            self.timed(|sink| sink.avc420_at(surface, picture.picture(), dest));
-        } else {
-            let regions = regions(view);
-            self.timed(|sink| sink.avc420(surface, picture.picture(), &regions));
-        }
+        self.paint_avc420(update.surface_id, update.destination_rectangle, view.region_rectangles, view.quant_quality, view.picture);
     }
 
     fn on_avc444_picture(&mut self, update: &Avc444Update<'_>) {
         let surface = update.surface_id;
         if QuantStats::enabled() {
-            self.quant.avc444(Instant::now(), update.main.as_ref().map(rect_quants), update.auxiliary.as_ref().map(rect_quants));
+            self.quant.avc444(
+                Instant::now(),
+                update.main.as_ref().map(|v| rect_quants(v.region_rectangles, v.quant_quality)),
+                update.auxiliary.as_ref().map(|v| rect_quants(v.region_rectangles, v.quant_quality)),
+            );
         }
         let variant = match update.layout {
             Avc444Layout::V1 => Avc444Variant::V1,
@@ -434,32 +483,11 @@ impl GraphicsPipelineHandler for SinkAdapter {
     }
 
     fn on_start_frame(&mut self, _frame_id: u32, _timestamp: Timestamp) {
-        self.timed(|sink| sink.start_frame());
+        self.begin_frame();
     }
 
     fn on_frame_complete(&mut self, _frame_id: u32) {
-        self.timed(|sink| sink.end_frame());
-        let mut frame = std::mem::take(&mut self.frame);
-        // Progressive tiles arrive as uncompressed bitmap updates: a frame with Progressive counts
-        // its uncompressed updates as Progressive (a real uncompressed update beside it is not told).
-        if frame.codecs.contains(Codec::Progressive) {
-            frame.codecs.remove(Codec::Uncompressed);
-        }
-        if let Some(media) = &self.media {
-            media.frame_done(FrameRecord {
-                codecs: frame.codecs,
-                gpu_pictures: frame.gpu_pictures,
-                plane_pictures: frame.plane_pictures,
-                ..FrameRecord::default()
-            });
-        }
-        if QuantStats::enabled() {
-            self.quant.end_frame_and_log(Instant::now());
-        }
-        if let Some(frames) = &self.frames {
-            // The session loop may have ended; the frame then has nobody to tell.
-            let _ = frames.send(frame);
-        }
+        self.finish_frame();
     }
 
     fn on_close(&mut self) {
@@ -479,9 +507,201 @@ impl GraphicsPipelineHandler for SinkAdapter {
     }
 }
 
+/// How long the frame streams' reader waits for RDP's own frame to end before it draws anyway
+/// (a connection that ended inside a frame never ends it).
+const RDP_FRAME_WAIT: Duration = Duration::from_secs(1);
+
+/// One connection's sink adapter, shared between IronRDP's graphics pipeline ([`RdpSide`]) and
+/// the reader of the frame streams (`quic::frames`). Whichever side draws a frame holds the sink
+/// from its start to its end: the reader draws a whole frame under the lock, and while RDP's
+/// channel is inside a frame (between its start and its end, which can come in separate
+/// messages) the reader waits. Also counts the surfaces RDP's channel made: the graphics epoch
+/// a frame stream's frame names.
+pub(crate) struct SharedAdapter {
+    state: Mutex<SharedState>,
+    turn: Condvar,
+}
+
+struct SharedState {
+    adapter: SinkAdapter,
+    /// RDP's channel is between a frame's start and its end.
+    rdp_in_frame: bool,
+    /// Surfaces RDP's channel made on this connection.
+    epoch: u32,
+}
+
+impl SharedAdapter {
+    pub(crate) fn new(adapter: SinkAdapter) -> Arc<Self> {
+        Arc::new(Self { state: Mutex::new(SharedState { adapter, rdp_in_frame: false, epoch: 0 }), turn: Condvar::new() })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, SharedState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A call from RDP's channel.
+    fn rdp(&self, call: impl FnOnce(&mut SharedState)) {
+        let mut state = self.lock();
+        call(&mut state);
+        drop(state);
+        self.turn.notify_all();
+    }
+}
+
+impl crate::quic::frames::FrameTarget for SharedAdapter {
+    fn epoch(&self) -> u32 {
+        self.lock().epoch
+    }
+
+    fn draw(&self, header: &rmstsc_wire::FrameHeader, picture: &DecodedPicture) -> bool {
+        let rects: Vec<ExclusiveRectangle> = header
+            .regions
+            .iter()
+            .map(|r| ExclusiveRectangle { left: r.left, top: r.top, right: r.right.saturating_add(1), bottom: r.bottom.saturating_add(1) })
+            .collect();
+        let quant: Vec<QuantQuality> =
+            header.regions.iter().map(|r| QuantQuality { quantization_parameter: r.qp, progressive: false, quality: r.quality }).collect();
+        let Some(dest) = rects.iter().cloned().reduce(|a, b| ExclusiveRectangle {
+            left: a.left.min(b.left),
+            top: a.top.min(b.top),
+            right: a.right.max(b.right),
+            bottom: a.bottom.max(b.bottom),
+        }) else {
+            return false;
+        };
+        let mut state = self.lock();
+        let deadline = Instant::now() + RDP_FRAME_WAIT;
+        while state.rdp_in_frame {
+            let now = Instant::now();
+            if now >= deadline {
+                tracing::debug!("RDP's graphics frame did not end; drawing a frame stream's frame anyway");
+                break;
+            }
+            state = self.turn.wait_timeout(state, deadline - now).unwrap_or_else(PoisonError::into_inner).0;
+        }
+        let adapter = &mut state.adapter;
+        adapter.begin_frame();
+        adapter.paint_avc420(header.surface, &dest, &rects, &quant, picture);
+        adapter.finish_frame();
+        true
+    }
+}
+
+/// IronRDP's side of a [`SharedAdapter`]: its graphics pipeline handler.
+pub(crate) struct RdpSide(pub(crate) Arc<SharedAdapter>);
+
+impl GraphicsPipelineHandler for RdpSide {
+    fn on_capabilities_confirmed(&mut self, caps: &CapabilitySet) {
+        self.0.rdp(|s| {
+            s.rdp_in_frame = false;
+            s.adapter.on_capabilities_confirmed(caps);
+        });
+    }
+
+    fn on_reset_graphics(&mut self, width: u32, height: u32) {
+        self.0.rdp(|s| s.adapter.on_reset_graphics(width, height));
+    }
+
+    fn on_reset_graphics_rejected(&mut self, width: u32, height: u32) {
+        self.0.rdp(|s| s.adapter.on_reset_graphics_rejected(width, height));
+    }
+
+    fn on_surface_created(&mut self, surface: &Surface) {
+        self.0.rdp(|s| {
+            s.epoch = s.epoch.wrapping_add(1);
+            s.adapter.on_surface_created(surface);
+        });
+    }
+
+    fn on_surface_deleted(&mut self, surface_id: u16) {
+        self.0.rdp(|s| s.adapter.on_surface_deleted(surface_id));
+    }
+
+    fn on_surface_mapped(&mut self, surface_id: u16, origin_x: u32, origin_y: u32) {
+        self.0.rdp(|s| s.adapter.on_surface_mapped(surface_id, origin_x, origin_y));
+    }
+
+    fn on_map_surface_to_scaled_output(&mut self, pdu: &MapSurfaceToScaledOutputPdu) {
+        self.0.rdp(|s| s.adapter.on_map_surface_to_scaled_output(pdu));
+    }
+
+    fn on_map_surface_to_window(&mut self, pdu: &MapSurfaceToWindowPdu) {
+        self.0.rdp(|s| s.adapter.on_map_surface_to_window(pdu));
+    }
+
+    fn on_map_surface_to_scaled_window(&mut self, pdu: &MapSurfaceToScaledWindowPdu) {
+        self.0.rdp(|s| s.adapter.on_map_surface_to_scaled_window(pdu));
+    }
+
+    fn on_bitmap_updated(&mut self, update: &BitmapUpdate) {
+        self.0.rdp(|s| s.adapter.on_bitmap_updated(update));
+    }
+
+    fn on_alpha_updated(&mut self, update: &AlphaUpdate) {
+        self.0.rdp(|s| s.adapter.on_alpha_updated(update));
+    }
+
+    fn on_solid_fill(&mut self, pdu: &SolidFillPdu) {
+        self.0.rdp(|s| s.adapter.on_solid_fill(pdu));
+    }
+
+    fn on_surface_to_surface(&mut self, pdu: &SurfaceToSurfacePdu) {
+        self.0.rdp(|s| s.adapter.on_surface_to_surface(pdu));
+    }
+
+    fn on_surface_to_cache(&mut self, pdu: &SurfaceToCachePdu) {
+        self.0.rdp(|s| s.adapter.on_surface_to_cache(pdu));
+    }
+
+    fn on_cache_to_surface(&mut self, pdu: &CacheToSurfacePdu) {
+        self.0.rdp(|s| s.adapter.on_cache_to_surface(pdu));
+    }
+
+    fn on_evict_cache_entry(&mut self, pdu: &EvictCacheEntryPdu) {
+        self.0.rdp(|s| s.adapter.on_evict_cache_entry(pdu));
+    }
+
+    fn on_avc420_picture(&mut self, update: &Avc420Update<'_>) {
+        self.0.rdp(|s| s.adapter.on_avc420_picture(update));
+    }
+
+    fn on_avc444_picture(&mut self, update: &Avc444Update<'_>) {
+        self.0.rdp(|s| s.adapter.on_avc444_picture(update));
+    }
+
+    fn on_start_frame(&mut self, frame_id: u32, timestamp: Timestamp) {
+        self.0.rdp(|s| {
+            s.rdp_in_frame = true;
+            s.adapter.on_start_frame(frame_id, timestamp);
+        });
+    }
+
+    fn on_frame_complete(&mut self, frame_id: u32) {
+        self.0.rdp(|s| {
+            s.adapter.on_frame_complete(frame_id);
+            s.rdp_in_frame = false;
+        });
+    }
+
+    fn on_close(&mut self) {
+        self.0.rdp(|s| {
+            s.rdp_in_frame = false;
+            s.adapter.on_close();
+        });
+    }
+
+    fn on_wire_to_surface2(&mut self, pdu: &ironrdp_client::config::WireToSurface2Pdu) {
+        self.0.rdp(|s| s.adapter.on_wire_to_surface2(pdu));
+    }
+
+    fn on_unhandled_pdu(&mut self, pdu: &GfxPdu) {
+        self.0.rdp(|s| s.adapter.on_unhandled_pdu(pdu));
+    }
+}
+
 /// A view's region rectangles with their quantization and quality values, paired in order.
-fn rect_quants<'a>(view: &H264View<'a>) -> impl Iterator<Item = RectQuant> + 'a {
-    view.region_rectangles.iter().zip(view.quant_quality).map(|(r, q)| RectQuant {
+fn rect_quants<'a>(rects: &'a [ExclusiveRectangle], quant: &'a [QuantQuality]) -> impl Iterator<Item = RectQuant> + 'a {
+    rects.iter().zip(quant).map(|(r, q)| RectQuant {
         width: r.right.saturating_sub(r.left),
         height: r.bottom.saturating_sub(r.top),
         qp: q.quantization_parameter,
@@ -492,15 +712,15 @@ fn rect_quants<'a>(view: &H264View<'a>) -> impl Iterator<Item = RectQuant> + 'a 
 
 /// A view's region rectangles with their quantization and quality values, paired in order; a
 /// rectangle without a value (the server sent fewer) gets `None`.
-fn regions(view: &H264View<'_>) -> Vec<Region> {
-    let quality = |q: &ironrdp_client::config::QuantQuality| Quality { qp: q.quantization_parameter, progressive: q.progressive, quality: q.quality };
-    view.region_rectangles.iter().enumerate().map(|(i, r)| Region { rect: rect(r), quality: view.quant_quality.get(i).map(quality) }).collect()
+fn regions(rects: &[ExclusiveRectangle], quant: &[QuantQuality]) -> Vec<Region> {
+    let quality = |q: &QuantQuality| Quality { qp: q.quantization_parameter, progressive: q.progressive, quality: q.quality };
+    rects.iter().enumerate().map(|(i, r)| Region { rect: rect(r), quality: quant.get(i).map(quality) }).collect()
 }
 
 /// An AVC444 view's picture and regions, if it is present.
 fn view_picture<'a>(view: Option<&H264View<'a>>) -> Result<Option<(Passed<'a>, Vec<Region>)>, NotPassed> {
     let Some(view) = view else { return Ok(None) };
-    Ok(Some((passed(view.picture)?, regions(view))))
+    Ok(Some((passed(view.picture)?, regions(view.region_rectangles, view.quant_quality))))
 }
 
 fn pdu_name(pdu: &GfxPdu) -> &'static str {
@@ -1375,5 +1595,106 @@ mod tests {
             let frame = rx.try_recv().unwrap();
             assert_eq!((frame.gpu_pictures, frame.plane_pictures), (1, 1));
         }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // The adapter shared with the frame streams' reader
+
+    /// Records each sink call by name; painting takes a while, so another side's call would land
+    /// inside it if nothing kept them apart.
+    struct Calls(Arc<Mutex<Vec<&'static str>>>);
+
+    impl Calls {
+        fn note(&self, call: &'static str) {
+            self.0.lock().unwrap().push(call);
+        }
+    }
+
+    impl GraphicsSink for Calls {
+        fn reset(&mut self, _: u16, _: u16) {
+            self.note("reset");
+        }
+        fn restart(&mut self) {
+            self.note("restart");
+        }
+        fn create_surface(&mut self, _: u16, _: u16, _: u16) {
+            self.note("create");
+        }
+        fn delete_surface(&mut self, _: u16) {
+            self.note("delete");
+        }
+        fn map_surface(&mut self, _: u16, _: u32, _: u32) {}
+        fn map_surface_scaled(&mut self, _: u16, _: u32, _: u32, _: u32, _: u32) {}
+        fn upload_rgba(&mut self, _: u16, _: Rect, _: &[u8]) {
+            self.note("paint");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            self.note("painted");
+        }
+        fn invalidate(&mut self, _: u16, _: Rect) {}
+        fn write_alpha(&mut self, _: u16, _: Rect, _: &[u8]) {}
+        fn solid_fill(&mut self, _: u16, _: Color, _: &[Rect]) {}
+        fn surface_to_surface(&mut self, _: u16, _: Rect, _: u16, _: &[Point]) {}
+        fn surface_to_cache(&mut self, _: u16, _: Rect, _: u16) {}
+        fn cache_to_surface(&mut self, _: u16, _: u16, _: &[Point]) {}
+        fn evict(&mut self, _: u16) {}
+        fn avc420(&mut self, _: u16, _: Picture<'_>, _: &[Region]) {}
+        fn avc420_at(&mut self, _: u16, _: Picture<'_>, _: Rect) {}
+        fn avc444(&mut self, _: u16, _: Avc444Variant, _: Option<Avc444View<'_>>, _: Option<Avc444View<'_>>) {}
+        fn start_frame(&mut self) {
+            self.note("start");
+        }
+        fn end_frame(&mut self) {
+            self.note("end");
+        }
+    }
+
+    fn stream_frame() -> rmstsc_wire::FrameHeader {
+        rmstsc_wire::FrameHeader {
+            number: 1,
+            epoch: 1,
+            codec: rmstsc_wire::Codec::Avc420,
+            flags: rmstsc_wire::FrameFlags::KEY,
+            capture_us: 0,
+            surface: SURFACE,
+            regions: vec![rmstsc_wire::Region { left: 0, top: 0, right: 3, bottom: 3, qp: 22, quality: 100 }],
+            length: 1,
+        }
+    }
+
+    #[test]
+    fn set_up_commands_and_a_frame_never_interleave_in_the_sink() {
+        use crate::quic::frames::FrameTarget as _;
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let shared = SharedAdapter::new(SinkAdapter::new(Box::new(Calls(calls.clone())), None));
+        let mut rdp = RdpSide(shared.clone());
+        let stamp = Timestamp { milliseconds: 0, seconds: 0, minutes: 0, hours: 0 };
+        let draw = |shared: Arc<SharedAdapter>| {
+            std::thread::spawn(move || {
+                let picture = DecodedPicture::Rgba(DecodedFrame::new(vec![7; 4 * 4 * 4], 4, 4));
+                assert!(shared.draw(&stream_frame(), &picture));
+            })
+        };
+
+        // RDP's channel is inside a frame of its own when the reader wants to draw.
+        rdp.on_start_frame(1, stamp);
+        let reader = draw(shared.clone());
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        calls.lock().unwrap().push("rdp-end");
+        rdp.on_frame_complete(1);
+        reader.join().unwrap();
+
+        // The reader draws while RDP's channel resets.
+        let reader = draw(shared.clone());
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        rdp.on_reset_graphics(64, 64);
+        reader.join().unwrap();
+
+        let calls = calls.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            vec!["start", "rdp-end", "end", "start", "paint", "painted", "end", "start", "paint", "painted", "end", "reset"],
+            "every start is followed by its own end before anything else reaches the sink"
+        );
     }
 }

@@ -355,3 +355,21 @@ fn metrics_name_the_latest_transport() {
     assert_eq!(m.transport.as_deref(), Some("tcp"));
     assert!(serde_json::to_string(&m).unwrap().contains(r#""transport":"tcp""#));
 }
+
+/// Frames on streams of their own need a sink: the headless client has one that decodes and
+/// counts, with the own transport only (otherwise the framebuffer composes as always).
+#[test]
+fn the_headless_client_has_a_counting_sink_with_the_own_transport_only() {
+    let target = |extra: &[&str]| {
+        let mut argv = vec!["rmstsc", "h", "--user", "u"];
+        argv.extend_from_slice(extra);
+        target_from(&Args::try_parse_from(argv).unwrap(), "p".into())
+    };
+    assert!(target(&[]).graphics.is_none());
+    let t = target(&["--own-transport"]);
+    let sinks = t.graphics.expect("a sink with the own transport");
+    let mut sink = sinks.create();
+    sink.start_frame();
+    sink.end_frame();
+    assert_eq!(rmstsc::sink::frames_composed(), 1);
+}

@@ -100,8 +100,9 @@ pub fn target_from(args: &Args, password: String) -> Target {
         }),
         h264: args.h264,
         decode: if args.gpu_decode { H264Decode::Gpu } else { H264Decode::Cpu },
-        // Headless: no GPU to compose on; the framebuffer composes as always.
-        graphics: None,
+        // Headless: no GPU to compose on; the framebuffer composes as always, except with the own
+        // transport, whose frames on streams of their own need a sink (one that only counts).
+        graphics: own_transport(args).map(|_| crate::sink::counting_sinks()),
         own_transport: own_transport(args),
     }
 }

@@ -489,6 +489,13 @@ impl Connections {
         true
     }
 
+    /// What the frame carriers of the QUIC connection whose kill switch is `kill` share; `None`
+    /// for a TCP connection.
+    pub fn frame_link(&self, kill: &Arc<KillSwitch>) -> Option<Arc<crate::carrier::FrameLink>> {
+        let state = self.state.lock().ok()?;
+        state.links.iter().filter_map(Weak::upgrade).find(|l| l.killed_by(kill)).map(|l| l.frames())
+    }
+
     /// The logon of the connection tagged `tag` was accepted: if it is a QUIC connection, that
     /// one (and no other) may now do more than its session stream. Tag 0 matches nothing.
     pub fn logged_on(&self, tag: u64) {

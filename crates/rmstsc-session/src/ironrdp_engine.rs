@@ -474,17 +474,33 @@ impl IronRdpEngine {
         let decoder = ironrdp_client::h264::H264DecoderFactory::platform_default();
         // Every decoder is timed for the connection-info panel; it decodes as it would unwrapped.
         let media = SharedMedia::default();
-        builder = builder.with_h264_decoder(decoder.map(|d| crate::media::timed_factory(d, media.clone())));
+        let decoder = decoder.map(|d| crate::media::timed_factory(d, media.clone()));
+        builder = builder.with_h264_decoder(decoder.clone());
         if let Some(domain) = &target.domain {
             builder = builder.with_domain(domain.clone());
         }
+        // Frames on streams of their own (the own transport) need the sink, H.264 and a decoder; the
+        // sink adapter of each connection is then shared with their reader.
+        let own_frames = (target.own_transport.is_some() && !embedder_connects && target.h264 && target.graphics.is_some())
+            .then_some(decoder.clone())
+            .flatten()
+            .map(|decoders| crate::quic::frames::FrameSetup { decoders, sinks: crate::quic::frames::SinkSlot::default() });
         let mut graphics_frames = None;
         if let Some(sinks) = target.graphics.clone() {
             let slot = GraphicsFrameSlot::default();
             let frames = slot.clone();
             let media = media.clone();
+            let shared = own_frames.as_ref().map(|f| f.sinks.clone());
             let handlers = ironrdp_client::config::GraphicsHandlerFactory::new(move || {
-                Box::new(SinkAdapter::new(sinks.create(), frames.sender()).with_media(media.clone()))
+                let adapter = SinkAdapter::new(sinks.create(), frames.sender()).with_media(media.clone());
+                match &shared {
+                    Some(slot) => {
+                        let adapter = crate::graphics_adapter::SharedAdapter::new(adapter);
+                        slot.publish(adapter.clone());
+                        Box::new(crate::graphics_adapter::RdpSide(adapter))
+                    }
+                    None => Box::new(adapter),
+                }
             });
             builder = builder.with_graphics_handler(Some(handlers));
             graphics_frames = Some(slot);
@@ -513,6 +529,9 @@ impl IronRdpEngine {
         };
         if let Some(own) = &own {
             builder = builder.with_stream_connector(own.connector());
+            if let Some(setup) = own_frames {
+                own.media().set_frames(setup);
+            }
         }
         if validation == CertificateValidation::Strict {
             builder = builder.with_certificate_validation_callback(crate::pinning::validation_callback(

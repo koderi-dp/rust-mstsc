@@ -602,7 +602,7 @@ pub(crate) fn capture_loop(
             if ready && h264.is_none() {
                 let stream = open_encoder(&*capture, &output, shared.encoder)
                     .and_then(|encoder| H264Stream::new(handle.clone(), events.clone(), encoder, shared.stats.clone()))
-                    .map(|stream| stream.with_kill_switch(kill.clone()));
+                    .map(|stream| stream.with_kill_switch(kill.clone()).with_frame_link(kill.as_ref().and_then(|k| shared.connections.frame_link(k))));
                 match stream {
                     Ok(stream) => {
                         info!(encoder = %stream.describe().name, "the screen goes as H.264 over the graphics pipeline");
@@ -631,6 +631,11 @@ pub(crate) fn capture_loop(
                     full_frame = true;
                     continue;
                 }
+            }
+            // Frames move to streams of their own once the connection agrees on them; the client
+            // asks for a key frame when it could not decode one.
+            if stream.move_to_streams() || stream.take_key_request() {
+                full_frame = true;
             }
             // No frame is encoded while the client's acknowledgement window is full; what changes
             // meanwhile adds up, and the next frame has the newest picture.

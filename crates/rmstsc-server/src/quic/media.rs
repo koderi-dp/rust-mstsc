@@ -14,6 +14,10 @@
 //! kind not in use, a bidirectional stream) closes the connection with
 //! [`CloseCode::BrokenProtocol`].
 //!
+//! When both hellos offer own frames, the capture thread's frames go on streams of their own
+//! (`carrier::StreamCarrier`): this side opens one per frame and writes it, and reads the client's
+//! feedback stream, whose reports and key frame requests reach the carrier.
+//!
 //! Nothing here logs what was typed: only kinds, sizes and counts.
 
 use std::net::SocketAddr;
@@ -21,10 +25,11 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use ironrdp_pdu::input::fast_path::FastPathInputEvent;
 use rmstsc_wire::{
-    Agreement, Codecs, Features, Hello, InputMessage, MAX_HELLO, MAX_INPUT, Message, StreamKind, WireError, agree, decode_all, end_of_stream,
+    Agreement, Codecs, Feedback, Features, Hello, InputMessage, MAX_HELLO, MAX_INPUT, Message, StreamKind, WireError, agree, decode_all,
+    end_of_stream,
 };
 use tokio::task::JoinSet;
 use tracing::{debug, info};
@@ -36,6 +41,8 @@ use crate::stats::ServerStats;
 pub(crate) const HELLO_WAIT: Duration = Duration::from_secs(5);
 /// The hello's priority: above the session stream.
 const HELLO_PRIORITY: i32 = 50;
+/// A frame stream's priority: the session stream's, so a large file and the picture share.
+const FRAME_PRIORITY: i32 = 0;
 /// Unidirectional streams a logged-on client may have open at once: its hello, its input, its
 /// feedback (task 9) and one more.
 const UNI_STREAMS_AFTER_LOGON: u32 = 4;
@@ -73,7 +80,7 @@ pub(super) async fn run(connection: quinn::Connection, peer: SocketAddr, link: A
 
 async fn exchange(connection: &quinn::Connection, link: &Arc<LinkState>, shared: &Arc<Shared>) -> Result<(), Stop> {
     connection.set_max_concurrent_uni_streams(quinn::VarInt::from_u32(UNI_STREAMS_AFTER_LOGON));
-    let ours = Hello::ours(Features::OWN_INPUT, Codecs::empty());
+    let ours = Hello::ours(Features::OWN_INPUT.with(Features::OWN_FRAMES), Codecs::AVC420);
     let mut send = connection.open_uni().await.map_err(|_| Stop::Gone)?;
     drop(send.set_priority(HELLO_PRIORITY));
     let mut bytes = BytesMut::from(&[StreamKind::Hello.byte()][..]);
@@ -87,6 +94,8 @@ async fn exchange(connection: &quinn::Connection, link: &Arc<LinkState>, shared:
     let mut agreed: Option<Agreement> = None;
     let mut waiting_input: Option<quinn::RecvStream> = None;
     let mut input_open = false;
+    let mut feedback_open = false;
+    let mut waiting_feedback: Option<quinn::RecvStream> = None;
     let mut missing_noted = false;
     loop {
         tokio::select! {
@@ -118,10 +127,17 @@ async fn exchange(connection: &quinn::Connection, link: &Arc<LinkState>, shared:
                         ServerStats::bump(&shared.stats.quic_hellos_received);
                         let own_input = agreement.features.contains(Features::OWN_INPUT);
                         let late = sent.elapsed() > HELLO_WAIT;
-                        info!(tag = link.tag, version = agreement.version, own_input, late, "hellos exchanged with the client");
+                        let frames = own_frames(agreement);
+                        info!(tag = link.tag, version = agreement.version, own_input, own_frames = frames, late, "hellos exchanged with the client");
                         agreed = Some(agreement);
+                        if own_frames(agreement) {
+                            start_frames(connection, link, shared);
+                        }
                         if let Some(recv) = waiting_input.take() {
                             start_input(recv, agreement, &mut input_open, &mut readers, link, shared)?;
+                        }
+                        if let Some(recv) = waiting_feedback.take() {
+                            start_feedback(recv, agreement, &mut feedback_open, &mut readers, link, shared)?;
                         }
                     }
                     Read::Kind(StreamKind::Input, recv) => match agreed {
@@ -130,7 +146,12 @@ async fn exchange(connection: &quinn::Connection, link: &Arc<LinkState>, shared:
                         None if waiting_input.is_none() && !input_open => waiting_input = Some(recv),
                         None => return Err(broken("a second input stream")),
                     },
-                    Read::Kind(StreamKind::Feedback | StreamKind::Frame, _) => return Err(broken("a stream of a kind not in use")),
+                    Read::Kind(StreamKind::Feedback, recv) => match agreed {
+                        Some(agreement) => start_feedback(recv, agreement, &mut feedback_open, &mut readers, link, shared)?,
+                        None if waiting_feedback.is_none() && !feedback_open => waiting_feedback = Some(recv),
+                        None => return Err(broken("a second feedback stream")),
+                    },
+                    Read::Kind(StreamKind::Frame, _) => return Err(broken("a frame stream from the client")),
                 }
             }
             () = tokio::time::sleep_until(sent + HELLO_WAIT), if agreed.is_none() && !missing_noted => {
@@ -163,6 +184,90 @@ fn start_input(
     info!(tag = link.tag, "the client's keyboard and mouse come on the input stream");
     readers.spawn(read_input(recv, link.tag, shared.clone()));
     Ok(())
+}
+
+/// Whether the hellos agree on frames on streams of their own.
+fn own_frames(agreement: Agreement) -> bool {
+    agreement.features.contains(Features::OWN_FRAMES) && agreement.codecs.contains(Codecs::AVC420)
+}
+
+/// Frames go on streams from now on: the capture thread finds them through the connection's
+/// frame link, and each frame it hands over is written here on a stream of its own.
+fn start_frames(connection: &quinn::Connection, link: &Arc<LinkState>, shared: &Arc<Shared>) {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
+    link.frames().set_own(crate::carrier::OwnFrames::new(tx));
+    info!(tag = link.tag, "the screen's frames go on streams of their own");
+    let connection = connection.clone();
+    let stats = shared.stats.clone();
+    drop(tokio::spawn(async move {
+        while let Some(bytes) = rx.recv().await {
+            let Ok(mut send) = connection.open_uni().await else { return };
+            drop(send.set_priority(FRAME_PRIORITY));
+            let length = bytes.len();
+            drop(tokio::spawn(async move {
+                if send.write_all(&bytes).await.is_ok() {
+                    drop(send.finish());
+                }
+            }));
+            ServerStats::bump(&stats.h264_stream_frames);
+            stats.h264_stream_bytes.fetch_add(length as u64, Ordering::Relaxed);
+        }
+    }));
+}
+
+/// The feedback stream, if the hellos agreed on own frames and it is the first.
+fn start_feedback(
+    recv: quinn::RecvStream,
+    agreement: Agreement,
+    feedback_open: &mut bool,
+    readers: &mut JoinSet<Result<Read, Stop>>,
+    link: &Arc<LinkState>,
+    shared: &Arc<Shared>,
+) -> Result<(), Stop> {
+    if !own_frames(agreement) {
+        return Err(broken("a feedback stream the hellos did not agree on"));
+    }
+    if *feedback_open {
+        return Err(broken("a second feedback stream"));
+    }
+    *feedback_open = true;
+    ServerStats::bump(&shared.stats.quic_feedback_streams);
+    debug!(tag = link.tag, "the client's feedback stream is open");
+    readers.spawn(read_feedback(recv, link.clone(), shared.clone()));
+    Ok(())
+}
+
+/// The feedback stream until it ends: each report and key frame request to the frame carrier.
+async fn read_feedback(mut recv: quinn::RecvStream, link: Arc<LinkState>, shared: Arc<Shared>) -> Result<Read, Stop> {
+    let mut buffer = BytesMut::new();
+    loop {
+        let chunk = match recv.read_chunk(64 * 1024, true).await {
+            Ok(Some(chunk)) => chunk.bytes,
+            Ok(None) => {
+                end_of_stream::<Feedback>(&buffer).map_err(Stop::Broken)?;
+                return Ok(Read::Done);
+            }
+            Err(_) => return Err(Stop::Gone),
+        };
+        buffer.extend_from_slice(&chunk);
+        while let Some(message) = Feedback::decode(&mut buffer).map_err(Stop::Broken)? {
+            // Before the frames are agreed nothing is reported; such a report is dropped.
+            let Some(own) = link.frames().own() else { continue };
+            let reports = own.reports();
+            let Ok(mut reports) = reports.lock() else { continue };
+            match message {
+                Feedback::Frame(report) => {
+                    ServerStats::bump(if report.shown { &shared.stats.stream_frames_shown } else { &shared.stats.stream_frames_dropped });
+                    reports.report(report);
+                }
+                Feedback::KeyFrameNeeded => {
+                    ServerStats::bump(&shared.stats.stream_key_frames_asked);
+                    debug!(tag = link.tag, "the client asks for a key frame");
+                    reports.key_wanted();
+                }
+            }
+        }
+    }
 }
 
 /// A stream's first byte: its kind.

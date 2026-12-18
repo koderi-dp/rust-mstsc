@@ -29,7 +29,7 @@ test:
 
 e2e:
     cargo test -p rmstsc-session --test e2e_reconnect --test e2e_input --test own_transport -- --test-threads=1
-    cargo test -p rmstsc-server --test e2e_server --test e2e_quic --test e2e_own_transport --test e2e_pause --test e2e_wire_input -- --test-threads=1
+    cargo test -p rmstsc-server --test e2e_server --test e2e_quic --test e2e_own_transport --test e2e_pause --test e2e_wire_input --test e2e_frames -- --test-threads=1
 
 # The test machine for tests that need SYSTEM (plan 6): key login as Administrator over Windows'
 # OpenSSH; its remote shell is cmd.

@@ -13,6 +13,10 @@
 //! event goes on exactly one path, and a key pressed on one path is never released on the
 //! other.
 //!
+//! When both hellos offer own frames (the client offers them only with a graphics sink and an
+//! H.264 decoder), the server sends each frame on a stream of its own; the client opens the
+//! feedback stream and reports every frame on it ([`super::frames`]).
+//!
 //! Nothing here logs what was typed: only kinds, sizes and counts.
 
 use std::collections::HashSet;
@@ -26,9 +30,11 @@ use ironrdp_pdu::input::mouse::PointerFlags;
 use ironrdp_pdu::input::mouse_rel::PointerRelFlags;
 use ironrdp_pdu::input::mouse_x::PointerXFlags;
 use quinn::{Connection, VarInt};
-use rmstsc_wire::{Codecs, Features, Hello, InputMessage, MAX_HELLO, MAX_INPUT, Message, StreamKind, WireError, agree, decode_all};
+use rmstsc_wire::{Codecs, Feedback, Features, Hello, InputMessage, MAX_HELLO, MAX_INPUT, Message, StreamKind, WireError, agree, decode_all};
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
 
+use super::frames::{self, FrameSetup};
 use super::lock;
 use crate::input::SessionInput;
 
@@ -38,6 +44,8 @@ pub(crate) const HELLO_WAIT: Duration = Duration::from_secs(5);
 pub(crate) const INPUT_PRIORITY: i32 = 100;
 /// The hello's priority: above the session stream.
 pub(crate) const HELLO_PRIORITY: i32 = 50;
+/// The feedback stream's priority: below input, above everything else.
+pub(crate) const FEEDBACK_PRIORITY: i32 = 90;
 /// The close code for a broken message from the server (the same number the server uses).
 const BROKEN_PROTOCOL: VarInt = VarInt::from_u32(20);
 
@@ -57,6 +65,8 @@ pub(crate) struct Media {
     input: Mutex<Option<StreamInput>>,
     on_stream: AtomicU64,
     on_rdp: AtomicU64,
+    /// With a graphics sink and a decoder: what showing frames from streams needs.
+    frames: Mutex<Option<FrameSetup>>,
 }
 
 impl Default for Media {
@@ -68,6 +78,7 @@ impl Default for Media {
             input: Mutex::new(None),
             on_stream: AtomicU64::new(0),
             on_rdp: AtomicU64::new(0),
+            frames: Mutex::new(None),
         }
     }
 }
@@ -75,6 +86,16 @@ impl Default for Media {
 impl Media {
     pub(crate) fn set_offer_input(&self, on: bool) {
         self.offer_input.store(on, Ordering::SeqCst);
+    }
+
+    /// The client can show frames from streams: it offers them.
+    pub(crate) fn set_frames(&self, setup: FrameSetup) {
+        *lock(&self.frames) = Some(setup);
+    }
+
+    /// How many sink adapters IronRDP made so far: a new connection's comes after this.
+    pub(crate) fn sinks_made(&self) -> u64 {
+        lock(&self.frames).as_ref().map_or(0, |f| f.sinks.generation())
     }
 
     pub(crate) fn set_reply_delay(&self, delay: Duration) {
@@ -156,17 +177,18 @@ enum Stop {
     Broken(WireError),
 }
 
-/// The protocol beside RDP on `connection`, until it ends (runs on the QUIC thread).
-pub(crate) async fn run(media: Arc<Media>, connection: Connection) {
+/// The protocol beside RDP on `connection`, until it ends (runs on the QUIC thread). Its sink
+/// adapter is the first IronRDP makes after the first `sinks_made`.
+pub(crate) async fn run(media: Arc<Media>, connection: Connection, sinks_made: u64) {
     let id = connection.stable_id();
-    if let Err(Stop::Broken(error)) = exchange(&media, &connection).await {
+    if let Err(Stop::Broken(error)) = exchange(&media, &connection, sinks_made).await {
         tracing::warn!(%error, "the server broke the protocol beside RDP; closing the connection");
         connection.close(BROKEN_PROTOCOL, b"broken protocol");
     }
     media.clear(id);
 }
 
-async fn exchange(media: &Media, connection: &Connection) -> Result<(), Stop> {
+async fn exchange(media: &Media, connection: &Connection, sinks_made: u64) -> Result<(), Stop> {
     let mut logons = media.logons.subscribe();
     logons.mark_unchanged();
     let theirs = tokio::select! {
@@ -185,8 +207,13 @@ async fn exchange(media: &Media, connection: &Connection) -> Result<(), Stop> {
     if !delay.is_zero() {
         tokio::time::sleep(delay).await;
     }
-    let features = if media.offer_input.load(Ordering::SeqCst) { Features::OWN_INPUT } else { Features::empty() };
-    let ours = Hello::ours(features, Codecs::empty());
+    let setup = lock(&media.frames).clone();
+    let mut features = if media.offer_input.load(Ordering::SeqCst) { Features::OWN_INPUT } else { Features::empty() };
+    if setup.is_some() {
+        features = features.with(Features::OWN_FRAMES);
+    }
+    let codecs = if setup.is_some() { Codecs::AVC420 } else { Codecs::empty() };
+    let ours = Hello::ours(features, codecs);
     let mut send = connection.open_uni().await.map_err(|_| Stop::Gone)?;
     drop(send.set_priority(HELLO_PRIORITY));
     let mut bytes = BytesMut::from(&[StreamKind::Hello.byte()][..]);
@@ -195,25 +222,99 @@ async fn exchange(media: &Media, connection: &Connection) -> Result<(), Stop> {
     drop(send.finish());
     let agreed = agree(&ours, &theirs);
     let own_input = agreed.features.contains(Features::OWN_INPUT);
-    tracing::info!(version = agreed.version, own_input, "hellos exchanged with the server");
-    if !own_input {
+    let own_frames = agreed.features.contains(Features::OWN_FRAMES) && agreed.codecs.contains(Codecs::AVC420);
+    tracing::info!(version = agreed.version, own_input, own_frames, "hellos exchanged with the server");
+
+    // Frames: the feedback stream, and the reader's thread.
+    let mut feedback_out: Option<(quinn::SendStream, mpsc::UnboundedReceiver<Feedback>)> = None;
+    let mut to_reader: Option<std::sync::mpsc::Sender<frames::Arrived>> = None;
+    if let (true, Some(setup)) = (own_frames, setup) {
+        let mut send = connection.open_uni().await.map_err(|_| Stop::Gone)?;
+        drop(send.set_priority(FEEDBACK_PRIORITY));
+        send.write_all(&[StreamKind::Feedback.byte()]).await.map_err(|_| Stop::Gone)?;
+        let (frames_tx, frames_rx) = std::sync::mpsc::channel();
+        let (feedback_tx, feedback_rx) = mpsc::unbounded_channel();
+        if let Err(error) = frames::spawn_reader(setup, sinks_made, frames_rx, feedback_tx) {
+            tracing::warn!(%error, "cannot start the frame reader");
+            return Err(Stop::Gone);
+        }
+        feedback_out = Some((send, feedback_rx));
+        to_reader = Some(frames_tx);
+        tracing::info!("the server's frames come on streams of their own");
+    }
+
+    // Input.
+    let mut input: Option<(quinn::SendStream, mpsc::UnboundedReceiver<Bytes>)> = None;
+    if own_input {
+        let mut send = connection.open_uni().await.map_err(|_| Stop::Gone)?;
+        drop(send.set_priority(INPUT_PRIORITY));
+        send.write_all(&[StreamKind::Input.byte()]).await.map_err(|_| Stop::Gone)?;
+        let (tx, rx) = mpsc::unbounded_channel::<Bytes>();
+        media.publish(StreamInput { connection: connection.stable_id(), tx });
+        input = Some((send, rx));
+        tracing::info!("the input stream is open: keyboard and mouse go on it from the next moment nothing is held");
+    }
+    if input.is_none() && feedback_out.is_none() {
         return Ok(());
     }
 
-    let mut send = connection.open_uni().await.map_err(|_| Stop::Gone)?;
-    drop(send.set_priority(INPUT_PRIORITY));
-    send.write_all(&[StreamKind::Input.byte()]).await.map_err(|_| Stop::Gone)?;
-    let (tx, mut rx) = mpsc::unbounded_channel::<Bytes>();
-    media.publish(StreamInput { connection: connection.stable_id(), tx });
-    tracing::info!("the input stream is open: keyboard and mouse go on it from the next moment nothing is held");
+    let mut readers: JoinSet<Result<Option<frames::Arrived>, Stop>> = JoinSet::new();
+    let mut message = BytesMut::new();
     loop {
         tokio::select! {
-            message = rx.recv() => match message {
-                Some(message) => send.write_all(&message).await.map_err(|_| Stop::Gone)?,
-                None => return Ok(()),
+            item = next(input.as_mut().map(|(_, rx)| rx)), if input.is_some() => match item {
+                Some(item) => {
+                    if let Some((send, _)) = input.as_mut() {
+                        send.write_all(&item).await.map_err(|_| Stop::Gone)?;
+                    }
+                }
+                None => input = None,
             },
+            report = next(feedback_out.as_mut().map(|(_, rx)| rx)), if feedback_out.is_some() => match report {
+                Some(report) => {
+                    if let Some((send, _)) = feedback_out.as_mut() {
+                        report.encode(&mut message);
+                        send.write_all(&message.split()).await.map_err(|_| Stop::Gone)?;
+                    }
+                }
+                // The reader's thread ended.
+                None => feedback_out = None,
+            },
+            stream = connection.accept_uni(), if to_reader.is_some() => {
+                let mut recv = stream.map_err(|_| Stop::Gone)?;
+                readers.spawn(async move {
+                    let mut kind = [0u8; 1];
+                    if recv.read_exact(&mut kind).await.is_err() {
+                        return Ok(None);
+                    }
+                    if StreamKind::from_byte(kind[0]).map_err(Stop::Broken)? != StreamKind::Frame {
+                        return Err(Stop::Broken(WireError::Malformed { what: "a stream from the server that is no frame" }));
+                    }
+                    frames::read_frame(recv).await.map_err(Stop::Broken)
+                });
+            }
+            Some(done) = readers.join_next() => {
+                if let Ok(read) = done
+                    && let Some(frame) = read?
+                    && let Some(tx) = &to_reader
+                    && tx.send(frame).is_err()
+                {
+                    to_reader = None;
+                }
+            }
             _ = connection.closed() => return Err(Stop::Gone),
         }
+        if input.is_none() && feedback_out.is_none() {
+            return Ok(());
+        }
+    }
+}
+
+/// The next item of `rx`; without one, never.
+async fn next<T>(rx: Option<&mut mpsc::UnboundedReceiver<T>>) -> Option<T> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
     }
 }
 

@@ -71,6 +71,20 @@ pub struct ServerStats {
     /// Keyboard and mouse events that came on the input stream (they are also counted in
     /// `keyboard_events` and `mouse_events`).
     pub stream_input_events: AtomicU64,
+    /// QUIC: feedback streams opened by clients (they show frames sent on streams of their own).
+    pub quic_feedback_streams: AtomicU64,
+    /// H.264 frames sent in RDP's graphics channel, and their access units' bytes.
+    pub h264_rdp_frames: AtomicU64,
+    pub h264_rdp_bytes: AtomicU64,
+    /// H.264 frames sent on streams of their own (the own transport), and their access units'
+    /// bytes.
+    pub h264_stream_frames: AtomicU64,
+    pub h264_stream_bytes: AtomicU64,
+    /// Frames on streams the client reported shown, and dropped.
+    pub stream_frames_shown: AtomicU64,
+    pub stream_frames_dropped: AtomicU64,
+    /// Key frames the client asked for on its feedback stream (a decoder error).
+    pub stream_key_frames_asked: AtomicU64,
     /// Batches of bitmaps (and pointer updates) the screen capture handed to the RDP server.
     pub screen_batches: AtomicU64,
     /// Keyboard events received (any kind).

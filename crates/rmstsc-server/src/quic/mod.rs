@@ -221,11 +221,23 @@ pub(crate) struct LinkState {
     code: Mutex<Option<CloseCode>>,
     /// Its kill switch, once it is handed to the server.
     kill: Mutex<std::sync::Weak<KillSwitch>>,
+    /// Its frames' epoch and numbers, and its frames on streams once agreed.
+    frames: Arc<crate::carrier::FrameLink>,
 }
 
 impl LinkState {
     pub fn new(tag: u64) -> Self {
-        Self { tag, phase: watch::Sender::new(Phase::Waiting), code: Mutex::new(None), kill: Mutex::default() }
+        Self { tag, phase: watch::Sender::new(Phase::Waiting), code: Mutex::new(None), kill: Mutex::default(), frames: Arc::default() }
+    }
+
+    /// What its frame carriers share.
+    pub fn frames(&self) -> Arc<crate::carrier::FrameLink> {
+        self.frames.clone()
+    }
+
+    /// Whether `kill` is its kill switch.
+    pub fn killed_by(&self, kill: &Arc<KillSwitch>) -> bool {
+        self.kill.lock().is_ok_and(|k| std::sync::Weak::ptr_eq(&k, &Arc::downgrade(kill)))
     }
 
     pub fn tag(&self) -> u64 {

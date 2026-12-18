@@ -22,6 +22,7 @@
 //! closed and the probe's connection is the one IronRDP's next request gets.
 
 pub(crate) mod choose;
+pub(crate) mod frames;
 pub(crate) mod media;
 pub(crate) mod pause;
 pub(crate) mod stats;
@@ -586,8 +587,10 @@ impl Inner {
             crate::network::local_address_towards(server).unwrap_or_else(|| connection.local_ip().unwrap_or(server.ip())),
             self.endpoint_for(server).and_then(|e| e.local_addr()).map(|a| a.port()).unwrap_or(0),
         );
+        // Read before IronRDP has the stream: the connection's sink adapter comes after.
+        let sinks_made = self.media.sinks_made();
         self.chose(ChosenTransport::Quic, Some(connection.clone()));
-        tokio::spawn(media::run(self.media.clone(), connection.clone()));
+        tokio::spawn(media::run(self.media.clone(), connection.clone(), sinks_made));
         tokio::spawn(self.clone().watch(connection, server, host));
         Some(SuppliedStream::new(SessionStream { send: stream.0, recv: stream.1 }, local))
     }

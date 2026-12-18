@@ -37,7 +37,7 @@ use rmstsc_platform::capture::{GpuFrame, Rect};
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, info, warn};
 
-use crate::carrier::{EgfxCarrier, Frame, FrameCarrier, flush};
+use crate::carrier::{EgfxCarrier, Frame, FrameCarrier, FrameLink, StreamCarrier, flush};
 use crate::h264::{self, EncodeError, MOTION_QP, SHARP_QP, ScreenEncoder};
 use crate::liveness::{Ended, KillSwitch, STALL_LIMIT, Stall};
 use crate::rate::{Network, RateControl};
@@ -187,6 +187,8 @@ pub(crate) struct H264Stream {
     unacknowledged: Stall,
     /// Ends the connection when the window stays full too long.
     kill: Option<Arc<KillSwitch>>,
+    /// The connection's frame epoch and numbers, and its frames on streams (QUIC only).
+    link: Option<Arc<FrameLink>>,
 }
 
 impl H264Stream {
@@ -214,6 +216,7 @@ impl H264Stream {
             summary: Summary::default(),
             unacknowledged: Stall::new(STALL_LIMIT),
             kill: None,
+            link: None,
         })
     }
 
@@ -221,6 +224,36 @@ impl H264Stream {
     pub fn with_kill_switch(mut self, kill: Option<Arc<KillSwitch>>) -> Self {
         self.kill = kill;
         self
+    }
+
+    /// Counts the surfaces it makes in `link`'s epoch, and may send frames on streams once the
+    /// connection's hellos agree on them.
+    pub fn with_frame_link(mut self, link: Option<Arc<FrameLink>>) -> Self {
+        self.link = link;
+        self
+    }
+
+    /// Moves the frames to streams of their own once the connection's hellos agree on them and
+    /// every frame sent in RDP's graphics channel has been acknowledged (so none of them can be
+    /// drawn after the first frame on a stream). `true` when it moved now: the whole picture must
+    /// follow as a key frame.
+    pub fn move_to_streams(&mut self) -> bool {
+        if self.carrier.on_streams() || self.surface.is_none() {
+            return false;
+        }
+        let Some((link, own)) = self.link.as_ref().and_then(|l| l.own().map(|own| (l.clone(), own))) else { return false };
+        if self.pipeline.lock().map_or(true, |p| p.frames_in_flight() > 0) {
+            return false;
+        }
+        self.carrier = Box::new(StreamCarrier::new(link, own));
+        self.waiting = false;
+        info!("the screen's frames go on streams of their own from now on");
+        true
+    }
+
+    /// Whether the client asked for a key frame since the last look.
+    pub fn take_key_request(&mut self) -> bool {
+        self.carrier.take_key_request()
     }
 
     /// Stops counting a full window as stuck until the next look (the client shows nothing).
@@ -285,6 +318,9 @@ impl H264Stream {
             pipeline.set_output_dimensions(width, height);
         }
         let id = pipeline.create_surface(width, height).ok_or_else(|| SendError::Pipeline("no surface".into()))?;
+        if let Some(link) = &self.link {
+            link.surface_made();
+        }
         pipeline.map_surface_to_output(id, 0, 0);
         self.surface = Some(id);
         self.encoder.request_key_frame();
@@ -382,6 +418,7 @@ impl H264Stream {
 
     fn send(&mut self, rects: &[Rect], quality: Quality, picture: Option<GpuFrame<'_>>) -> Result<(), SendError> {
         let surface = self.surface.ok_or_else(|| SendError::Pipeline("no surface yet".into()))?;
+        let captured = Instant::now();
         let timestamp = self.started.elapsed();
         let network = self.network();
         if let Some(rtt) = network.rtt_ms {
@@ -415,7 +452,14 @@ impl H264Stream {
             data: &frame.data,
             regions: &regions,
             timestamp,
+            key: frame.key,
+            sharp: quality == Quality::Sharp,
+            captured,
         })?;
+        if !self.carrier.on_streams() {
+            ServerStats::bump(&self.stats.h264_rdp_frames);
+            self.stats.h264_rdp_bytes.fetch_add(u64::try_from(frame.data.len()).unwrap_or(u64::MAX), std::sync::atomic::Ordering::Relaxed);
+        }
 
         self.waiting = false;
         let bytes = u64::try_from(frame.data.len()).unwrap_or(u64::MAX);
