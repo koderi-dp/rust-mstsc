@@ -31,6 +31,16 @@ e2e:
     cargo test -p rmstsc-session --test e2e_reconnect --test e2e_input --test own_transport -- --test-threads=1
     cargo test -p rmstsc-server --test e2e_server --test e2e_quic --test e2e_own_transport --test e2e_pause --test e2e_wire_input --test e2e_frames -- --test-threads=1
 
+# The measurement under loss (plan 7): the ignored tests of e2e_loss.rs, one at a time, in a
+# release build unless other cargo flags are given (`just loss ""` for a debug build). The whole
+# output goes to target/loss.log; the table of its rows is printed at the end.
+# RMSTSC_LOSS_SECONDS shortens each run (30 s by default).
+loss *flags="--release":
+    set -o pipefail; cargo test {{flags}} -p rmstsc-server --test e2e_loss -- --ignored --test-threads=1 --nocapture 2>&1 | tee target/loss.log
+    @echo "| Transport | RTT ms | Screen | Loss | Frames/s | Age p50 | Age p95 | Added p50 | Added p95 | Wait behind p95 | Wait behind max | Key p50 | Key p95 | Picture kbit/s | Down kbit/s (relay) | Datagrams lost/relayed | Notes |"
+    @echo "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
+    @grep -o 'LOSS|.*' target/loss.log | sed 's/^LOSS|/|/'
+
 # The test machine for tests that need SYSTEM (plan 6): key login as Administrator over Windows'
 # OpenSSH; its remote shell is cmd.
 nuck10 := "Administrator@nuck10"

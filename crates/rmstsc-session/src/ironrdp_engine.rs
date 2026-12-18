@@ -581,6 +581,17 @@ impl IronRdpEngine {
         self
     }
 
+    /// Whether the client offers frames on streams of their own when it has a graphics sink (on by
+    /// default). Off, the picture stays in RDP's graphics channel inside the session stream: the
+    /// plan's first stage, kept for comparing the two.
+    #[must_use]
+    pub fn with_own_frames(self, on: bool) -> Self {
+        if let Some(own) = &self.own {
+            own.media().set_offer_frames(on);
+        }
+        self
+    }
+
     /// Tests only: answers the server's hello this much later.
     #[doc(hidden)]
     #[must_use]

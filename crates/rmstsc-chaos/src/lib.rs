@@ -2,7 +2,8 @@
 //!
 //! `ChaosProxy` listens on a loopback port and forwards every connection to an
 //! upstream address, with switches to kill, refuse, blackhole or hold traffic. It can move to another
-//! upstream for new connections, and records what each client sent.
+//! upstream for new connections, records what each client sent, and can hold every byte for a
+//! fixed delay each way (no loss: TCP cannot lose bytes, and the proxy sees none).
 //!
 //! `UdpChaos` (module `udp`) does the same for datagrams: a relay between one client and one
 //! upstream address with loss, bursts, delay, a rate limit, silence and a change of address.
@@ -14,6 +15,7 @@ pub use udp::{Dropped, Flow, UdpChaos, UdpCounters};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -34,6 +36,8 @@ struct Shared {
     upstream: Mutex<SocketAddr>,
     /// What each forwarded client sent, in the order the connections were accepted.
     recorded: Mutex<Vec<Recording>>,
+    /// The delay to the upstream and to the client, for connections accepted from now on.
+    delay: Mutex<(Duration, Duration)>,
 }
 
 /// The bytes one client sent, up to `RECORD_LIMIT`.
@@ -43,7 +47,7 @@ type Recording = Arc<Mutex<Vec<u8>>>;
 const RECORD_LIMIT: usize = 1 << 20;
 
 /// Idle time before the proxy probes its upstream connection, and the time between probes.
-const UPSTREAM_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(1);
+const UPSTREAM_KEEPALIVE: Duration = Duration::from_secs(1);
 
 /// A TCP proxy that forwards to an upstream address and can inject faults.
 #[derive(Debug)]
@@ -68,6 +72,7 @@ impl ChaosProxy {
             shutdown,
             upstream: Mutex::new(upstream),
             recorded: Mutex::new(Vec::new()),
+            delay: Mutex::new((Duration::ZERO, Duration::ZERO)),
         });
         tokio::spawn(accept_loop(listener, Arc::clone(&shared)));
         Ok(Self { addr, shared })
@@ -122,6 +127,12 @@ impl ChaosProxy {
     pub fn client_bytes(&self) -> Vec<Vec<u8>> {
         lock(&self.shared.recorded).iter().map(|r| lock(r).clone()).collect()
     }
+
+    /// Holds what goes from the client to the upstream for `to_upstream`, and back for
+    /// `to_client`, in connections accepted from now on. Order is kept.
+    pub fn set_delay(&self, to_upstream: Duration, to_client: Duration) {
+        *lock(&self.shared.delay) = (to_upstream, to_client);
+    }
 }
 
 impl Drop for ChaosProxy {
@@ -151,6 +162,7 @@ async fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
         }
         let token = lock(&shared.generation).clone();
         let upstream = *lock(&shared.upstream);
+        let delay = *lock(&shared.delay);
         let recording = Recording::default();
         lock(&shared.recorded).push(Arc::clone(&recording));
         tokio::spawn(handle_connection(
@@ -159,6 +171,7 @@ async fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
             Arc::clone(&shared),
             token,
             recording,
+            delay,
         ));
     }
 }
@@ -169,6 +182,7 @@ async fn handle_connection(
     shared: Arc<Shared>,
     token: CancellationToken,
     recording: Recording,
+    (to_upstream, to_client): (Duration, Duration),
 ) {
     let Ok(server) = TcpStream::connect(upstream).await else {
         return;
@@ -186,8 +200,8 @@ async fn handle_connection(
         () = token.cancelled() => {}
         () = async {
             tokio::join!(
-                pump(&mut client_read, &mut server_write, &shared, &token, Some(&recording), true),
-                pump(&mut server_read, &mut client_write, &shared, &token, None, false),
+                pump(&mut client_read, &mut server_write, &shared, &token, Some(&recording), true, to_upstream),
+                pump(&mut server_read, &mut client_write, &shared, &token, None, false, to_client),
             );
         } => {}
     }
@@ -204,7 +218,8 @@ async fn handle_connection(
 /// Copies bytes from `reader` to `writer` until EOF, error or cancellation, adding what was read
 /// to `recording` if given. While the blackhole is on, bytes are read and discarded. `upstream`
 /// (client to server) bytes wait while the upstream hold is on; downstream (server to client)
-/// bytes are not read while the downstream hold is on.
+/// bytes are not read while the downstream hold is on. With a `delay`, each read is written that
+/// long after it was read, in order; reading goes on meanwhile (up to `DELAY_QUEUE` reads ahead).
 async fn pump<R, W>(
     mut reader: R,
     mut writer: W,
@@ -212,22 +227,75 @@ async fn pump<R, W>(
     token: &CancellationToken,
     recording: Option<&Recording>,
     upstream: bool,
+    delay: Duration,
 ) where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
     let mut buf = [0u8; 8192];
+    if delay.is_zero() {
+        while let Some(n) = next_chunk(&mut reader, &mut buf, shared, token, recording, upstream).await {
+            if writer.write_all(&buf[..n]).await.is_err() {
+                break;
+            }
+        }
+    } else {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<(tokio::time::Instant, Vec<u8>)>(DELAY_QUEUE);
+        let read = async {
+            while let Some(n) = next_chunk(&mut reader, &mut buf, shared, token, recording, upstream).await {
+                if tx.send((tokio::time::Instant::now() + delay, buf[..n].to_vec())).await.is_err() {
+                    break;
+                }
+            }
+            drop(tx);
+        };
+        let write = async {
+            while let Some((due, data)) = rx.recv().await {
+                tokio::select! {
+                    () = token.cancelled() => return,
+                    () = tokio::time::sleep_until(due) => {}
+                }
+                if writer.write_all(&data).await.is_err() {
+                    return;
+                }
+            }
+        };
+        tokio::join!(read, write);
+    }
+    // Propagate EOF to the peer so the opposite direction can finish; a kill (cancellation) ends
+    // with a reset instead, so no FIN may go first.
+    if !token.is_cancelled() {
+        let _ = writer.shutdown().await;
+    }
+}
+
+/// Reads with a delay may run this many reads (of up to 8 KiB) ahead of the writes.
+const DELAY_QUEUE: usize = 4096;
+
+/// The next bytes to forward, read into `buf`: their length, or `None` at EOF, an error or
+/// cancellation. Applies the holds, the blackhole and the recording.
+async fn next_chunk<R>(
+    reader: &mut R,
+    buf: &mut [u8; 8192],
+    shared: &Shared,
+    token: &CancellationToken,
+    recording: Option<&Recording>,
+    upstream: bool,
+) -> Option<usize>
+where
+    R: AsyncRead + Unpin,
+{
     loop {
         while !upstream && shared.hold_downstream.load(Ordering::SeqCst) {
             tokio::select! {
-                () = token.cancelled() => return,
-                () = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
+                () = token.cancelled() => return None,
+                () = tokio::time::sleep(Duration::from_millis(5)) => {}
             }
         }
         let n = tokio::select! {
-            () = token.cancelled() => return,
-            read = reader.read(&mut buf) => match read {
-                Ok(0) | Err(_) => break,
+            () = token.cancelled() => return None,
+            read = reader.read(buf) => match read {
+                Ok(0) | Err(_) => return None,
                 Ok(n) => n,
             },
         };
@@ -242,14 +310,10 @@ async fn pump<R, W>(
         // A read that was already waiting when the hold began waits here with what it got.
         while shared.hold_upstream.load(Ordering::SeqCst) && upstream || shared.hold_downstream.load(Ordering::SeqCst) && !upstream {
             tokio::select! {
-                () = token.cancelled() => return,
-                () = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
+                () = token.cancelled() => return None,
+                () = tokio::time::sleep(Duration::from_millis(5)) => {}
             }
         }
-        if writer.write_all(&buf[..n]).await.is_err() {
-            break;
-        }
+        return Some(n);
     }
-    // Propagate EOF to the peer so the opposite direction can finish.
-    let _ = writer.shutdown().await;
 }

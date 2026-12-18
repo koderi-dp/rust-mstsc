@@ -59,6 +59,9 @@ pub(crate) struct StreamInput {
 /// What the protocol beside RDP shares with the engine.
 pub(crate) struct Media {
     offer_input: AtomicBool,
+    /// Offer frames on streams when there is a sink for them (on by default; off, the picture
+    /// stays in RDP's graphics channel inside the session stream, as in the plan's first stage).
+    offer_frames: AtomicBool,
     reply_delay: Mutex<Duration>,
     /// Counts the engine's logons (each connection's first, a cookie resume).
     logons: watch::Sender<u64>,
@@ -73,6 +76,7 @@ impl Default for Media {
     fn default() -> Self {
         Self {
             offer_input: AtomicBool::new(true),
+            offer_frames: AtomicBool::new(true),
             reply_delay: Mutex::new(Duration::ZERO),
             logons: watch::Sender::new(0),
             input: Mutex::new(None),
@@ -86,6 +90,21 @@ impl Default for Media {
 impl Media {
     pub(crate) fn set_offer_input(&self, on: bool) {
         self.offer_input.store(on, Ordering::SeqCst);
+    }
+
+    pub(crate) fn set_offer_frames(&self, on: bool) {
+        self.offer_frames.store(on, Ordering::SeqCst);
+    }
+
+    /// What this client offers in its hello, and the frame set-up when frames are offered.
+    fn offer(&self) -> (Features, Codecs, Option<FrameSetup>) {
+        let setup = lock(&self.frames).clone().filter(|_| self.offer_frames.load(Ordering::SeqCst));
+        let mut features = if self.offer_input.load(Ordering::SeqCst) { Features::OWN_INPUT } else { Features::empty() };
+        if setup.is_some() {
+            features = features.with(Features::OWN_FRAMES);
+        }
+        let codecs = if setup.is_some() { Codecs::AVC420 } else { Codecs::empty() };
+        (features, codecs, setup)
     }
 
     /// The client can show frames from streams: it offers them.
@@ -207,12 +226,7 @@ async fn exchange(media: &Media, connection: &Connection, sinks_made: u64) -> Re
     if !delay.is_zero() {
         tokio::time::sleep(delay).await;
     }
-    let setup = lock(&media.frames).clone();
-    let mut features = if media.offer_input.load(Ordering::SeqCst) { Features::OWN_INPUT } else { Features::empty() };
-    if setup.is_some() {
-        features = features.with(Features::OWN_FRAMES);
-    }
-    let codecs = if setup.is_some() { Codecs::AVC420 } else { Codecs::empty() };
+    let (features, codecs, setup) = media.offer();
     let ours = Hello::ours(features, codecs);
     let mut send = connection.open_uni().await.map_err(|_| Stop::Gone)?;
     drop(send.set_priority(HELLO_PRIORITY));
@@ -502,6 +516,26 @@ mod tests {
         switch.logged_on();
         assert_eq!(switch.route(Some(other)).unwrap().connection, 2, "a new logon holds nothing");
         assert!(switch.route(None).is_none(), "the stream went");
+    }
+
+    fn frame_setup() -> FrameSetup {
+        FrameSetup { decoders: ironrdp_client::h264::H264DecoderFactory::new(|| None), sinks: frames::SinkSlot::default() }
+    }
+
+    #[test]
+    fn frames_are_offered_with_a_sink_unless_turned_off() {
+        let media = Media::default();
+        let (features, codecs, setup) = media.offer();
+        assert!(!features.contains(Features::OWN_FRAMES) && codecs == Codecs::empty() && setup.is_none(), "no sink, no frames");
+        media.set_frames(frame_setup());
+        let (features, codecs, setup) = media.offer();
+        assert!(features.contains(Features::OWN_FRAMES) && codecs.contains(Codecs::AVC420) && setup.is_some());
+        assert!(features.contains(Features::OWN_INPUT));
+        media.set_offer_frames(false);
+        let (features, codecs, setup) = media.offer();
+        assert!(!features.contains(Features::OWN_FRAMES), "turned off: not offered");
+        assert!(codecs == Codecs::empty() && setup.is_none(), "and no reader is set up");
+        assert!(features.contains(Features::OWN_INPUT), "input is a choice of its own");
     }
 
     #[test]

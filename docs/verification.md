@@ -1057,6 +1057,170 @@ frames went right after the restart.
 Not checked: OpenH264 under a limit (its quantiser does not follow the offset); loss as a signal;
 `nuck10` by hand; Linux and Windows x64 (CI).
 
+## Plan 7, task 12: measured under loss (2026-12-18)
+
+Snapdragon laptop (Windows 11 ARM64), toolchain 1.100.1, **release build** (`cargo test --release`;
+it built without trouble this time, `aws-lc-sys` included), loopback through the relays of
+`rmstsc-chaos`; the Qualcomm GPU encoder (memory pictures), CPU decode, a sink that reads the
+picture's number from the bottom strip. `just loss` ran the 12 ignored tests of `e2e_loss.rs` once,
+30 s measured per run after a 3 s warm-up, 60 runs in about 45 minutes; the loss seeded the same
+(`0x1055`) in every run. The screens make 60 pictures a second at 800 x 600: `text` is console
+text scrolled one 16-pixel line every picture, `pattern` a whole screen of moving grain (the rate
+tests' screen). A key press goes every 200 ms.
+
+The three ways to carry the session:
+
+- `frames`: the own transport, frame streams and the input stream (tasks 8 to 11).
+- `quic-rdp`: the own transport's first stage: RDP inside the QUIC stream, the picture in RDP's
+  graphics channel and input in RDP (the client offers neither frames nor input; new
+  `IronRdpEngine::with_own_frames(false)`).
+- `tcp+udp`: RDP over TCP with RDP's UDP side channel (MS-RDPEUDP in our IronRDP fork), which
+  carries the graphics. The round trip is split over the TCP proxy (new: a fixed delay each way)
+  and the UDP relay. **The loss applies to the UDP side channel only**: the TCP proxy cannot lose
+  packets (it sees a byte stream, and a packet-level tool is out of scope), so input, the frame
+  acknowledgements and the rest of RDP on TCP see the delay but no loss.
+
+What the columns mean (milliseconds unless named):
+
+- Frames/s: frames shown with a readable number, per second.
+- Age: shown time minus capture time of the picture shown. On this laptop about 15 to 18 ms of it
+  is the test's own path at 5 ms round trip without loss.
+- Added: a frame's age minus the median age of the same transport, round trip and screen without
+  loss (so the loss-0 row has 0 at its median, and a run with a smaller picture can go negative).
+- Wait behind: how long a frame waited behind the one before it: the frame before it was shown only
+  after this one would have been shown at the usual age (its capture time plus the loss-0 median).
+  Measured at the sink, the same way for every transport, because neither QUIC's nor TCP's queues
+  are visible to the test. The plan's "an older frame waited behind a newer one" is read as this
+  wait of one frame behind another.
+- Key: from the client's key press to the server's input sink.
+- Picture kbit/s: the H.264 the server handed over; Down kbit/s: what the UDP relay carried to the
+  client (for `tcp+udp` the UDP side channel only). Datagrams: lost by the relay / relayed, both ways.
+- Notes: the encoder, the largest motion quantiser offset in the run, key frames, restart frames
+  and stale give-ups (frame streams), frames with an unreadable number or out of order, keys that
+  never arrived, and "2 sessions" where the session ended and resumed (its figures mix both).
+
+| Transport | RTT ms | Screen | Loss | Frames/s | Age p50 | Age p95 | Added p50 | Added p95 | Wait behind p95 | Wait behind max | Key p50 | Key p95 | Picture kbit/s | Down kbit/s (relay) | Datagrams lost/relayed | Notes |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| frames | 50 | pattern | 0% | 45.4 | 53.4 | 77.8 | 0.0 | 24.4 | 0.0 | 66.6 | 29.4 | 39.4 | 24002 | 24579 | 0/75257 | gpu, offset up to 0, 0 key, 0 restart, 0 stale |
+| frames | 50 | pattern | 0.5% | 44.8 | 36.0 | 100.5 | -17.3 | 47.1 | 24.4 | 167.2 | 31.1 | 38.8 | 1873 | 1960 | 52/9159 | gpu, offset up to 12, 0 key, 0 restart, 0 stale |
+| frames | 50 | pattern | 1% | 45.2 | 36.0 | 100.0 | -17.4 | 46.6 | 21.1 | 85.1 | 31.2 | 40.4 | 1561 | 1674 | 87/8326 | gpu, offset up to 12, 0 key, 0 restart, 0 stale |
+| frames | 50 | pattern | 3% | 41.1 | 35.7 | 110.9 | -17.7 | 57.6 | 40.2 | 239.2 | 32.4 | 62.9 | 632 | 700 | 142/5158 | gpu, offset up to 12, 0 key, 0 restart, 0 stale |
+| frames | 50 | pattern | 100 ms/5 s | 25.4 | 103.3 | 179.7 | 49.9 | 126.3 | 86.8 | 467.1 | 31.7 | 41.6 | 12314 | 12645 | 653/39100 | gpu, offset up to 4, 0 key, 0 restart, 0 stale |
+| frames | 50 | text | 0% | 57.6 | 34.9 | 42.4 | 0.0 | 7.5 | 0.0 | 8.0 | 29.8 | 35.0 | 2142 | 2225 | 0/11498 | gpu, offset up to 0, 0 key, 0 restart, 0 stale |
+| frames | 50 | text | 0.5% | 11.9 | 95.4 | 175.6 | 60.5 | 140.7 | 60.7 | 102.5 | 33.0 | 42.0 | 2271 | 2326 | 52/8479 | gpu, offset up to 12, 0 key, 0 restart, 0 stale |
+| frames | 50 | text | 1% | 9.0 | 105.6 | 215.0 | 70.7 | 180.1 | 61.7 | 92.1 | 32.6 | 40.2 | 1822 | 1868 | 78/7329 | gpu, offset up to 12, 0 key, 0 restart, 0 stale |
+| frames | 50 | text | 3% | 4.0 | 257.2 | 446.1 | 222.4 | 411.2 | 82.8 | 132.1 | 33.0 | 43.2 | 1274 | 1304 | 150/5366 | gpu, offset up to 12, 0 key, 0 restart, 0 stale |
+| frames | 50 | text | 100 ms/5 s | 33.6 | 49.9 | 123.9 | 15.1 | 89.0 | 75.1 | 307.8 | 31.8 | 41.9 | 4271 | 4382 | 94/14958 | gpu, offset up to 2, 0 key, 0 restart, 0 stale |
+| frames | 5 | pattern | 0% | 59.5 | 23.7 | 39.4 | 0.0 | 15.7 | 0.0 | 38.1 | 5.7 | 14.6 | 27620 | 28304 | 0/86571 | gpu, offset up to 2, 0 key, 0 restart, 0 stale |
+| frames | 5 | pattern | 0.5% | 59.3 | 18.2 | 26.6 | -5.5 | 2.9 | 0.0 | 28.6 | 8.5 | 17.3 | 2021 | 2115 | 60/10577 | gpu, offset up to 12, 0 key, 0 restart, 0 stale |
+| frames | 5 | pattern | 1% | 57.5 | 16.8 | 30.4 | -6.9 | 6.7 | 0.0 | 38.0 | 7.4 | 11.0 | 1459 | 1527 | 92/8693 | gpu, offset up to 12, 0 key, 0 restart, 0 stale |
+| frames | 5 | pattern | 3% | 57.0 | 17.2 | 39.8 | -6.5 | 16.1 | 0.0 | 120.5 | 7.0 | 13.2 | 713 | 766 | 179/6259 | gpu, offset up to 12, 0 key, 0 restart, 0 stale |
+| frames | 5 | pattern | 100 ms/5 s | 57.0 | 17.9 | 30.0 | -5.9 | 6.3 | 0.0 | 326.0 | 5.8 | 14.7 | 25716 | 26344 | 916/80744 | gpu, offset up to 4, 0 key, 0 restart, 0 stale |
+| frames | 5 | text | 0% | 59.6 | 15.0 | 16.5 | 0.0 | 1.5 | 0.0 | 0.0 | 7.2 | 9.9 | 2149 | 2234 | 0/11758 | gpu, offset up to 0, 0 key, 0 restart, 0 stale |
+| frames | 5 | text | 0.5% | 59.4 | 17.0 | 25.3 | 2.0 | 10.4 | 0.0 | 40.2 | 7.8 | 16.4 | 1759 | 1834 | 59/10327 | gpu, offset up to 12, 0 key, 0 restart, 0 stale |
+| frames | 5 | text | 1% | 58.8 | 17.9 | 35.7 | 3.0 | 20.7 | 0.0 | 44.6 | 8.2 | 17.0 | 1532 | 1604 | 104/9644 | gpu, offset up to 12, 0 key, 0 restart, 0 stale |
+| frames | 5 | text | 3% | 41.5 | 18.2 | 76.0 | 3.3 | 61.1 | 9.0 | 58.5 | 8.1 | 16.5 | 1823 | 1890 | 281/9714 | gpu, offset up to 12, 0 key, 0 restart, 0 stale |
+| frames | 5 | text | 100 ms/5 s | 55.7 | 15.4 | 23.3 | 0.4 | 8.4 | 0.0 | 227.5 | 7.5 | 16.5 | 2523 | 2613 | 107/12587 | gpu, offset up to 2, 0 key, 0 restart, 0 stale |
+| quic-rdp | 50 | pattern | 0% | 40.9 | 37.0 | 45.5 | 0.0 | 8.5 | 0.0 | 7.6 | 32.1 | 41.1 | 152 | 226 | 0/3418 | gpu, offset up to 12, 0 key |
+| quic-rdp | 50 | pattern | 0.5% | 39.9 | 36.0 | 43.8 | -1.0 | 6.8 | 0.0 | 71.6 | 32.4 | 41.1 | 146 | 219 | 15/3404 | gpu, offset up to 12, 0 key |
+| quic-rdp | 50 | pattern | 1% | 38.0 | 38.1 | 50.6 | 1.1 | 13.6 | 0.0 | 115.0 | 32.3 | 42.0 | 143 | 212 | 29/3271 | gpu, offset up to 12, 0 key |
+| quic-rdp | 50 | pattern | 3% | 13.2 | 40.6 | 127.6 | 3.6 | 90.6 | 65.8 | 3188.3 | 33.6 | 50.6 | 970 | 857 | 113/4066 | gpu, offset up to 12, 0 key |
+| quic-rdp | 50 | pattern | 100 ms/5 s | 38.9 | 38.4 | 49.1 | 1.4 | 12.1 | 0.0 | 265.5 | 32.8 | 43.6 | 144 | 215 | 37/3283 | gpu, offset up to 12, 0 key |
+| quic-rdp | 50 | text | 0% | 42.0 | 36.2 | 45.2 | 0.0 | 9.0 | 0.0 | 8.1 | 30.7 | 40.3 | 1048 | 1157 | 0/7033 | gpu, offset up to 12, 0 key |
+| quic-rdp | 50 | text | 0.5% | 28.9 | 38.9 | 182.2 | 2.6 | 145.9 | 118.8 | 266.7 | 32.2 | 41.5 | 1623 | 1729 | 46/8314 | gpu, offset up to 12, 0 key |
+| quic-rdp | 50 | text | 1% | 14.2 | 42.4 | 1467.8 | 6.2 | 1431.5 | 757.2 | 1779.6 | 33.4 | 42.4 | 1813 | 1813 | 73/6966 | gpu, offset up to 12, 0 key |
+| quic-rdp | 50 | text | 3% | 4.3 | 170.9 | 2929.2 | 134.7 | 2892.9 | 1965.8 | 2571.8 | 33.3 | 44.4 | 1339 | 1321 | 146/5301 | gpu, offset up to 12, 0 key |
+| quic-rdp | 50 | text | 100 ms/5 s | 39.1 | 36.5 | 48.7 | 0.2 | 12.5 | 0.2 | 305.5 | 31.7 | 42.4 | 1159 | 1270 | 63/7290 | gpu, offset up to 12, 0 key |
+| quic-rdp | 5 | pattern | 0% | 59.7 | 17.1 | 23.4 | 0.0 | 6.3 | 0.0 | 0.0 | 8.6 | 16.1 | 854 | 991 | 0/6530 | gpu, offset up to 12, 0 key |
+| quic-rdp | 5 | pattern | 0.5% | 59.4 | 17.2 | 25.0 | 0.2 | 7.9 | 0.0 | 41.7 | 9.1 | 16.5 | 601 | 720 | 32/5604 | gpu, offset up to 12, 0 key |
+| quic-rdp | 5 | pattern | 1% | 59.0 | 16.8 | 25.1 | -0.3 | 8.0 | 0.0 | 41.4 | 8.4 | 16.7 | 436 | 558 | 50/5162 | gpu, offset up to 12, 0 key |
+| quic-rdp | 5 | pattern | 3% | 57.9 | 16.9 | 35.6 | -0.2 | 18.6 | 0.0 | 64.8 | 8.4 | 19.0 | 271 | 380 | 123/4641 | gpu, offset up to 12, 0 key |
+| quic-rdp | 5 | pattern | 100 ms/5 s | 57.7 | 16.4 | 25.8 | -0.7 | 8.8 | 0.0 | 215.2 | 6.9 | 16.7 | 7988 | 8417 | 307/28009 | gpu, offset up to 12, 0 key |
+| quic-rdp | 5 | text | 0% | 59.7 | 17.9 | 24.0 | 0.0 | 6.1 | 0.0 | 0.0 | 8.9 | 16.9 | 1288 | 1432 | 0/9004 | gpu, offset up to 12, 0 key |
+| quic-rdp | 5 | text | 0.5% | 59.6 | 16.7 | 25.4 | -1.3 | 7.5 | 0.0 | 41.7 | 7.5 | 16.6 | 1308 | 1454 | 50/9078 | gpu, offset up to 12, 0 key |
+| quic-rdp | 5 | text | 1% | 59.4 | 17.4 | 26.3 | -0.5 | 8.3 | 0.0 | 40.1 | 8.5 | 17.3 | 1330 | 1476 | 99/9202 | gpu, offset up to 12, 0 key |
+| quic-rdp | 5 | text | 3% | 54.1 | 24.5 | 54.6 | 6.6 | 36.7 | 17.6 | 96.5 | 7.7 | 22.6 | 1472 | 1615 | 273/9363 | openh264, offset up to 12, 0 key |
+| quic-rdp | 5 | text | 100 ms/5 s | 58.0 | 16.9 | 22.9 | -1.0 | 5.0 | 0.0 | 227.0 | 6.7 | 17.4 | 1387 | 1533 | 67/9223 | gpu, offset up to 12, 0 key |
+| tcp+udp | 50 | pattern | 0% | 3.6 | 814.9 | 851.6 | 0.0 | 36.7 | 0.0 | 0.0 | 33.5 | 92.2 | 6173 | 6435 | 0/59172 | gpu, offset up to 12, 0 key |
+| tcp+udp | 50 | pattern | 0.5% | 0.1 | 900.0 | 973.8 | 85.1 | 159.0 | 0.0 | 0.0 | 33.4 | 60.0 | 173 | 142 | 6/1301 | gpu, offset up to 12, 0 key, 136 keys missing |
+| tcp+udp | 50 | pattern | 1% | 0.1 | 811.2 | 838.7 | -3.7 | 23.8 | 0.0 | 0.0 | 33.5 | 1732.1 | 348 | 260 | 21/2379 | gpu, offset up to 12, 1 key, 1 out of order, 63 keys missing, 2 sessions |
+| tcp+udp | 50 | pattern | 3% | 0.1 | 896.4 | 969.6 | 81.5 | 154.7 | 0.0 | 0.0 | 37.2 | 39.4 | 173 | 199 | 46/1767 | gpu, offset up to 12, 0 key, 136 keys missing |
+| tcp+udp | 50 | pattern | 100 ms/5 s | 0.2 | 804.4 | 8910.8 | -10.5 | 8095.9 | 7795.3 | 7795.3 | 31.4 | 41.7 | 347 | 324 | 64/2981 | gpu, offset up to 12, 0 key, 94 keys missing |
+| tcp+udp | 50 | text | 0% | 42.0 | 36.0 | 44.7 | 0.0 | 8.7 | 0.0 | 10.2 | 31.6 | 40.8 | 1049 | 1163 | 0/18465 | gpu, offset up to 12, 0 key |
+| tcp+udp | 50 | text | 0.5% | 1.5 | 38.7 | 6997.5 | 2.8 | 6961.5 | 2604.5 | 10722.1 | 33.1 | 41.4 | 302 | 298 | 15/3022 | gpu, offset up to 12, 0 key |
+| tcp+udp | 50 | text | 1% | 1.7 | 38.2 | 690.8 | 2.2 | 654.8 | 555.3 | 598.0 | 38.5 | 1551.5 | 377 | 278 | 25/2833 | gpu, offset up to 12, 1 key, 1 out of order, 7 keys missing, 2 sessions |
+| tcp+udp | 50 | text | 3% | 0.7 | 101.6 | 858.1 | 65.6 | 822.1 | 67.4 | 807.7 | 37.8 | 1791.9 | 206 | 147 | 34/1354 | gpu, offset up to 12, 1 key, 8 keys missing, 2 sessions |
+| tcp+udp | 50 | text | 100 ms/5 s | 3.3 | 38.5 | 928.0 | 2.6 | 892.0 | 259.8 | 892.0 | 34.6 | 1759.1 | 414 | 396 | 47/4178 | gpu, offset up to 12, 1 key, 1 out of order, 8 keys missing, 2 sessions |
+| tcp+udp | 5 | pattern | 0% | 59.4 | 18.4 | 24.3 | 0.0 | 5.9 | 0.0 | 34.2 | 7.1 | 14.0 | 12692 | 13334 | 0/132055 | gpu, offset up to 12, 0 key |
+| tcp+udp | 5 | pattern | 0.5% | 4.4 | 58.9 | 285.7 | 40.4 | 267.3 | 147.3 | 8123.4 | 9.2 | 17.6 | 266 | 293 | 14/2808 | gpu, offset up to 12, 0 key, 77 keys missing |
+| tcp+udp | 5 | pattern | 1% | 5.8 | 17.2 | 33.7 | -1.2 | 15.3 | 0.0 | 15.2 | 6.8 | 16.5 | 205 | 135 | 21/2247 | gpu, offset up to 12, 0 key, 124 keys missing |
+| tcp+udp | 5 | pattern | 3% | 0.2 | 21.6 | 35.3 | 3.2 | 16.9 | 0.0 | 0.0 | 9.8 | 17.5 | 369 | 120 | 28/1065 | gpu, offset up to 10, 1 key, 66 keys missing, 2 sessions |
+| tcp+udp | 5 | pattern | 100 ms/5 s | 23.6 | 16.6 | 23.0 | -1.8 | 4.5 | 0.0 | 348.9 | 9.9 | 1268.4 | 1523 | 1640 | 158/19039 | gpu, offset up to 12, 1 key, 1 out of order, 6 keys missing, 2 sessions |
+| tcp+udp | 5 | text | 0% | 59.6 | 17.9 | 24.1 | 0.0 | 6.2 | 0.0 | 0.0 | 6.1 | 13.9 | 1705 | 1878 | 0/28273 | gpu, offset up to 12, 0 key |
+| tcp+udp | 5 | text | 0.5% | 1.1 | 18.0 | 14348.4 | 0.1 | 14330.5 | 12386.9 | 14219.0 | 9.3 | 17.2 | 233 | 278 | 10/1921 | gpu, offset up to 12, 0 key |
+| tcp+udp | 5 | text | 1% | 2.0 | 19.4 | 391.7 | 1.5 | 373.8 | 174.7 | 555.6 | 9.7 | 1276.6 | 313 | 286 | 24/2646 | gpu, offset up to 10, 1 key, 1 out of order, 6 keys missing, 2 sessions |
+| tcp+udp | 5 | text | 3% | 0.8 | 18.6 | 56.8 | 0.7 | 38.9 | 15.0 | 22.0 | 16.8 | 1324.9 | 71 | 86 | 22/877 | gpu, offset up to 6, 1 key, 6 keys missing, 2 sessions |
+| tcp+udp | 5 | text | 100 ms/5 s | 17.5 | 17.8 | 25.9 | -0.0 | 8.1 | 0.0 | 365.9 | 16.3 | 1299.6 | 794 | 838 | 66/10850 | gpu, offset up to 8, 1 key, 1 out of order, 6 keys missing, 2 sessions |
+
+**Against the targets** (plan 7, "Measurable targets"):
+
+- **1 % loss at 5 ms, scrolling text** (57 frames a second or more; 95 % of frames within one frame
+  interval plus two round trips, 26.7 ms): on frame streams 58.8 frames a second: holds. Ages: the
+  95th percentile is 35.7 ms, over 26.7 ms if read as the whole age; the added delay's 95th
+  percentile is 20.7 ms, within 26.7 ms. The whole age includes the test's capture, encode and
+  decode path (16.5 ms at the 95th percentile without loss), which the target does not count, so
+  the target holds read as added delay, and does not as whole age. The moving pattern at 1 %:
+  57.5 frames a second, added 6.7 ms. At 3 % the text falls to 41.5 frames a second.
+- **1 % loss at 50 ms** (under 50 frames a second, or a 95th percentile of added delay over 50 ms,
+  calls for task 15): on frame streams the text shows 9.0 frames a second with 180 ms added at the
+  95th percentile (0.5 %: 11.9 and 141 ms), the pattern 45.2 frames a second with 46.6 ms. **Both
+  miss: by the plan's rule task 15 is called for.** Without loss at 50 ms the text shows 57.6 and
+  the pattern only 45.4 frames a second.
+
+What else the numbers say:
+
+- At 50 ms a frame stream that loses a packet holds the frames behind it (wait behind up to 60 to
+  80 ms at the 95th percentile) and the carrier's rule of at most 4 frames awaiting the client's
+  report then lets few new frames out: the text's 57.6 frames a second without loss is about 4
+  frames per round trip plus decode, and every retransmission stalls that window. Whether
+  datagrams with repair data (task 15) or a larger window of frames is the better answer is not
+  something this measurement decides.
+- Loss lowers the picture's quality on frame streams: with 0.5 % loss and more the motion quantiser
+  offset goes to 12 (the carrier sees refusals for lack of window as cubic shrinks the window) and
+  the pattern's picture falls from 24 to 28 Mbit/s to 0.6 to 2 Mbit/s. The fewer bytes are why its
+  ages at 5 ms are lower with loss than without.
+- `quic-rdp` (stage 1) at 5 ms is as good as frame streams or better (text at 1 %: 59.4 frames a
+  second, 8.3 ms added), with the offset at 12 from the start (RDP's own rate rule over the QUIC
+  stream). At 50 ms it shows 41 to 42 frames a second without loss (RDP's frame acknowledgements)
+  and the text collapses with loss (1 %: 14.2 frames a second, 1.4 s added): one ordered stream.
+- `tcp+udp` copes with no loss at all: from 0.5 % at either round trip it falls to 0.1 to 6 frames
+  a second with seconds of delay, sessions end and resume ("2 sessions"), and keys go missing.
+  Even without loss the pattern at 50 ms ran at 3.6 frames a second, 815 ms old. This is our fork's
+  MS-RDPEUDP against our server, not Windows' own; it is no reference for what mstsc does.
+- Key presses: on frame streams the key's median is the one-way delay plus 3 to 8 ms (5 ms:
+  5.7 to 8.5 ms, 50 ms: 29.4 to 33.0 ms) and its 95th percentile stays within 17.3 ms (5 ms) and
+  43.2 ms (50 ms) at every loss but 3 % on the pattern at 50 ms (62.9 ms); the input stream is
+  not held up by the picture.
+- One run (`quic-rdp`, 5 ms, text, 3 %) was encoded by OpenH264: the GPU encoder did not open for
+  that session; not looked into.
+
+| Check | Result |
+|---|---|
+| `just check` (x64 and ARM64, clippy `-D warnings`) | pass |
+| `cargo test -p rmstsc-chaos` | 12 proxy tests (2 new), 14 UDP: pass |
+| `cargo test -p rmstsc-session --lib` | 134 (1 new): pass |
+| `cargo test -p rmstsc-server --lib --bins` | 234 passed, 6 ignored: pass |
+| `cargo test -p rmstsc-server --test e2e_loss` (not ignored) | the 2 helper tests: pass; the 12 series ignored |
+| `just loss` (release) | 12 series, 60 rows, above |
+| `just e2e`, once | `e2e_input` 1, `e2e_reconnect` 27, `own_transport` 2, `e2e_frames` 12, `e2e_own_transport` 11, `e2e_pause` 11, `e2e_quic` 12, `e2e_server` 51 (1 ignored), `e2e_wire_input` 6: all passed |
+| Found on the way | the first version of the proxy's delay sent a clean FIN before the reset of a kill: `kill_connections_resets_instead_of_closing_cleanly` failed in about half its runs and three `sessions` unit tests of the server (which kill through the proxy) with it; fixed before the measurement's TCP rows were used and before `just e2e`, then 8 runs of the proxy tests and 2 of the sessions tests passed |
+| New tests seen to fail first | `a_delay_each_way_holds_every_byte_that_long_in_order` (against a `set_delay` that did nothing: 0.56 ms round trip), `frames_are_offered_with_a_sink_unless_turned_off` (against a switch that was not looked at), `percentile_is_the_nearest_rank` and `a_late_frame_holds_back_the_ones_after_it` (against stubs) |
+| New test that passed before as well | `the_delay_applies_to_connections_accepted_after_it_is_set` (a guard) |
+
+Not measured: loss on TCP (no packet-level tool); RDP's UDP side channel of Windows' own host;
+the 2560 x 1600 desktop of the targets table (the test screens are 800 x 600); a real link; the
+debug build (task 10's 85 ms are not in these figures); Linux and Windows x64.
+
 ## Hardware inventory
 
 For plans 2, 3, 5 and 8. Reported only; no code uses it yet.

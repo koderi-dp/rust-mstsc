@@ -592,8 +592,8 @@ From `docs/verification.md`, with what this plan must reach. "Now" is the measur
 | Round trip shown | UDP: 5.8 to 8.5 ms, lowest 2 to 3 ms | Smoothed 5 ms or less, lowest 3 ms or less |
 | Time to connect | Not measured against our server (77 to 129 ms against Windows' own host) | Measured over TCP and inside QUIC on the same day against plan 5's server: QUIC no more than TCP plus 10 ms; with UDP blocked, TCP's time plus the 400 ms wait, once per network |
 | A key press while a 20 MB paste runs, link limited to 5 Mbit/s with 10 ms delay each way and a 50 ms queue (chaos) | Not measured | Reaches the server's input sink within 100 ms (the delay, the queue and 30 ms) |
-| 1 % loss at 5 ms round trip (chaos), scrolling text | Not measured | 57 frames per second or more; 95 % of frames shown within one frame interval plus two round trips of capture |
-| 1 % loss at 50 ms round trip (chaos) | Not measured | Recorded. Under 50 frames per second, or the 95th percentile of added delay over 50 ms, starts the conditional task |
+| 1 % loss at 5 ms round trip (chaos), scrolling text | Frame streams (task 12, release build, 800 x 600): 58.8 frames per second; 95th percentile of age 35.7 ms, of added delay 20.7 ms | 57 frames per second or more; 95 % of frames shown within one frame interval plus two round trips of capture |
+| 1 % loss at 50 ms round trip (chaos) | Frame streams (task 12): scrolling text 9.0 frames per second, 180 ms added at the 95th percentile; moving pattern 45.2 frames per second, 46.6 ms | Recorded. Under 50 frames per second, or the 95th percentile of added delay over 50 ms, starts the conditional task |
 
 ## Stage 0: gates
 
@@ -1284,12 +1284,12 @@ as a signal (reported and logged, not used), OpenH264 under a limit.
 **Crates:** `rmstsc-server` (`tests/e2e_loss.rs`, new, ignored by default: it is a
 measurement); `justfile` (`just loss`); `docs/verification.md`.
 
-- [ ] A measurement run through the chaos relay: round trip 5 ms and 50 ms; loss 0, 0.5, 1 and
+- [x] A measurement run through the chaos relay: round trip 5 ms and 50 ms; loss 0, 0.5, 1 and
   3 %, and bursts of 100 ms every 5 s; scrolling text and a full screen of moving pattern;
   30 s each. Recorded per run: frames per second, the 50th and 95th percentile of frame age
   and of the delay loss added, how long an older frame waited behind a newer one, key
   presses' delay, bytes sent.
-- [ ] The same runs over RDP in the QUIC stream (stage 1) and over TCP with RDP's UDP channel,
+- [x] The same runs over RDP in the QUIC stream (stage 1) and over TCP with RDP's UDP channel,
   for comparison.
 - [ ] The result against the targets table. If the 50 ms rows miss their limits, task 15 is
   proposed to the user with the numbers; if they hold, it is closed.
@@ -1297,6 +1297,45 @@ measurement); `justfile` (`just loss`); `docs/verification.md`.
   the default (decision 5) and `--own-transport` is removed.
 
 **Done:** the table is in `docs/verification.md`; the decision is written into this plan.
+
+Measured 2026-12-18 on the laptop (ARM64), release build; the decisions wait for the user. New
+`e2e_loss.rs`, 12 ignored series (`just loss`; `RMSTSC_LOSS_SECONDS` shortens a run): our client
+with a sink that reads each picture's number, against the server through the chaos relays, 60
+pictures a second at 800 x 600, scrolling console text and a whole screen of moving grain, the GPU
+encoder; round trip 5 and 50 ms; no loss, 0.5, 1 and 3 % of datagrams (seeded) and 100 ms bursts
+every 5 s; 30 s each after 3 s of warm-up; a key press every 200 ms. Three carriers: frame streams,
+stage 1 (RDP inside the QUIC stream; the client can now leave frames out of its hello,
+`IronRdpEngine::with_own_frames(false)`) and TCP with RDP's UDP side channel. The TCP proxy got a
+fixed delay each way (`ChaosProxy::set_delay`, for connections accepted afterwards) and cannot
+lose: for TCP the loss applies to the UDP side channel, which carries the graphics, and input on
+TCP sees no loss. The shared sink and clock screen moved into `tests/common` (the clock screen got
+the scrolling text and a picture interval of its own; `e2e_frames.rs` unchanged otherwise).
+"Added delay" is a frame's age minus the median age of the same configuration without loss; "wait
+behind" is how long a frame waited for the one before it to be shown, measured at the sink for
+every carrier. Results against the targets: at 5 ms with 1 % loss, scrolling text on frame streams
+shows 58.8 frames a second (target 57) and the 95th percentile of added delay is 20.7 ms, within
+one frame interval plus two round trips (26.7 ms); the whole age's 95th percentile, 35.7 ms, is
+over it (the test's own capture, encode and decode path alone is 16.5 ms at the 95th percentile
+without loss), so the 5 ms row holds only read as added delay. At 50 ms with 1 % loss, scrolling text shows 9.0 frames a second with
+180 ms added and the moving pattern 45.2 frames a second with 46.6 ms (45.4 already without loss):
+**both miss the 50 ms row, so by its rule task 15 is called for.** What the numbers suggest beyond
+the rule: at 50 ms a lost packet stalls the carrier's window of 4 frames awaiting the client's
+report, and that window, not only retransmission, limits the frame rate; a larger window might
+answer part of it without datagrams. Loss also drives the motion quantiser offset to 12 on frame
+streams (cubic's window shrinks), the pattern's picture going from 24 to 28 Mbit/s to under
+2 Mbit/s. Stage 1 is as good at 5 ms and collapses with loss at 50 ms (text at 1 %: 14 frames a
+second, 1.4 s added); TCP with our fork's RDP UDP channel fails from 0.5 % loss on (under 6 frames
+a second, sessions resumed, keys lost). Keys on the input stream: median the one-way delay plus 3
+to 8 ms, 95th percentile within 17.3 ms at 5 ms and 43.2 ms at 50 ms except 62.9 ms at 3 % on the
+pattern. Tests: the proxy's delay (1 seen failing against a stub, 1 guard), the hello's frame
+offer (seen failing), the percentile and wait-behind helpers (seen failing against stubs). Not
+measured: TCP loss, Windows' own RDP UDP, 2560 x 1600, a real link, Linux and x64. The table and
+details are in `docs/verification.md`.
+
+**Waiting for the user:** whether task 15 is built (the 50 ms rows miss; the numbers above are the
+proposal), and the default. Decision 5's condition is not met: the 5 ms row holds only read as
+added delay, and the hand checks of tasks 6 and 9 on `nuck10` are still open. So the own transport
+stays opt-in and `--own-transport` stays; the last two boxes are open.
 
 ## Stage 3: Windows sessions and the whole
 
