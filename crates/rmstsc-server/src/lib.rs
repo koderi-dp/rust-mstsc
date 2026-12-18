@@ -17,6 +17,7 @@
 pub mod address;
 pub mod attention;
 pub mod audio;
+mod carrier;
 mod auth;
 mod certificate;
 pub mod clipboard;

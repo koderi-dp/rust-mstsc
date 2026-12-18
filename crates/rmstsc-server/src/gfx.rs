@@ -32,11 +32,12 @@ use ironrdp_egfx::pdu::{
 };
 use ironrdp_egfx::server::GraphicsPipelineHandler;
 use ironrdp_server::autodetect::AutoDetectHandles;
-use ironrdp_server::{EgfxServerMessage, GfxContext, GfxServerFactory, GfxServerHandle, ServerEvent, ServerEventSender};
+use ironrdp_server::{GfxContext, GfxServerFactory, GfxServerHandle, ServerEvent, ServerEventSender};
 use rmstsc_platform::capture::{GpuFrame, Rect};
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, info, warn};
 
+use crate::carrier::{EgfxCarrier, Frame, FrameCarrier, flush};
 use crate::h264::{self, EncodeError, MOTION_QP, SHARP_QP, ScreenEncoder};
 use crate::liveness::{Ended, KillSwitch, STALL_LIMIT, Stall};
 use crate::rate::{Network, RateControl};
@@ -166,6 +167,8 @@ struct Summary {
 /// the picture) and the quality policy. Lives on the capture thread.
 pub(crate) struct H264Stream {
     pipeline: GfxServerHandle,
+    /// Where frames go: RDP's graphics channel unless the connection has its own.
+    carrier: Box<dyn FrameCarrier>,
     events: EventSlot,
     surface: Option<u16>,
     encoder: Box<dyn ScreenEncoder>,
@@ -197,6 +200,7 @@ impl H264Stream {
         let description = encoder.describe();
         Ok(Self {
             description,
+            carrier: Box::new(EgfxCarrier::new(pipeline.clone(), events.clone())),
             pipeline,
             events,
             surface: None,
@@ -294,7 +298,7 @@ impl H264Stream {
     /// Whether the client's acknowledgement window is full: no frame may be encoded now.
     /// A window that has stayed full for the stall limit ends the session.
     pub fn window_full(&mut self) -> bool {
-        let full = self.pipeline.lock().is_ok_and(|p| p.should_backpressure());
+        let full = !self.carrier.ready();
         if full && !self.waiting {
             self.waiting = true;
             ServerStats::bump(&self.stats.h264_window_full);
@@ -362,7 +366,7 @@ impl H264Stream {
     fn network(&self) -> Network {
         let known = |value: u32| (value != u32::MAX).then_some(value);
         let load = |handle: &std::sync::Arc<std::sync::atomic::AtomicU32>| known(handle.load(std::sync::atomic::Ordering::Acquire));
-        let qoe = self.pipeline.lock().ok().and_then(|p| p.qoe_snapshot());
+        let ack_rtt = self.carrier.ack_rtt_ms();
         Network {
             window_was_full: self.waiting,
             rtt_ms: self.autodetect.as_ref().and_then(|a| load(&a.rtt)),
@@ -371,8 +375,8 @@ impl H264Stream {
             // window of ordinary traffic counts our own frames (and nothing while they go over
             // UDP), so comparing them with it would always look like congestion.
             bandwidth_kbps: self.autodetect.as_ref().and_then(|a| load(&a.burst_bandwidth)),
-            ack_rtt_ms: qoe.as_ref().filter(|q| q.total_rtt_samples > 0).map(|q| q.avg_rtt_ms),
-            ack_rtt_min_ms: qoe.as_ref().filter(|q| q.total_rtt_samples > 0).map(|q| q.min_rtt_ms),
+            ack_rtt_ms: ack_rtt.map(|(avg, _)| avg),
+            ack_rtt_min_ms: ack_rtt.map(|(_, min)| min),
         }
     }
 
@@ -406,13 +410,12 @@ impl H264Stream {
             return Err(SendError::Pipeline("the encoder gave no frame".into()));
         }
         let regions = regions(rects, quality, self.encoder.size());
-        let mut pipeline = self.pipeline.lock().map_err(|_| SendError::Pipeline("lock poisoned".into()))?;
-        let millis = u32::try_from(timestamp.as_millis() % u128::from(u32::MAX)).unwrap_or(0);
-        pipeline
-            .try_send_avc420_frame(surface, &frame.data, &regions, millis)
-            .map_err(|e| SendError::Pipeline(e.to_string()))?;
-        flush(&mut pipeline, &self.events)?;
-        drop(pipeline);
+        self.carrier.send(Frame {
+            surface,
+            data: &frame.data,
+            regions: &regions,
+            timestamp,
+        })?;
 
         self.waiting = false;
         let bytes = u64::try_from(frame.data.len()).unwrap_or(u64::MAX);
@@ -500,22 +503,6 @@ fn regions(rects: &[Rect], quality: Quality, (width, height): (u32, u32)) -> Vec
             })
         })
         .collect()
-}
-
-/// Hands what the pipeline queued to the connection.
-fn flush(pipeline: &mut ironrdp_egfx::server::GraphicsPipelineServer, events: &EventSlot) -> Result<(), SendError> {
-    let messages = pipeline.drain_output();
-    if messages.is_empty() {
-        return Ok(());
-    }
-    let channel = pipeline.channel_id().ok_or_else(|| SendError::Pipeline("channel not open".into()))?;
-    let messages = ironrdp_dvc::encode_dvc_messages(channel, messages, ironrdp_svc::ChannelFlags::empty())
-        .map_err(|e| SendError::Pipeline(format!("encode: {e}")))?;
-    let events = events.lock().map_err(|_| SendError::Pipeline("lock poisoned".into()))?;
-    let sender = events.as_ref().ok_or_else(|| SendError::Pipeline("no connection to send to".into()))?;
-    sender
-        .send(ServerEvent::Egfx(EgfxServerMessage::SendMessages { messages }))
-        .map_err(|_| SendError::Pipeline("the connection ended".into()))
 }
 
 #[cfg(test)]
