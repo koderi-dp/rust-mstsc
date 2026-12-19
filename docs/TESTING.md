@@ -49,10 +49,18 @@ driver tests. See [service recovery](reference.md#the-service-install-uninstall-
 
 ## CI and distribution
 
-PRs, master pushes and manual dispatch exercise Linux x64 and Windows x64
-and ARM64. Linux runs workspace checks and Windows x64 lints the platform
-crate. Each runs tests and end-to-end checks. A successful build establishes
-only the capabilities exercised by that job.
+PRs and manual dispatch exercise Linux x64 and Windows x64 and ARM64. Linux
+runs workspace checks and Windows x64 lints the platform crate. Each runs
+tests and end-to-end checks. A successful build establishes only the
+capabilities exercised by that job.
+
+Tests run once per change, on the PR, which is tested as its merge into
+master. Merge master into the branch before merging the PR, so that run
+covers what master receives. The push to master then only builds, to keep
+the build cache. A change confined to documents, `tools/`, `.claude/` or
+`.gitignore` builds nothing. The final `CI` job is the single result to
+require on master. The Python helpers in `tools/` are tested locally with
+`python -m unittest discover -s tools -p "test_*.py"`.
 
 The [release workflow](../.github/workflows/release.yml) publishes CLI and GUI
 archives on version tags. The standalone server and Windows service assets
