@@ -1624,6 +1624,50 @@ fn media_is_allowed_only_after_the_handoff() {
     assert_eq!(unchecked_kill.ended(), Some(crate::liveness::Ended::ByService));
 }
 
+/// A logon replaced by a second logon of the same account before its own session started: when
+/// that session starts after all, it is ended, not served beside the one that replaced it.
+#[test]
+fn a_replaced_logon_whose_session_starts_late_is_ended() {
+    use crate::liveness::{Connections, Ended, KillSwitch};
+    use ironrdp_server::ConnectionHandler as _;
+
+    let fixture = Fixture::new("replaced-late", CREDENTIALS_BOUND);
+    let stand_in = fixture.stand_in();
+    let stats = Arc::new(ServerStats::default());
+    let connections = Arc::new(Connections::default());
+    let mut hooks = crate::hooks::Hooks {
+        resume: None,
+        throttle: Arc::new(Mutex::new(crate::throttle::LogonThrottle::new(crate::ThrottlePolicy::default()))),
+        stats: stats.clone(),
+        injector: None,
+        connections: connections.clone(),
+        handoff: Some(fixture.sessions.clone()),
+    };
+    let session_starts = |hooks: &mut crate::hooks::Hooks, peer: std::net::SocketAddr| {
+        let mut info = ironrdp_server::ConnectionInfo::new(0x409, ironrdp_pdu::gcc::KeyboardType::IBM_ENHANCED, String::new());
+        info.peer_addr = Some(peer);
+        hooks.on_connection_info(&info);
+    };
+
+    // Alice logs on twice over TCP; the second logon replaces the first before its session starts.
+    let first_kill = Arc::new(KillSwitch::new(stats.clone()));
+    connections.opened(peer(50031), &first_kill);
+    assert!(hooks.logon_refusal(peer(50031)).is_none());
+    assert_eq!(fixture.logon("alice", None, "right"), CredentialDecision::Accept);
+    let second_kill = Arc::new(KillSwitch::new(stats.clone()));
+    connections.opened(peer(50032), &second_kill);
+    assert!(hooks.logon_refusal(peer(50032)).is_none());
+    assert_eq!(fixture.logon("alice", None, "right"), CredentialDecision::Accept);
+    session_starts(&mut hooks, peer(50032));
+    assert_eq!(second_kill.ended(), None, "the second logon's session goes on");
+
+    // The first one's session starts late: it is ended, and the second one is left alone.
+    session_starts(&mut hooks, peer(50031));
+    assert_eq!(first_kill.ended(), Some(Ended::ByService), "the replaced logon's session is ended");
+    assert_eq!(second_kill.ended(), None, "the session that replaced it goes on");
+    drop(stand_in);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_second_logon_of_the_same_account_over_quic_replaces_the_first() {
     limit(async {

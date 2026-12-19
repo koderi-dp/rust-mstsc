@@ -510,7 +510,12 @@ impl LogonHandoff for WindowsSessions {
                 self.clear_cookie();
                 false
             }
-            handoff::Started::Unknown => true,
+            handoff::Started::Unknown => {
+                // No logon handed to Windows is known for it, e.g. one that a second logon of the
+                // same account replaced before its session started: not served beside the other.
+                warn!(?peer, "a session started that no logon handed to Windows is known for: it is ended");
+                false
+            }
         }
     }
 
