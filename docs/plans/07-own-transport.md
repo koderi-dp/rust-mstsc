@@ -1457,10 +1457,15 @@ and 60 s themselves. Linux and Windows x64 in CI.
   copy (gaps noted); typing during the same copy; a resize on plan 5's server; the lock
   screen in a Windows session; `--no-own-transport` on each side; UDP blocked at the firewall
   (falls back once, then stays on TCP); 30 minutes of ordinary use.
-- [ ] `docs/verification.md`: a section per task with what was run. `docs/reference.md`: the
+- [x] `docs/verification.md`: a section per task with what was run. `docs/reference.md`: the
   flags, the port, the firewall rule, the metrics. `CLAUDE.md`: the pin sentence, "Known
   limits", "State and next", a rule that a pause never logs on. `docs/roadmap.md`: plan 7's
   row and the direction section replaced by a pointer here. Wording shown to the user first.
+
+Done 2026-12-19, except what the user left out or could not be done: Wi-Fi to a cable, the lock
+screen, `--no-own-transport` in the window and 30 minutes of ordinary use (so the first box stays
+open). Results: `docs/verification.md`, "Plan 7: the hand checks". **The default:** the own
+transport stays opt-in; a full screen of new random text misses 60 frames a second (34 over Wi-Fi).
 
 **Done:** merged into `master` by pull request after the user's review.
 

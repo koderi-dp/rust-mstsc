@@ -1375,3 +1375,34 @@ attached: see "Running it on the test machine" in `reference.md`.
   creates the same Microsoft H.264 MFT without a D3D manager, so our client
   currently decodes H.264 on the CPU. Plan 3 adds the device manager rather
   than a new decoder; it must not look for a vendor MFT.
+
+## Plan 7: the hand checks (2026-12-19)
+
+The laptop (ARM64, Wi-Fi, about 230 Mbit/s from `nuck10` by `scp`) against `nuck10`, with the
+scripts in `scripts/nuck10/` and the list in `docs/hand-checks/plan7.md`. Release builds. The
+session found four faults, fixed the same day: a screen that keeps changing went out sharp on a
+slow link, frames far too large for the link were not made coarser, the client's UDP socket had
+too small a receive buffer, and a paused client could break the handshake that was to bring it
+back (tasks 6 and 11 in the plan). The last of them, and the move of frames to streams on a screen that never
+rests, were fixed after these runs and have not been repeated on `nuck10`.
+
+| Check | Standalone server | Service (Windows session) |
+|---|---|---|
+| Time to connect, median: TCP / inside QUIC / UDP blocked | 130 / 107 / 512 ms (5 each) | 109 / 148 / 555 ms (3 each; QUIC over the 10 ms target) |
+| Link cut for 26 s | Pause after 2.8 s; no reconnect; picture back within about 2 s | Pause after 3.1 s; no reconnect; picture back within about 1 s; nothing in Windows' log during the cut |
+| Link cut for 96 s | Not run | Windows told 75 s after the silence began; one reconnect; the same Windows session; that session then ran over TCP |
+| Wi-Fi off for 48 s | No reconnect; resumed 1.2 s after the laptop had its address, picture 1.3 s | Not run |
+| Scrolling console text | 35 to 40 redraws a second, the text's own pace (a line every 30 ms); smooth by eye | Window use and a video: smooth by eye |
+| A full screen of new random text (about 400 KB a frame), Wi-Fi, GPU decode | 14 frames a second before the fixes, 34 after (21 to 53, 185 Mbit/s); the target of 60 is missed | Not run |
+| The same through the relay, 20 ms round trip, no limit | 1 frame a second before, 27 after | Not run |
+| The same at 5 Mbit/s | About 1 frame a second before and after; the rate stayed within the limit | Not run |
+| Clipboard (text, image, file), resolution change | Pass (the user) | Not asked again |
+| Second client as the same account | Not run | The first ends with "another connection took over", no reconnect |
+| Sound, a file copy and typing at once; sign-out | Not run | Pass (the user); the window ends as logged off, no reconnect |
+| Install, uninstall against the snapshot | | 13 of 13 comparisons the same |
+
+The picture's return is read from summaries written once a second, so it is good to about a second.
+
+Not checked: Wi-Fi to a cable (the laptop has no network port), the lock screen over the own
+transport (Windows offers no Lock in the session's Start menu), `--no-own-transport` in the
+window, 30 minutes of ordinary use.
