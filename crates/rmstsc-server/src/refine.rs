@@ -35,6 +35,13 @@
 //! report is on its way. A frame reported dropped makes its areas due at once; areas still awaited
 //! [`ACK_WAIT`] after their frame are due again with the next change (the next frame sent).
 //!
+//! **Time not looked at is not stillness** (2026-12-19, frames on streams of their own): while the
+//! client has no room for a frame the screen is not looked at, so nothing is known to be still.
+//! That time is left out ([`Policy::not_looking`], [`Policy::looking`]): what changed before it
+//! counts as changed that much later. Otherwise, where a sharp frame takes longer than
+//! [`STILL_AFTER`] to get through, each change of a screen that keeps changing looks like a single
+//! one and goes sharp again (measured on a 2560 x 1600 host: 2.2 MB a frame, one frame a second).
+//!
 //! This module only decides; it holds no pixels and sends nothing.
 
 use std::collections::VecDeque;
@@ -247,6 +254,14 @@ impl Refiner {
         }
     }
 
+    /// The time from `since` to `now` is left out: what changed before it, changed that much later.
+    fn leave_out(&mut self, since: Instant, now: Instant) {
+        let unseen = now.saturating_duration_since(since);
+        for at in self.coarse_since.iter_mut().flatten().filter(|at| **at <= since) {
+            *at += unseen;
+        }
+    }
+
     fn index(&self, column: u32, row: u32) -> Option<usize> {
         if column >= self.columns {
             return None;
@@ -286,6 +301,8 @@ pub struct Policy {
     recent: VecDeque<(Instant, u64)>,
     /// Areas count as sharp only once their frame is reported shown.
     acknowledging: bool,
+    /// Since when the screen is not looked at.
+    unseen_since: Option<Instant>,
 }
 
 impl Policy {
@@ -301,6 +318,7 @@ impl Policy {
             step: None,
             recent: VecDeque::new(),
             acknowledging: false,
+            unseen_since: None,
         }
     }
 
@@ -392,6 +410,23 @@ impl Policy {
     /// The sharp pass of `rects` could not be sent: they are coarse again, due after a new wait.
     pub fn sharp_failed(&mut self, rects: &[Rect], now: Instant) {
         self.tiles.sent_coarse(rects, now);
+    }
+
+    /// The screen is not looked at from `now` on (the client has no room for a frame), until
+    /// [`Policy::looking`]. Told again meanwhile, the first time counts.
+    pub fn not_looking(&mut self, now: Instant) {
+        self.unseen_since.get_or_insert(now);
+    }
+
+    /// The screen is looked at from `now` on: the time it was not is left out (see the module's
+    /// notes).
+    pub fn looking(&mut self, now: Instant) {
+        let Some(since) = self.unseen_since.take() else { return };
+        let unseen = now.saturating_duration_since(since);
+        for (at, _) in &mut self.recent {
+            *at += unseen;
+        }
+        self.tiles.leave_out(since, now);
     }
 
     fn forget(&mut self, now: Instant) {
@@ -715,6 +750,66 @@ mod tests {
         assert_eq!(stream.policy.step(), Some(Quality::Sharp));
         assert_eq!(stream.step_changes, 2, "into motion once and out once");
         assert_eq!(stream.policy.sharp_at(stopped + Duration::from_secs(10)), None);
+    }
+
+    /// A change sent on a slow link: the client has room again only `busy` after the frame, and the
+    /// screen is not looked at until then. Returns the frame's step and when there is room.
+    fn slow_change(stream: &mut Stream, rects: &[Rect], now: Instant, busy: Duration) -> (Quality, Instant) {
+        let quality = stream.change(rects, now);
+        stream.policy.not_looking(now + LATER);
+        // Refused again and again while there is no room.
+        stream.policy.not_looking(now + busy / 2);
+        stream.policy.looking(now + busy);
+        (quality, now + busy)
+    }
+
+    const WHOLE: [Rect; 1] = [Rect { x: 0, y: 0, width: 2560, height: 1600 }];
+
+    #[test]
+    fn large_changes_a_second_apart_are_motion_when_the_screen_was_not_looked_at_in_between() {
+        let start = Instant::now();
+        let mut stream = Stream::new(2560, 1600, start);
+        let mut now = start + Duration::from_secs(1);
+        for _ in 0..20 {
+            // The next change is there as soon as the screen is looked at again.
+            now = slow_change(&mut stream, &WHOLE, now, Duration::from_secs(1)).1 + LATER;
+        }
+        assert_eq!(stream.frames[0], Quality::Sharp, "one frame is not yet motion");
+        assert!(stream.frames[1..].iter().all(|q| *q == Quality::Motion), "{:?}", stream.frames);
+        assert!(stream.passes.is_empty(), "no sharp pass while the changes go on: {} passes", stream.passes.len());
+        // It stops: the sharp pass once the screen was looked at for 300 ms without a change, once.
+        assert_eq!(stream.policy.sharp_at(now), Some(now - LATER - LATER + STILL_AFTER), "{:?} after the last look began", STILL_AFTER);
+        stream.pass_if_due(now + STILL_AFTER);
+        assert_eq!(stream.passes.len(), 1);
+        assert_eq!(stream.policy.step(), Some(Quality::Sharp));
+        // That pass takes long too: nothing more follows it while the screen is still.
+        stream.policy.not_looking(now + STILL_AFTER + LATER);
+        stream.policy.looking(now + Duration::from_secs(5));
+        assert_eq!(stream.policy.sharp_at(now + Duration::from_secs(5)), None);
+        // And when the changes go on after it, the second one is motion again.
+        now += Duration::from_secs(6);
+        now = slow_change(&mut stream, &WHOLE, now, Duration::from_secs(1)).1 + LATER;
+        assert_eq!(slow_change(&mut stream, &WHOLE, now, Duration::from_secs(1)).0, Quality::Motion);
+    }
+
+    #[test]
+    fn small_changes_and_single_large_ones_stay_sharp_on_a_slow_link() {
+        let start = Instant::now();
+        let mut stream = Stream::new(2560, 1600, start);
+        let mut now = start + Duration::from_secs(1);
+        // Typing, each character's frame taking 200 ms to get through.
+        for i in 0..50 {
+            now = slow_change(&mut stream, &[Rect::new(100 + i * 10, 300, 10, 16)], now, Duration::from_millis(200)).1 + LATER;
+        }
+        // A window opens, its sharp frame takes a second; typing follows at once, then another
+        // window once the screen was looked at for a while.
+        for _ in 0..3 {
+            now = slow_change(&mut stream, &WHOLE, now, Duration::from_secs(1)).1 + LATER;
+            now = slow_change(&mut stream, &[CURSOR], now, Duration::from_millis(50)).1 + STILL_AFTER;
+        }
+        assert!(stream.frames.iter().all(|q| *q == Quality::Sharp), "{:?}", stream.frames);
+        assert_eq!(stream.step_changes, 0);
+        assert!(stream.passes.is_empty());
     }
 
     #[test]

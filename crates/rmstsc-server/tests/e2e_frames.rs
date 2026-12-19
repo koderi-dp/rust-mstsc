@@ -579,12 +579,13 @@ async fn a_resolution_change_starts_a_new_epoch_and_frames_follow_it() {
 /// The clock screen's server, and our client with frame streams through the UDP relay; the
 /// sink's counter readings are kept.
 async fn clock_session(noise: Option<(u16, u16)>) -> (ClockScreen, TestServer, rmstsc_chaos::UdpChaos, SharedCanvas, Client) {
-    clock_session_of(ClockScreen { noise, ..ClockScreen::default() }, false).await
+    clock_session_of(ClockScreen { noise, ..ClockScreen::default() }, false, false).await
 }
 
 /// [`clock_session`] with `screen`; for the rate tests (`rate`) with the GPU's encoder, the
-/// relay's round trip of [`RATE_ROUND_TRIP`] from the start, and only the counter painted.
-async fn clock_session_of(screen: ClockScreen, rate: bool) -> (ClockScreen, TestServer, rmstsc_chaos::UdpChaos, SharedCanvas, Client) {
+/// relay's round trip of [`RATE_ROUND_TRIP`] from the start, and only the counter painted. With
+/// `limited` the link carries 5 Mbit/s from the start.
+async fn clock_session_of(screen: ClockScreen, rate: bool, limited: bool) -> (ClockScreen, TestServer, rmstsc_chaos::UdpChaos, SharedCanvas, Client) {
     let server = spawn_server(Arc::new(screen.clone()), move |c| {
         if rate {
             c.encoder = rmstsc_server::h264::EncoderPreference::HardwareOnly;
@@ -599,9 +600,13 @@ async fn clock_session_of(screen: ClockScreen, rate: bool) -> (ClockScreen, Test
         canvas.lock().unwrap().counter_only = true;
         relay.set_delay(RATE_ROUND_TRIP / 2, RATE_ROUND_TRIP / 2);
     }
+    if limited {
+        five_megabits(&relay);
+    }
     let target = Target { own_transport: Some(QuicOffer { port: relay.addr().port() }), ..target(&server, true, Some(&canvas)) };
     let c = connect(&target).await;
-    eventually("frames on streams shown", || get(&server.stats.stream_frames_shown) >= 10).await;
+    let shown = if limited { 1 } else { 10 };
+    eventually("frames on streams shown", || get(&server.stats.stream_frames_shown) >= shown).await;
     (screen, server, relay, canvas, c)
 }
 
@@ -718,7 +723,7 @@ async fn rate_session(screen: ClockScreen) -> Option<(ClockScreen, TestServer, r
         eprintln!("SKIPPED: no GPU encoder here (OpenH264's quantiser does not follow rate control): {why}");
         return None;
     }
-    let session = clock_session_of(screen, true).await;
+    let session = clock_session_of(screen, true, false).await;
     // The window starts small: the first frames are held back and go coarser until it has grown.
     let settled = offset_back(&session.1.stats, Duration::from_secs(10)).await;
     println!("the offset settled at zero {settled:?} after the start");
@@ -837,6 +842,53 @@ async fn at_five_megabits_the_picture_stays_under_the_limit_and_current() {
         assert!(ages.len() >= 20, "frames are shown: {}", ages.len());
         let limit = Duration::from_millis(250) + RATE_ROUND_TRIP;
         assert!(ages.last().is_some_and(|a| *a <= limit), "every frame shown is younger than {limit:?}: largest {:?}", ages.last());
+        stop(c).await;
+    })
+    .await;
+}
+
+/// The whole screen keeps changing, and a sharp frame of it takes far longer than 300 ms to get
+/// through: the frames go at motion quality all the same, and one sharp frame follows once the
+/// screen is still. (Found by hand on 2026-12-19: every frame was sharp, about one a second.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_screen_that_keeps_changing_goes_at_motion_quality_on_a_slow_link() {
+    let _one = RATE_TESTS.lock().await;
+    limit(async {
+        if let Err(why) = rmstsc_server::h264::hardware_encoder_available(u32::from(WIDTH), u32::from(HEIGHT)) {
+            eprintln!("SKIPPED: no GPU encoder here: {why}");
+            return;
+        }
+        let screen = ClockScreen { grain: true, loud: true, ..ClockScreen::default() };
+        let (screen, server, _relay, _canvas, c) = clock_session_of(screen, true, true).await;
+        let stats = server.stats.clone();
+        // The first frames are sharp (the key frame, and the first change after it).
+        eventually("the first frames shown", || get(&stats.stream_frames_shown) >= 3).await;
+        let from = Instant::now();
+        let (frames, sharp, bytes) = (get(&stats.h264_stream_frames), get(&stats.h264_sharp_frames), get(&stats.h264_stream_bytes));
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let seconds = from.elapsed().as_secs_f64();
+        let frames = get(&stats.h264_stream_frames) - frames;
+        let sharp = get(&stats.h264_sharp_frames) - sharp;
+        let fps = frames as f64 / seconds;
+        println!(
+            "5 Mbit/s, {RATE_ROUND_TRIP:?} round trip: {frames} frames ({fps:.1} a second), {sharp} sharp, {:.0} KiB on average, offset {}",
+            (get(&stats.h264_stream_bytes) - bytes) as f64 / frames.max(1) as f64 / 1024.0,
+            get(&stats.h264_motion_qp_offset)
+        );
+        assert!(sharp * 10 <= frames, "nearly every frame at motion quality while the screen changes: {sharp} of {frames} sharp");
+        assert!(fps >= 4.0, "far more frames than one a second: {fps:.1}");
+
+        // Still: the whole picture sharp once, and nothing after it.
+        screen.still.store(true, Ordering::SeqCst);
+        let (sharp, stopped) = (get(&stats.h264_sharp_frames), Instant::now());
+        eventually("the sharp pass", || get(&stats.h264_sharp_frames) > sharp).await;
+        let after = stopped.elapsed();
+        let frames = get(&stats.h264_stream_frames);
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        println!("the sharp pass was sent {after:?} after the screen stopped");
+        assert_eq!(get(&stats.h264_stream_frames), frames, "nothing after the sharp pass");
+        assert_eq!(get(&stats.h264_sharp_frames), sharp + 1, "one sharp pass");
+        assert_eq!(get(&stats.stream_frames_shown), get(&stats.h264_stream_frames), "every frame shown");
         stop(c).await;
     })
     .await;

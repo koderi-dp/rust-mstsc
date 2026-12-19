@@ -4,6 +4,7 @@
 #![allow(dead_code, clippy::unwrap_used)]
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -216,6 +217,10 @@ pub struct ClockScreen {
     /// A grain (see [`grain_amplitude`]) over the whole picture, new in every picture: the whole screen moves,
     /// and how large a frame is depends on the quantiser.
     pub grain: bool,
+    /// The grain at its loudest everywhere: a frame at sharp quality is several times a motion one.
+    pub loud: bool,
+    /// Nothing changes while set.
+    pub still: Arc<AtomicBool>,
     /// Console text over the whole picture, scrolled up by one line of text in every picture.
     pub text: bool,
     /// The time between pictures; [`pattern::FRAME_INTERVAL`] when not given.
@@ -242,6 +247,8 @@ impl ScreenAccess for ClockScreen {
             captured: self.captured.clone(),
             noise: self.noise.map(noise_rect),
             grain: self.grain,
+            loud: self.loud,
+            still: self.still.clone(),
             text: self.text,
             interval: self.interval.unwrap_or(pattern::FRAME_INTERVAL),
             started: Instant::now(),
@@ -319,6 +326,8 @@ pub struct ClockSource {
     captured: Arc<Mutex<HashMap<u64, Instant>>>,
     noise: Option<Rect>,
     grain: bool,
+    loud: bool,
+    still: Arc<AtomicBool>,
     text: bool,
     interval: Duration,
     started: Instant,
@@ -344,7 +353,7 @@ impl ClockSource {
         let key = usize::try_from(self.number.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40).unwrap() % GRAIN_TABLE;
         let mut out = Vec::with_capacity(usize::try_from(r.width * r.height * 4).unwrap());
         for y in r.y..r.bottom() {
-            let amplitude = grain_amplitude(y);
+            let amplitude = if self.loud { 128 } else { grain_amplitude(y) };
             for x in r.x..r.right() {
                 let base = self.pixel(x as u16, y as u16);
                 let g = if y >= u32::from(STRIP.1) && x < u32::from(STRIP.0) { 0 } else { table[(y as usize * usize::from(WIDTH) + x as usize + key) % GRAIN_TABLE] * amplitude / 128 };
@@ -394,6 +403,10 @@ impl ScreenSource for ClockSource {
 
     fn next_event(&mut self, timeout: Duration) -> Result<SourceEvent, CaptureError> {
         let due = |n: u64| self.started + self.interval * u32::try_from(n).unwrap();
+        if self.number > 0 && self.still.load(Ordering::SeqCst) {
+            std::thread::sleep(timeout);
+            return Ok(SourceEvent::NoChange);
+        }
         if self.number > 0 {
             let next = due(self.number);
             let now = Instant::now();

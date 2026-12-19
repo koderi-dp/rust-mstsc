@@ -383,6 +383,12 @@ impl H264Stream {
     /// A window that has stayed full for the stall limit ends the session.
     pub fn window_full(&mut self) -> bool {
         let full = !self.carrier.ready();
+        // On frame streams the policy leaves out the time the screen is not looked at, whatever
+        // the client has no room for (frames or bytes).
+        if self.carrier.on_streams() {
+            let now = Instant::now();
+            if full { self.policy.not_looking(now) } else { self.policy.looking(now) }
+        }
         if full && !self.waiting {
             self.waiting = true;
             self.figures.waits += 1;

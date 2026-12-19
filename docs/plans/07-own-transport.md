@@ -1279,6 +1279,22 @@ pause test measured 1.0 to 4.9 s: close to its limit. At 5 Mbit/s the controller
 2 Mbit/s: the round trip signal stops it well before the link is full. Not covered by a test: loss
 as a signal (reported and logged, not used), OpenH264 under a limit.
 
+Found by hand check 2026-12-19 and fixed the same day: on `nuck10` (2560 x 1600, a full screen of
+changing random text) with 20 ms round trip the picture went at one frame a second, every frame
+sharp and about 2.2 MB, with and without a rate limit. A sharp frame took longer than the 300 ms
+in which changes count as motion; the screen was not looked at meanwhile, so the next change
+looked like a single one and went sharp too. Now the time in which the client has no room for a
+frame (four awaited, or the window) is left out when the quality policy judges motion and
+stillness (`Policy::not_looking`, `Policy::looking` in `refine.rs`), on frame streams only. Small
+changes and a single large one stay sharp, and the sharp pass comes once the screen was looked at
+for 300 ms without a change. Tests: 2 new in `refine.rs` (the loop, seen failing; a guard for
+small and single changes, which passed before) and
+`a_screen_that_keeps_changing_goes_at_motion_quality_on_a_slow_link` in `e2e_frames.rs`, seen
+failing. Left as it is: a session's first frame is still sharp, and so is the first change after
+it, so on a slow link a screen that moves from the start shows two slow frames first. An area that
+is still beside one that moves is sharpened later while the client often has no room. Not yet
+measured again on `nuck10`.
+
 ### Task 12: Measured under loss; the decision on datagrams; the default
 
 **Crates:** `rmstsc-server` (`tests/e2e_loss.rs`, new, ignored by default: it is a

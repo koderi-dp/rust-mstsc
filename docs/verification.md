@@ -1057,6 +1057,21 @@ frames went right after the restart.
 Not checked: OpenH264 under a limit (its quantiser does not follow the offset); loss as a signal;
 `nuck10` by hand; Linux and Windows x64 (CI).
 
+**Found by hand check 2026-12-19:** server on `nuck10`, 2560 x 1600, a full screen of changing
+random text, through the relay with 10 ms each way: 49 frames in 40 s without a limit and 17 in
+40 s at 5 Mbit/s, all sharp, about 2.2 MB each (the cause and the fix are in the plan's note).
+Checked after the fix on the Snapdragon laptop, debug build, Qualcomm GPU encoder:
+
+| Check | Result |
+|---|---|
+| 800 x 600 of loud grain, 5 Mbit/s from the start, 20 ms round trip, 10 s: before | 11 frames (1.1 a second), 11 sharp, 468 KiB on average |
+| The same after (first run) | 75 frames (7.5 a second), none sharp, 77 KiB on average; the sharp pass 1.3 s after the screen stopped, once |
+| `just check` (x64 and ARM64, clippy `-D warnings`) | pass |
+| `rmstsc-server` unit tests | 244 passed, 6 ignored (2 new: one seen failing, every one of 20 changes sharp; one a guard that passed before) |
+| `e2e_frames`, `e2e_server`, once | 13 passed (1 new, seen failing; the same figures as the first run); 51 passed, 1 ignored |
+
+Not checked: `nuck10` with the fix.
+
 ## Plan 7, task 12: measured under loss (2026-12-18)
 
 Snapdragon laptop (Windows 11 ARM64), toolchain 1.100.1, **release build** (`cargo test --release`;
