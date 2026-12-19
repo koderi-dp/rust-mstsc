@@ -31,6 +31,7 @@ documents, kept up to date as the work goes on, have plain names. Background wri
 | 5 | `plans/05-standalone-server.md`: the server in the session it runs in |
 | 6 | `plans/06-windows-sessions.md`: the server as a service, a Windows session per logon |
 | 7 | `plans/07-own-transport.md`: the session inside QUIC between our client and server |
+| 9 | `plans/09-gnome-server.md`: the server on Linux with GNOME (draft) |
 
 ## Research (background, only when needed)
 
