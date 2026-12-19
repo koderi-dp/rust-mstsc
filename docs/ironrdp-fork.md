@@ -1,7 +1,7 @@
 # Our IronRDP fork
 
 IronRDP comes from `koderi-dp/Iron-rdp`, branch `rmstsc/tcp-stream-hook`, pinned by commit in
-the workspace `Cargo.toml` (the pin and the rule are in `CLAUDE.md`). The branch is upstream
+the workspace `Cargo.toml` (see `docs/IRONRDP.md` for the update procedure). The branch is upstream
 `5f0c63d7db4e93ec759afaef003a968358e7eec2` plus the commits below, oldest first. Each is meant
 to be small enough to propose upstream; none has been proposed yet (that needs the user's yes).
 
