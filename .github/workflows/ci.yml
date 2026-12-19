@@ -3,17 +3,24 @@ name: CI
 # Kept lean on purpose: each job builds the workspace as few times as possible. Runs for pull
 # requests and for pushes to master only, so a branch without a pull request costs nothing and a
 # branch with one runs once per push. To test a branch, open a (draft) pull request or start the
-# workflow by hand.
+# workflow by hand. Changes that cannot affect the build are skipped: documents, the lab tool
+# and other helpers in tools/ (Python, no Rust), agent definitions and .gitignore.
 on:
   push:
     branches: [master]
     paths-ignore:
       - "**.md"
       - "docs/**"
+      - "tools/**"
+      - ".claude/**"
+      - ".gitignore"
   pull_request:
     paths-ignore:
       - "**.md"
       - "docs/**"
+      - "tools/**"
+      - ".claude/**"
+      - ".gitignore"
   # Run by hand from the Actions tab. Release binaries are built by release.yml on a version tag.
   workflow_dispatch:
 
