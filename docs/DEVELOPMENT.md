@@ -115,3 +115,20 @@ Record reproducible evidence in [verification](verification.md).
   panel's traffic rows describe only the TCP connection; the round trip has
   a row per transport (the UDP transport's own estimate, and TCP's lowest
   and smoothed values from the OS).
+
+## Populate the GitHub board
+
+The [repository Projects page](https://github.com/koderi-dp/rust-mstsc/projects)
+links the board. The optional [setup helper](../tools/setup_project.py) uses
+Python 3 and GitHub CLI. Preview open milestone issues from the root with
+`python tools/setup_project.py`. For setup, sign in to GitHub CLI as the
+repository owner with Projects write access. For a standard OAuth login,
+`gh auth refresh -h github.com -s project` adds that scope.
+
+Run `python tools/setup_project.py --apply` and check the title and URL
+before confirming. The helper requires exactly one linked project, configures
+the six status columns on an empty default project, adds a board view when
+needed and imports open milestone issues. It preserves populated statuses.
+Do not reset a populated board to run this helper. Add missing status options
+manually on a customized project. This is a one-time import, not a sync job.
+Use the project for daily moves and update issue labels for filtered views.
