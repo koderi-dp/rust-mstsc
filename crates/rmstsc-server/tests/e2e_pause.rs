@@ -334,9 +334,18 @@ async fn a_rebind_after_a_route_change_keeps_the_session() {
 /// ports with the same certificate and the accounts `tweak` gives; then the link returns. The
 /// client's probes find it; the paused connection, which the new server does not know, is given up.
 async fn restart_during_a_pause(tweak: impl FnOnce(&mut ServerConfig) + Send + 'static) -> (TestServer, Client, UdpChaos) {
+    restart_during_a_pause_with(quick_pause(), Duration::ZERO, tweak).await
+}
+
+/// [`restart_during_a_pause`] with the client's `timing`; the link returns with `delay` each way.
+async fn restart_during_a_pause_with(
+    timing: PauseTiming,
+    delay: Duration,
+    tweak: impl FnOnce(&mut ServerConfig) + Send + 'static,
+) -> (TestServer, Client, UdpChaos) {
     let first = spawn_server(|_| {}).await;
     let relay = relay_to(first.quic).await;
-    let mut c = start_client(&target(&first, relay.addr()), quick_pause());
+    let mut c = start_client(&target(&first, relay.addr()), timing);
     connected(&mut c).await;
     relay.set_silence(true);
     expect_control(&mut c, "Paused").await;
@@ -346,6 +355,7 @@ async fn restart_during_a_pause(tweak: impl FnOnce(&mut ServerConfig) + Send + '
     let dir = first.stop().await;
     let second = spawn_server_in(dir, quic_port, tweak).await;
     assert_eq!(second.quic, localhost(quic_port), "the same port");
+    relay.set_delay(delay, delay);
     relay.set_silence(false);
     (second, c, relay)
 }
@@ -371,6 +381,51 @@ async fn a_server_restarted_during_a_pause_is_found_by_the_probe_and_reconnected
         assert!(handshakes >= 1 && handshakes <= counts.probes_started, "{handshakes} handshakes, {} probes", counts.probes_started);
         eventually("the new server's logon", Duration::from_secs(5), || get(&second.stats.sessions_started) == 1).await;
         assert_eq!(get(&second.stats.logons_failed), 0);
+        stop(c).await;
+    })
+    .await;
+}
+
+/// Reconnected once, in a probe's connection: no dead one was tried before it, one logon.
+async fn reconnected_in_one_probes_connection(second: &TestServer, c: &mut Client) {
+    expect_control(c, "Reconnecting").await;
+    connected(c).await;
+    let counts = c.own.counts();
+    assert_eq!((counts.paused_connections_given_up, counts.probe_connections_used), (1, 1), "given up, probes' connections used");
+    eventually("the new server's logon", Duration::from_secs(5), || get(&second.stats.sessions_started) == 1).await;
+    assert_eq!(get(&second.stats.logons_failed), 0);
+}
+
+/// The client's address changes while a probe's handshake is under way: the client has the
+/// server's whole flight and takes the handshake for complete, the server gets the client's last
+/// part from another address and ignores it. That connection is dead and must not be used.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_probes_connection_the_server_never_confirmed_is_not_used() {
+    limit(async {
+        // No rebind by the client itself: only the relay's one change of address.
+        let timing = PauseTiming { rebind_every: Duration::from_secs(600), ..quick_pause() };
+        let delay = Duration::from_millis(150);
+        let (second, mut c, relay) = restart_during_a_pause_with(timing, delay, |_| {}).await;
+        // The first large answers are the server's flight with its certificate. The client's last
+        // part then waits in the relay for its delay and leaves it from the new address.
+        let before = relay.counters().to_client.bytes;
+        eventually("the server's flight for a probe", Duration::from_secs(15), || relay.counters().to_client.bytes >= before + 1000).await;
+        relay.change_address().unwrap();
+        reconnected_in_one_probes_connection(&second, &mut c).await;
+        stop(c).await;
+    })
+    .await;
+}
+
+/// The paused client takes a new socket far more often than a probe's handshake lasts: the
+/// handshakes complete all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_sockets_while_paused_do_not_break_a_probes_handshake() {
+    limit(async {
+        let timing = PauseTiming { poll: Duration::from_millis(10), rebind_every: Duration::from_millis(50), ..quick_pause() };
+        let (second, mut c, _relay) = restart_during_a_pause_with(timing, Duration::from_millis(40), |_| {}).await;
+        timeout(Duration::from_secs(20), reconnected_in_one_probes_connection(&second, &mut c)).await.expect("no probe's handshake got through within 20 s");
+        assert!(c.own.counts().paused_rebinds >= 10, "new sockets all the same: {}", c.own.counts().paused_rebinds);
         stop(c).await;
     })
     .await;
@@ -617,6 +672,8 @@ async fn the_metrics_name_the_transport_and_count_a_pause() {
         observe_until(&mut c, &mut m, started, |e| matches!(e, SessionEvent::Resumed)).await;
         observe_until(&mut c, &mut m, started, |e| matches!(e, SessionEvent::FrameReady)).await;
         m.sample(&link, Some(&c.own));
+        // Before the client leaves: the server counts that end too, sooner or later.
+        one_logon_no_reconnect(&server);
         c.close.cancel();
         observe_until(&mut c, &mut m, started, |e| matches!(e, SessionEvent::Stopped(_))).await;
         assert_eq!(c.task.await.unwrap(), StopReason::UserClosed);
@@ -632,7 +689,6 @@ async fn the_metrics_name_the_transport_and_count_a_pause() {
         assert!(min > 0.0 && last > 0.0, "round trip: lowest {min} ms, last {last} ms");
         // Packets sent into the silence may be declared lost; none are invented without it.
         assert!(m.lost_packets < 10_000, "{} lost", m.lost_packets);
-        one_logon_no_reconnect(&server);
     })
     .await;
 }

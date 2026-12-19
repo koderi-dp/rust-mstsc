@@ -280,6 +280,13 @@ impl H264Stream {
         true
     }
 
+    /// Whether the frames are about to move to streams and only wait for the acknowledgement of
+    /// those already sent in RDP's channel: no new one may be sent there meanwhile, or on a screen
+    /// that keeps changing one would always be unacknowledged and the frames would never move.
+    pub fn waiting_to_move(&self) -> bool {
+        !self.carrier.on_streams() && self.surface.is_some() && self.link.as_ref().is_some_and(|l| l.own().is_some())
+    }
+
     /// Takes in what the client reported since the last look (the sharp pass counts an area sharp
     /// once its frame is shown); whether the whole picture must follow as a key frame: the client
     /// asked for one, or it is heard again after its frames went stale (the restart).

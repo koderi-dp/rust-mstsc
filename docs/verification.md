@@ -1307,6 +1307,31 @@ changes `nuck10` was run.
 Not run: the cut, the connect times, the limited link, the window, the motion, the deploy and the
 service's install and uninstall; their log parsing was checked only on a sample line.
 
+## Plan 7: the Windows end-to-end tests on slow machines (2026-12-19)
+
+On the laptop (ARM64), after failures on GitHub's runners (run 50481928360). "One core" is the test
+program bound to one core, which gives the runner's figures for the slow link (oldest frame 319 ms
+here, 318 ms there).
+
+| Check | Result |
+|---|---|
+| `a_probes_connection_the_server_never_confirmed_is_not_used` before the fix, 3 runs | Failed each time: 2 connections given up instead of 1 |
+| `new_sockets_while_paused_do_not_break_a_probes_handshake` before the fix | Failed: no handshake got through within 20 s |
+| `a_server_restarted_during_a_pause_is_found_by_the_probe_and_reconnected`, 3 at a time | 45 of 45 pass (about 1 in 8 failed before); the two new tests 12 of 12 each |
+| `frames_move_to_streams_also_when_one_is_always_unacknowledged` (the server's unit tests) before the fix | Failed: 303 frames in RDP's channel in 10 s, none on a stream |
+| The slow link, the silent link and the move to streams, on two cores | 4 of 4 pass each |
+| The slow link and the silent link, on one core | 3 of 3 pass each, oldest frame 340 ms (limit about 400 ms). The move fails there at its last check: Media Foundation's decoder gives no picture for the first frame, 4 frames are dropped until the key frame it asks for |
+| The slow link with both window rules switched off; the silent link with the stale rule switched off | Both tests fail: oldest frame 1.5 s (limit 342 ms); stale after 3.4 s (limit 556 ms) |
+| `just check` (x64 and ARM64) | Passes |
+| `cargo test -p rmstsc-session --lib`; `cargo test -p rmstsc-server --lib` | 135 and 251 pass |
+| `e2e_pause`, `e2e_frames`, `e2e_own_transport`, `e2e_quic`, once each | 13, 14, 11 and 12 pass |
+
+Found by it: on a screen that keeps changing, frames never moved from RDP's channel to streams of
+their own when one was always unacknowledged (a slow client). No new frame now goes into RDP's
+channel from the hellos' agreement until those sent are acknowledged. The other three failures were
+the tests': one looked at the server's count after the client had left, two had limits for a fast
+machine; they now use the machine's own frame times.
+
 ## Hardware inventory
 
 For plans 2, 3, 5 and 8. Reported only; no code uses it yet.

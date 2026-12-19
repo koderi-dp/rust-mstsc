@@ -965,6 +965,18 @@ end to end. Still to do by hand on the laptop against `nuck10` (headless client,
 the firewall cut of 26 s, Wi-Fi off for 30 s, Wi-Fi to a cable; each against the targets table.
 Linux and Windows x64 in CI.
 
+Corrected 2026-12-19, a race between a pause's new socket and a probe: a server completes a handshake
+only from the address it began at, so a socket changed under way left the client with a connection it
+took for complete and the server did not know. The reconnect ran into it, paused again and lost about
+4 s (about one run in eight of the restarted-server test; no second logon). Now a probe's connection
+is used only once the server confirmed the handshake (`quinn` 0.11 has no event for it: its count of
+received HANDSHAKE_DONE frames is read, for at most 1 s or four round trips); an unconfirmed one is
+closed and probing goes on. The endpoint keeps its socket for the first 0.5 s of a probe (or three
+round trips) and from its completion to its confirmation, the rebind after a route change included;
+otherwise new sockets come as before. Tests, seen to fail first:
+`a_probes_connection_the_server_never_confirmed_is_not_used` and
+`new_sockets_while_paused_do_not_break_a_probes_handshake`.
+
 ### Task 7: The connection's figures in the info panel and the metrics
 
 **Crates:** `rmstsc-session` (`quic/stats.rs`, `link.rs`); `rmstsc-gui` (`media_rows.rs`,

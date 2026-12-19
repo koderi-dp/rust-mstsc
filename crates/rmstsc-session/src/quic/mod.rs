@@ -72,6 +72,14 @@ const RECEIVE_BUFFER: usize = 2 << 20;
 /// How old a probe's connection may be when IronRDP asks for a stream: the server closes a
 /// connection that opens no session stream within 5 s of its handshake.
 const PREPARED_LIMIT: Duration = Duration::from_secs(4);
+/// From a probe's start, how long the endpoint keeps its socket for the handshake, which the
+/// server completes only from the address it began at; three of the paused connection's round
+/// trips when that is more (the handshake takes two with the server's address check). No longer,
+/// answered or not: a new socket is how the paused connection finds its new route.
+const HANDSHAKE_HOLD: Duration = Duration::from_millis(500);
+/// How long a handshake complete on the client may wait for the server's confirmation; four round
+/// trips when that is more.
+const CONFIRM_LIMIT: Duration = Duration::from_secs(1);
 
 /// The own transport asked for, to the server's QUIC port.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -313,6 +321,9 @@ struct Inner {
     /// A probe's connection to a server that answered while the paused connection did not, for
     /// IronRDP's next request.
     prepared: Mutex<Option<Prepared>>,
+    /// Until when the endpoint keeps its socket, for a probe's handshake. A time rather than a
+    /// flag, so a probe that is aborted holds nothing for long.
+    socket_held: Mutex<Option<std::time::Instant>>,
     /// The protocol beside RDP: the hellos and the input stream.
     media: Arc<media::Media>,
 }
@@ -374,6 +385,7 @@ impl OwnTransport {
             timing: Mutex::default(),
             paused: watch::Sender::new(false),
             prepared: Mutex::default(),
+            socket_held: Mutex::default(),
             media: Arc::default(),
         })))
     }
@@ -614,6 +626,15 @@ impl Inner {
         self.clone().use_connection(prepared.connection, prepared.server, key.0.clone()).await
     }
 
+    /// Keeps the endpoint's socket for `time` from now; `None` lets it go.
+    fn hold_socket(&self, time: Option<Duration>) {
+        *lock(&self.socket_held) = time.map(|time| std::time::Instant::now() + time);
+    }
+
+    fn socket_held(&self) -> bool {
+        lock(&self.socket_held).is_some_and(|until| std::time::Instant::now() < until)
+    }
+
     fn is_current(&self, connection: &Connection) -> bool {
         lock(&self.current).as_ref().is_some_and(|c| c.stable_id() == connection.stable_id())
     }
@@ -630,6 +651,7 @@ impl Inner {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut probe: Option<tokio::task::JoinHandle<()>> = None;
         let mut last_rebind = std::time::Instant::now();
+        let mut route_changed = false;
         loop {
             tokio::select! {
                 _ = connection.closed() => break,
@@ -638,7 +660,7 @@ impl Inner {
                         break;
                     }
                     let now = std::time::Instant::now();
-                    if silence.silent() && now.saturating_duration_since(last_rebind) >= timing.rebind_every {
+                    if silence.silent() && !self.socket_held() && now.saturating_duration_since(last_rebind) >= timing.rebind_every {
                         last_rebind = now;
                         if self.rebind_socket(server).is_ok() {
                             bump(&self.counters.paused_rebinds);
@@ -664,9 +686,14 @@ impl Inner {
                 }
                 () = network.changed_since(changes) => {
                     changes = network.count();
-                    if self.is_current(&connection) {
-                        self.rebind(server);
-                    }
+                    route_changed = true;
+                }
+            }
+            // At once, or at a later tick when a handshake still needs the socket it began on.
+            if route_changed && !self.socket_held() && confirmed(&connection) {
+                route_changed = false;
+                if self.is_current(&connection) {
+                    self.rebind(server);
                 }
             }
         }
@@ -710,7 +737,21 @@ impl Inner {
                 Err(_) => continue,
             };
             bump(&self.counters.probes_started);
-            let Ok(Ok(fresh)) = tokio::time::timeout(timing.probe_handshake, connecting).await else { continue };
+            self.hold_socket(Some(HANDSHAKE_HOLD.max(old.rtt() * 3)));
+            let handshake = tokio::time::timeout(timing.probe_handshake, connecting).await;
+            let Ok(Ok(fresh)) = handshake else {
+                self.hold_socket(None);
+                continue;
+            };
+            let wait = CONFIRM_LIMIT.max(fresh.rtt() * 4);
+            self.hold_socket(Some(wait));
+            let usable = confirmed_within(&fresh, wait).await;
+            self.hold_socket(None);
+            if !usable {
+                tracing::info!("the server did not confirm a probe's handshake; trying again");
+                fresh.close(CLIENT_CLOSED, b"not confirmed");
+                continue;
+            }
             tracing::info!("a probe reached the server while the connection is paused");
             tokio::time::sleep(timing.probe_confirm).await;
             if !*self.paused.borrow() || old.close_reason().is_some() {
@@ -724,6 +765,23 @@ impl Inner {
             return;
         }
     }
+}
+
+/// Whether the server confirmed the handshake. Complete on the client is not enough: a server that
+/// gets the client's last part from another address than the handshake began at ignores it, and
+/// the connection is dead from the start.
+fn confirmed(connection: &Connection) -> bool {
+    connection.stats().frame_rx.handshake_done > 0
+}
+
+/// Waits for [`confirmed`], at most `limit` (`quinn` has no event for it).
+async fn confirmed_within(connection: &Connection, limit: Duration) -> bool {
+    let wait = async {
+        while !confirmed(connection) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(limit, wait).await.is_ok()
 }
 
 /// The session stream as IronRDP reads and writes it.

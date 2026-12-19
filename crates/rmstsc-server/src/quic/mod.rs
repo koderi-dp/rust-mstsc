@@ -280,7 +280,7 @@ impl LinkState {
         self.code.lock().ok().and_then(|c| *c)
     }
 
-    fn set_kill(&self, kill: &Arc<KillSwitch>) {
+    pub fn set_kill(&self, kill: &Arc<KillSwitch>) {
         if let Ok(mut slot) = self.kill.lock() {
             *slot = Arc::downgrade(kill);
         }
