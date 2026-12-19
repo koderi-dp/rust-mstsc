@@ -63,6 +63,12 @@ const LATE_HANDSHAKE_LIMIT: Duration = Duration::from_secs(10);
 const CLOSE_WAIT: Duration = Duration::from_millis(1500);
 /// The close code the client sends: it ended the connection itself.
 const CLIENT_CLOSED: VarInt = VarInt::from_u32(0);
+
+/// The UDP socket's receive buffer. Windows' default is 64 KB: a picture of some hundred kilobytes
+/// that arrives in bursts overflows it, the server takes the packets for lost in the network, and
+/// its congestion window stays small on a link with plenty of room (measured on 2026-12-19). Two
+/// megabytes are 70 ms at 230 Mbit/s.
+const RECEIVE_BUFFER: usize = 2 << 20;
 /// How old a probe's connection may be when IronRDP asks for a stream: the server closes a
 /// connection that opens no session stream within 5 s of its handshake.
 const PREPARED_LIMIT: Duration = Duration::from_secs(4);
@@ -490,8 +496,8 @@ impl Inner {
         if let Some(endpoint) = slot {
             return Ok(endpoint.clone());
         }
-        let any: SocketAddr = if server.is_ipv4() { (Ipv4Addr::UNSPECIFIED, 0).into() } else { (Ipv6Addr::UNSPECIFIED, 0).into() };
-        let endpoint = Endpoint::client(any)?;
+        let socket = socket_towards(server)?;
+        let endpoint = Endpoint::new(quinn::EndpointConfig::default(), None, socket, Arc::new(quinn::TokioRuntime))?;
         *slot = Some(endpoint.clone());
         Ok(endpoint)
     }
@@ -682,8 +688,7 @@ impl Inner {
     }
 
     fn rebind_socket(&self, server: SocketAddr) -> io::Result<()> {
-        let any: SocketAddr = if server.is_ipv4() { (Ipv4Addr::UNSPECIFIED, 0).into() } else { (Ipv6Addr::UNSPECIFIED, 0).into() };
-        self.endpoint_for(server)?.rebind(std::net::UdpSocket::bind(any)?)
+        self.endpoint_for(server)?.rebind(socket_towards(server)?)
     }
 
     /// While `old` is paused: fresh handshakes to the server, paced by the backoff rule, each with
@@ -747,9 +752,34 @@ impl AsyncWrite for SessionStream {
     }
 }
 
+/// A UDP socket for an endpoint towards `server`, with a receive buffer of [`RECEIVE_BUFFER`].
+fn socket_towards(server: SocketAddr) -> io::Result<std::net::UdpSocket> {
+    let any: SocketAddr = if server.is_ipv4() { (Ipv4Addr::UNSPECIFIED, 0).into() } else { (Ipv6Addr::UNSPECIFIED, 0).into() };
+    let socket = std::net::UdpSocket::bind(any)?;
+    // Best effort: the system may grant less.
+    if let Err(error) = socket2::SockRef::from(&socket).set_recv_buffer_size(RECEIVE_BUFFER) {
+        tracing::debug!(kind = ?error.kind(), "the QUIC socket keeps the system's receive buffer");
+    }
+    Ok(socket)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_socket_holds_more_than_the_systems_default_buffer() -> io::Result<()> {
+        let size = |socket: &std::net::UdpSocket| socket2::SockRef::from(socket).recv_buffer_size();
+        let default = size(&std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?)?;
+        for server in ["127.0.0.1:4390", "[::1]:4390"] {
+            let Ok(server) = server.parse::<SocketAddr>() else { continue };
+            // No IPv6 on this machine: nothing to check.
+            let Ok(socket) = socket_towards(server) else { continue };
+            let size = size(&socket)?;
+            assert!(size > default, "towards {server}: {size} bytes, the default is {default}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn the_quic_port_is_the_given_one_or_the_rdp_port_plus_a_thousand() {

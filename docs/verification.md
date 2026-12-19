@@ -1070,7 +1070,35 @@ Checked after the fix on the Snapdragon laptop, debug build, Qualcomm GPU encode
 | `rmstsc-server` unit tests | 244 passed, 6 ignored (2 new: one seen failing, every one of 20 changes sharp; one a guard that passed before) |
 | `e2e_frames`, `e2e_server`, once | 13 passed (1 new, seen failing; the same figures as the first run); 51 passed, 1 ignored |
 
-Not checked: `nuck10` with the fix.
+**The second finding of 2026-12-19:** with that fix `nuck10` sent motion frames, but 56 in 40 s
+without a limit (1060 KiB on average), 23 to 34 in 40 s at 5 Mbit/s (573 KiB), and 14 a second in
+the window over Wi-Fi (390 KiB). Reproduced and fixed on the Snapdragon laptop (debug build,
+Qualcomm GPU encoder, 800 x 600 of loud grain, about 230 KB a motion frame at offset 0, through the
+UDP relay, which dropped nothing on the runs without a limit); one run each unless noted:
+
+| Run | Before | After |
+|---|---|---|
+| 2 Mbit/s, queue 20 ms, 20 ms round trip | offset 0 throughout, 5 to 6 frames in 16 s | offset 12 from the third frame |
+| 3 Mbit/s, queue 20 ms, 12 s from the third frame (the new test; 2 runs before, with the wait rule off, 3 after) | offset 2 to 4, 1.2 frames/s, 186 to 195 KiB | offset 12 throughout, 2.1 to 2.3 frames/s, 75 to 91 KiB |
+| 5 Mbit/s, queue 50 ms | offset 12 after 6 s, then 4 frames/s | offset 12 after the first frame, then 4 frames/s |
+| No limit, 20 ms round trip, 14 to 16 s | client's receive buffer 64 KB: 17 packets lost in 8 events, window 230 to 460 KB, offset 2 to 10, 10 to 18 Mbit/s, 10 to 14 frames/s | 2 MB: none lost, window 1.1 to 2.0 MB, offset 0 once settled, 37 Mbit/s, 20 frames/s (the test client's CPU decode is the limit) |
+| No limit, 4 ms round trip, 10 s | 64 KB (with the new rate rule): 57 lost in 10 events, offset 4 to 10, 14 to 21 Mbit/s | 2 MB: none lost, offset 0 to 4, 31 to 35 Mbit/s |
+
+| Check | Result |
+|---|---|
+| `just check` (x64 and ARM64, clippy `-D warnings`) | pass |
+| `rmstsc-server` unit tests | 250 passed, 6 ignored (6 new, 3 seen failing) |
+| `rmstsc-session` unit tests | 135 passed (1 new, seen failing) |
+| `e2e_frames` | 14 passed (1 new, seen failing). The full run before it failed one test: `after_a_pause_the_quality_is_back_within_five_seconds` |
+
+**`after_a_pause_the_quality_is_back_within_five_seconds` is unreliable**, with and without these
+fixes. Run by itself: 3 of 7 runs over 5 s with both fixes switched off, 0 of 7 with only the 2 MB
+buffer, 1 of 7 with only the wait rule, 1 of 7 with both, and 4 of 8 with both as committed (the
+wait after a restart frame is left out, which was meant to help and did not show that it does).
+The samples are too small to tell these apart, so a slower return after a pause is not ruled out.
+
+Not checked: `nuck10` with these fixes (so whether the window's 14 frames a second rise, and to
+what); Linux and Windows x64 (CI).
 
 ## Plan 7, task 12: measured under loss (2026-12-18)
 

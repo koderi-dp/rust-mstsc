@@ -894,6 +894,45 @@ async fn a_screen_that_keeps_changing_goes_at_motion_quality_on_a_slow_link() {
     .await;
 }
 
+/// Frames far too large for the link, each taking longer than a second to get through, and a relay
+/// queue too short for the round trip to show it: the motion frames go coarser within a few
+/// frames, and more of them get through. (Found by hand on 2026-12-19: the offset stayed at zero,
+/// because nothing had been sent in the last second whenever the window refused a frame.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frames_that_take_over_a_second_go_coarser_until_they_flow() {
+    let _one = RATE_TESTS.lock().await;
+    limit(async {
+        if let Err(why) = rmstsc_server::h264::hardware_encoder_available(u32::from(WIDTH), u32::from(HEIGHT)) {
+            eprintln!("SKIPPED: no GPU encoder here: {why}");
+            return;
+        }
+        let screen = ClockScreen { grain: true, loud: true, ..ClockScreen::default() };
+        let (_screen, server, relay, _canvas, c) = clock_session_of(screen, true, true).await;
+        relay.set_rate_limit(Some(3_000_000), Duration::from_millis(20));
+        let stats = server.stats.clone();
+        // The first two are sharp; the third goes at motion quality.
+        let start = get(&stats.stream_frames_shown);
+        eventually("the first frames shown", || get(&stats.stream_frames_shown) >= start + 3).await;
+        let (from, frames, bytes) = (Instant::now(), get(&stats.h264_stream_frames), get(&stats.h264_stream_bytes));
+        let mut offsets = Vec::new();
+        while from.elapsed() < Duration::from_secs(12) {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            offsets.push(get(&stats.h264_motion_qp_offset));
+        }
+        let seconds = from.elapsed().as_secs_f64();
+        let frames = get(&stats.h264_stream_frames) - frames;
+        let fps = frames as f64 / seconds;
+        println!(
+            "3 Mbit/s, queue 20 ms, {RATE_ROUND_TRIP:?} round trip: {frames} frames ({fps:.1} a second), {:.0} KiB on average; offset every 500 ms: {offsets:?}",
+            (get(&stats.h264_stream_bytes) - bytes) as f64 / frames.max(1) as f64 / 1024.0
+        );
+        assert!(offsets.iter().all(|o| *o >= 6), "the frames go at half their size or less, and stay so: {offsets:?}");
+        assert!(fps >= 1.5, "they flow: {fps:.1} a second");
+        stop(c).await;
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn when_the_limit_is_lifted_the_quality_returns_within_five_seconds() {
     let _one = RATE_TESTS.lock().await;

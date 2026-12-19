@@ -27,6 +27,12 @@
 //! [`PATH_LOWER_EVERY`], which lets the sender push against the window again. A restart after a
 //! pause starts the offset from zero ([`RateControl::restart`]).
 //!
+//! Where a frame takes longer than that second to get through, nothing was sent in it and the bytes
+//! say nothing, so the wait itself counts too ([`Network::waited`], measured by [`Waits`]): after a
+//! refusal, a motion frame that kept the next one waiting longer than [`LONG_WAIT`] over the lowest
+//! round trip is too large for the link, and the offset rises by as much as would bring it down to
+//! that (half the bytes for every 6 steps of the quantiser), not by one step per such frame.
+//!
 //! Pure: told what happened, and when.
 
 use std::collections::VecDeque;
@@ -55,6 +61,15 @@ pub const HELD_BACK_SPAN: Duration = Duration::from_secs(1);
 /// On the own transport: once calm, the offset steps down by [`RAISE`] this often.
 pub const PATH_LOWER_EVERY: Duration = Duration::from_millis(150);
 
+/// On the own transport: the longest a motion frame may keep the next one waiting for the window
+/// (ten frames a second), over the connection's lowest round trip.
+pub const LONG_WAIT: Duration = Duration::from_millis(100);
+/// This many steps of H.264's quantiser halve a frame, about.
+const HALVING_STEPS: f64 = 6.0;
+/// A sharp frame counts as this many motion frames of the same picture: the GPU encoder's
+/// quantisers (16 and 30) give five by the same rule, whole screens of noise measured two.
+pub const SHARP_SIZE: u32 = 4;
+
 /// What the own transport's frame carrier reports before each frame (plan 7, recommendation 7).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PathReport {
@@ -82,6 +97,10 @@ pub struct Network {
     /// On the own transport: the frame carrier's figures. The window, auto-detect and the frame
     /// acknowledgements of RDP's graphics channel are then not looked at.
     pub path: Option<PathReport>,
+    /// On the own transport: how long the last motion frame kept captures waiting until the client
+    /// had room for this one, less the client's decoding; after a sharp frame a quarter of it
+    /// ([`SHARP_SIZE`]), as a motion frame would have done.
+    pub waited: Option<Duration>,
     /// The acknowledgement window was full since the last frame.
     pub window_was_full: bool,
     /// Auto-detect's round trip and its lowest, in milliseconds.
@@ -102,10 +121,29 @@ impl Network {
         Self { path: Some(path), rtt_ms: ms(path.rtt), baseline_rtt_ms: ms(path.min_rtt), ..Self::default() }
     }
 
+    /// How many times [`LONG_WAIT`] the last motion frame kept this one waiting for the window, if
+    /// longer than that.
+    fn too_long(&self) -> Option<f64> {
+        let path = self.path.filter(|p| p.held_back && p.refused_now)?;
+        let waited = self.waited?.saturating_sub(path.min_rtt);
+        (waited > LONG_WAIT).then(|| waited.as_secs_f64() / LONG_WAIT.as_secs_f64())
+    }
+
+    /// How much the offset rises on congestion: [`RAISE`], or as many of it as bring a frame that
+    /// took too long down to [`LONG_WAIT`].
+    fn raise(&self) -> u8 {
+        let steps = self.too_long().map_or(0.0, |times| (HALVING_STEPS * times.log2()).min(f64::from(MAX_OFFSET)));
+        // At most MAX_OFFSET, and not negative: the cast loses nothing.
+        (steps.ceil() as u8).next_multiple_of(RAISE).max(RAISE)
+    }
+
     /// Why the link counts as congested, if it does, given `sent_bits` in the last second.
     pub fn congestion(&self, sent_bits_per_second: u64) -> Option<&'static str> {
         if self.window_was_full {
             return Some("acknowledgement window full");
+        }
+        if self.too_long().is_some() {
+            return Some("a motion frame took long to get through");
         }
         // The delivered bytes are a bandwidth figure only while the window holds the sender back: a
         // sender that stays under the window never sees it grow. A refusal is a reason once; the
@@ -134,6 +172,50 @@ impl Network {
             return Some("over the measured bandwidth");
         }
         None
+    }
+}
+
+/// How long captures waited for the client's room since the last frame, on the own transport: the
+/// figure behind [`Network::waited`].
+#[derive(Debug, Default)]
+pub struct Waits {
+    /// Since when there is no room.
+    since: Option<Instant>,
+    waited: Duration,
+    /// What the client spent decoding the frames it reported meanwhile.
+    decoding: Duration,
+    /// How many times a motion frame the last one was; `None` while there was none to judge by.
+    size: Option<u32>,
+}
+
+impl Waits {
+    /// A look at `now`: whether the client has room for a frame.
+    pub fn look(&mut self, now: Instant, room: bool) {
+        if !room {
+            self.since.get_or_insert(now);
+        } else if let Some(since) = self.since.take() {
+            self.waited += now.saturating_duration_since(since);
+        }
+    }
+
+    /// The client reported a frame it took `decode` to decode.
+    pub fn decoded(&mut self, decode: Duration) {
+        self.decoding += decode;
+    }
+
+    /// A frame was sent.
+    pub fn sent(&mut self, motion: bool) {
+        *self = Self { size: Some(if motion { 1 } else { SHARP_SIZE }), ..Self::default() };
+    }
+
+    /// The wait ends without a frame (the client shows nothing): it says nothing about the link.
+    pub fn forget(&mut self) {
+        *self = Self::default();
+    }
+
+    /// See [`Network::waited`].
+    pub fn waited(&self) -> Option<Duration> {
+        self.size.map(|size| self.waited.saturating_sub(self.decoding) / size)
     }
 }
 
@@ -182,7 +264,7 @@ impl RateControl {
             Some(why) => {
                 self.congested = Some(now);
                 if self.offset < MAX_OFFSET && since(self.changed) >= RAISE_EVERY {
-                    self.offset = (self.offset + RAISE).min(MAX_OFFSET);
+                    self.offset = (self.offset + network.raise()).min(MAX_OFFSET);
                     self.changed = Some(now);
                     return (self.offset, Some(why));
                 }
@@ -407,6 +489,181 @@ mod tests {
         assert_eq!(link.run(Duration::from_millis(900)), RAISE, "the second after it is no new reason");
         assert_eq!(link.run(Duration::from_millis(900)), RAISE, "nor is it calm yet");
         assert!(link.run(Duration::from_millis(400)) < RAISE, "2 s after it the offset steps down");
+    }
+
+    /// A link that carries `bits` a second with a round trip of 20 ms, whose sender may have
+    /// `window` bytes under way; each frame's size follows the offset (half for every 6, as H.264's
+    /// quantiser has it). A frame that fills the window goes alone, so the next one waits until it
+    /// is through. (Measured so on 2026-12-19: 2560 x 1600, 1 MB a frame.)
+    struct Link {
+        rate: RateControl,
+        now: Instant,
+        /// A motion frame's bytes at offset 0.
+        bytes: f64,
+        bits: f64,
+        window: f64,
+        refused: Option<Instant>,
+        /// When each frame was sent, and its offset.
+        frames: Vec<(Instant, u8)>,
+    }
+
+    const ROUND_TRIP: Duration = Duration::from_millis(20);
+
+    impl Link {
+        fn new(bytes: f64, bits: f64, window: f64) -> Self {
+            Self { rate: RateControl::default(), now: Instant::now(), bytes, bits, window, refused: None, frames: Vec::new() }
+        }
+
+        fn size(&self) -> f64 {
+            self.bytes * 2f64.powf(-f64::from(self.rate.offset()) / 6.0)
+        }
+
+        /// Sends frames back to back (at most 60 a second) for `time`.
+        fn run(&mut self, time: Duration) -> u8 {
+            let end = self.now + time;
+            while self.now < end {
+                let last = self.size();
+                let through = if self.frames.is_empty() { Duration::ZERO } else { Duration::from_secs_f64(last * 8.0 / self.bits) + ROUND_TRIP };
+                let alone = last >= self.window && !self.frames.is_empty();
+                let waited = if alone { through } else { Duration::ZERO };
+                let pace = if alone { through } else { Duration::from_secs_f64(last * 8.0 / self.bits) };
+                self.now += pace.max(FRAME);
+                if alone {
+                    self.refused = Some(self.now);
+                }
+                let second = self.now.checked_sub(Duration::from_secs(1));
+                let recent = self.frames.iter().filter(|(at, _)| second.is_none_or(|from| *at + through > from)).count();
+                let path = PathReport {
+                    held_back: self.refused.is_some_and(|at| self.now - at < HELD_BACK_SPAN),
+                    refused_now: alone,
+                    delivered_bytes: (last * recent as f64) as u64,
+                    unacknowledged_bytes: 0,
+                    rtt: ROUND_TRIP,
+                    min_rtt: ROUND_TRIP,
+                    lost_packets: 0,
+                };
+                self.rate.update(self.now, &Network { waited: Some(waited), ..Network::on_path(path) });
+                self.rate.sent(self.now, self.size() as u64);
+                self.frames.push((self.now, self.rate.offset()));
+            }
+            self.rate.offset()
+        }
+
+        /// Frames a second over the last `time`.
+        fn fps(&self, time: Duration) -> f64 {
+            self.frames.iter().filter(|(at, _)| self.now - *at < time).count() as f64 / time.as_secs_f64()
+        }
+    }
+
+    #[test]
+    fn the_wait_since_the_last_frame_is_counted_without_the_clients_decoding() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut waits = Waits::default();
+        waits.look(at(0), false);
+        waits.look(at(500), true);
+        assert_eq!(waits.waited(), None, "no frame was sent yet");
+        waits.sent(true);
+        assert_eq!(waits.waited(), Some(Duration::ZERO));
+        waits.look(at(1000), false);
+        waits.look(at(1200), false);
+        waits.decoded(Duration::from_millis(80));
+        waits.look(at(1300), true);
+        // The screen is still for a while: no wait.
+        waits.look(at(9000), true);
+        assert_eq!(waits.waited(), Some(Duration::from_millis(220)));
+        waits.sent(false);
+        waits.look(at(9100), false);
+        waits.look(at(9900), true);
+        assert_eq!(waits.waited(), Some(Duration::from_millis(200)), "a sharp frame: a motion one would have taken a quarter");
+        // The client showed nothing while it had no room.
+        waits.sent(true);
+        waits.look(at(10_000), false);
+        waits.forget();
+        waits.look(at(99_000), true);
+        assert_eq!(waits.waited(), None);
+    }
+
+    /// A refusal, nothing sent in the last second, one huge frame delivered in it.
+    fn huge_frame_through(waited: Duration) -> Network {
+        let path = PathReport {
+            held_back: true,
+            refused_now: true,
+            delivered_bytes: 1_085_440,
+            unacknowledged_bytes: 0,
+            rtt: ROUND_TRIP,
+            min_rtt: ROUND_TRIP,
+            lost_packets: 0,
+        };
+        Network { waited: Some(waited), ..Network::on_path(path) }
+    }
+
+    #[test]
+    fn a_frame_that_took_over_a_second_raises_the_offset() {
+        let mut rate = RateControl::default();
+        let start = Instant::now();
+        rate.sent(start, 1_085_440);
+        let now = start + Duration::from_millis(1500);
+        assert_eq!(rate.bits_per_second(now), 0, "nothing sent in the last second");
+        let (offset, why) = rate.update(now, &huge_frame_through(Duration::from_millis(1480)));
+        assert!(offset > 0, "the offset rises");
+        assert_eq!(offset, MAX_OFFSET, "far too large: all the way at once");
+        assert!(why.is_some());
+    }
+
+    #[test]
+    fn the_raise_fits_how_long_the_frame_kept_the_next_one_waiting() {
+        let raised = |waited: u64| RateControl::default().update(Instant::now(), &huge_frame_through(ROUND_TRIP + Duration::from_millis(waited))).0;
+        // Twice the time a frame may take: half its size, which is 6 steps of the quantiser.
+        assert_eq!(raised(200), 6);
+        assert_eq!(raised(130), 4);
+        assert_eq!(raised(101), RAISE, "at least one step");
+        assert_eq!(raised(400), 12);
+        // Not long: what was sent against what came through decides, and nothing was sent.
+        assert_eq!(raised(99), 0);
+    }
+
+    #[test]
+    fn frames_far_too_large_for_the_link_get_small_within_three_frames() {
+        // 1 MB a frame at 5 Mbit/s: 1.7 s each, then a quarter of it.
+        let mut link = Link::new(1_085_440.0, 5_000_000.0, 60_000.0);
+        link.run(Duration::from_secs(20));
+        assert!(link.frames[..4].iter().any(|(_, offset)| *offset == MAX_OFFSET), "{:?}", &link.frames[..4]);
+        assert!(link.fps(Duration::from_secs(10)) >= 2.0, "{} frames a second", link.fps(Duration::from_secs(10)));
+        assert!(link.frames[4..].iter().all(|(_, offset)| *offset == MAX_OFFSET), "and they stay so: the link has no room");
+    }
+
+    #[test]
+    fn the_offset_settles_where_the_frames_fit_and_comes_down_when_the_link_has_room() {
+        // Frames of 200 KB at 8 Mbit/s: 220 ms each. Four steps coarser they fit the window.
+        let mut link = Link::new(200_000.0, 8_000_000.0, 100_000.0);
+        link.run(Duration::from_secs(10));
+        let from = link.frames.len();
+        link.run(Duration::from_secs(20));
+        let settled: Vec<u8> = link.frames[from..].iter().map(|(_, offset)| *offset).collect();
+        let (low, high) = settled.iter().fold((MAX_OFFSET, 0), |(low, high), o| (low.min(*o), high.max(*o)));
+        assert!(low > 0 && high - low <= 2 * RAISE, "between {low} and {high}");
+        // Room again.
+        (link.bits, link.window) = (200_000_000.0, 2_000_000.0);
+        assert_eq!(link.run(Duration::from_secs(5)), 0, "back at zero within 5 s");
+        assert!(link.fps(Duration::from_secs(1)) > 55.0);
+    }
+
+    #[test]
+    fn a_fast_link_is_never_made_coarser_by_waits() {
+        // 390 KB a frame at 230 Mbit/s, each larger than the window: 14 ms and the round trip.
+        let mut link = Link::new(390_000.0, 230_000_000.0, 300_000.0);
+        link.rate.sent(link.now, 0);
+        for _ in 0..200 {
+            link.now += Duration::from_millis(1100);
+            // A large change now and then: the window refused for a moment, nothing else was sent.
+            assert_eq!(link.rate.update(link.now, &huge_frame_through(Duration::from_millis(34))), (0, None));
+            link.rate.sent(link.now, 390_000);
+        }
+        // A long wait that the window had no part in (the client's reports, four frames awaited).
+        let mut waiting = huge_frame_through(Duration::from_secs(1));
+        waiting.path = waiting.path.map(|p| PathReport { held_back: false, refused_now: false, ..p });
+        assert_eq!(link.rate.update(link.now + Duration::from_secs(5), &waiting), (0, None));
     }
 
     #[test]

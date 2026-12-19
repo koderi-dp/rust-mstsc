@@ -1292,8 +1292,31 @@ small and single changes, which passed before) and
 `a_screen_that_keeps_changing_goes_at_motion_quality_on_a_slow_link` in `e2e_frames.rs`, seen
 failing. Left as it is: a session's first frame is still sharp, and so is the first change after
 it, so on a slow link a screen that moves from the start shows two slow frames first. An area that
-is still beside one that moves is sharpened later while the client often has no room. Not yet
-measured again on `nuck10`.
+is still beside one that moves is sharpened later while the client often has no room.
+
+Measured again on `nuck10` the same day: motion quality, but 56 frames in 40 s without a limit and
+23 to 34 at 5 Mbit/s, and 14 frames a second in the window over Wi-Fi. Two causes, both reproduced
+on the laptop and fixed. (1) The offset did not rise when a frame took over a second to get
+through: a refusal counted only if the bytes sent in the last second passed four fifths of those
+delivered, and nothing had been sent in that second. Now the wait itself counts
+(`Network::waited`, measured by `Waits` in `rate.rs`): after a refusal by the window, a motion
+frame that kept the next one waiting over 100 ms more than the lowest round trip, the client's
+decoding left out, raises the offset by six steps for each halving it needs to get down to that
+(a sharp frame counts as four motion frames). Going down again is as before. (2) The client's UDP
+socket had Windows' default receive buffer of 64 KB: a large frame's packets arrive in bursts and
+overflowed it, the server took them for lost in the network, and quinn's Cubic window fell and
+grew back slowly on a link with plenty of room. The client's QUIC socket now asks for 2 MB, after
+a change of route too. The relay was not at fault (it has had 4 MB buffers and dropped nothing),
+and the congestion controller is unchanged. Tests: 6 new in `rate.rs` (3 seen failing; a guard
+for fast links, one for the settled offset coming down, which passed before, and one for
+`Waits`), `the_socket_holds_more_than_the_systems_default_buffer` in `rmstsc-session`, seen
+failing, and `frames_that_take_over_a_second_go_coarser_until_they_flow` in `e2e_frames.rs`, seen
+failing with the wait rule off. Note for reading the client's log: its QP 34 is the motion step's
+nominal bound from the frame header; the GPU encoder's quantiser is 30 plus the offset, and only
+the server's debug log has the offset. Not covered by a test: the losses by the small buffer
+(only the buffer's size is checked). Open: `after_a_pause_the_quality_is_back_within_five_seconds`
+misses its 5 s in some runs, before these fixes as well as after (figures in
+`docs/verification.md`). Not yet measured again on `nuck10`.
 
 ### Task 12: Measured under loss; the decision on datagrams; the default
 
