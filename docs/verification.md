@@ -1246,6 +1246,24 @@ still fails it.
 Not checked: the real Remote Desktop service and display driver, the times of 75 s and 60 s
 themselves, `nuck10` by hand; Linux and Windows x64 (CI).
 
+## Plan 7: the hand-check session prepared (2026-12-19)
+
+Scripts in `scripts/nuck10/` for the hand checks still open (`docs/hand-checks/plan7.md`), and a
+small program `rmstsc-chaos-relay` (`crates/rmstsc-chaos/src/bin/relay.rs`: the TCP and UDP chaos
+relays on loopback in front of a real server, with a rate limit, delay and queue). Nothing that
+changes `nuck10` was run.
+
+| Check | Result |
+|---|---|
+| Every script parsed with `[System.Management.Automation.Language.Parser]::ParseFile` | No errors |
+| `snapshot.ps1 -Name trial-prepare-20261219` against `nuck10` (read-only, 30 s) | 13 comparisons and 2 informational files written; the provider's class, `C:\ProgramData\IronRDPDisplay`, `C:\ProgramData\rmstsc-server` and the Ctrl+Alt+Del policy absent, two `rmstsc-server` rules for 3390; no session of `test` |
+| `compare.ps1` of that snapshot with itself | 13 of 13 the same |
+| The read-only helpers against `nuck10`: the standalone server's certificate fingerprint, its log's length and tail, Windows' session log | Fingerprint `a8cf36f9...` as noted before; the rest read |
+| `cargo test -p rmstsc-chaos --bin rmstsc-chaos-relay`; the relay run for 2 s | 2 passed (its arguments); it printed both ports and its counters |
+
+Not run: the cut, the connect times, the limited link, the window, the motion, the deploy and the
+service's install and uninstall; their log parsing was checked only on a sample line.
+
 ## Hardware inventory
 
 For plans 2, 3, 5 and 8. Reported only; no code uses it yet.

@@ -18,6 +18,7 @@ documents, kept up to date as the work goes on, have plain names. Background wri
 | `reference.md` | Prerequisites, build, run, flags, exit codes, the test host `nuck10` |
 | `verification.md` | What was run where, with results; the hardware inventory |
 | `ironrdp-fork.md` | What our IronRDP fork adds, commit by commit |
+| `hand-checks/plan7.md` | Plan 7's hand checks on `nuck10`: who does what, in order (scripts in `scripts/nuck10/`) |
 
 ## Plans (task level)
 
