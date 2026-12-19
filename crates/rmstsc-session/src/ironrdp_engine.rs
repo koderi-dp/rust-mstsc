@@ -249,8 +249,8 @@ pub enum UdpOffer {
 /// send H.264 (AVC444v2); without it the host sends ClearCodec and RemoteFX Progressive. No 10.1
 /// and no 10.7, and no `AVC420_ENABLED` in 8.1, as in mstsc.
 ///
-/// Source: static analysis of mstscax.dll 10.0.26100 (2026-12-10), recorded in task 2 of
-/// docs/superpowers/plans/2026-12-10-hardware-decode.md. IronRDP still drops the AVC sets when no
+/// Source: static analysis of mstscax.dll 10.0.26100 (2026-12-10), see
+/// docs/measurements.md. IronRDP still drops the AVC sets when no
 /// H.264 decoder is available.
 fn mstsc_graphics_capabilities() -> Vec<CapabilitySet> {
     let thin_client = CapabilitiesV104Flags::SMALL_CACHE | CapabilitiesV104Flags::AVC_THIN_CLIENT;

@@ -187,8 +187,7 @@ reconnect, the three release archives of `v0.1.0` (built, not downloaded and run
 ## Plan 3: hardware decode on Windows ARM64 (2026-12-10 and 2026-12-11)
 
 Snapdragon laptop (Adreno X2-90) against the test VM (`nuck10.lan`, Windows 11, pinned
-certificate), window client. Details and the tables behind these rows are in
-`docs/superpowers/plans/2026-12-10-hardware-decode.md`.
+certificate), window client. See the [original measurements](https://github.com/koderi-dp/rust-mstsc/tree/2d7af99a975fcdcacbb8450a36e672d5fde3816d/docs) and [collected tables](measurements.md).
 
 | What | Result |
 |---|---|
@@ -215,8 +214,7 @@ frames per second with GPU decode over UDP; one of four default runs ended by th
 
 Merged into `master` on 2026-12-12 (pull request 9, merge commit `9249eb1`); IronRDP from
 the fork at `4af131df` (the first tables below were measured at `658bf387`). Server: `rmstsc-server` on `nuck10` (inventory below), started in the
-desktop session; client: the Snapdragon laptop. Details and the tables behind these rows are in
-`docs/superpowers/plans/2026-12-11-standalone-server.md`.
+desktop session; client: the Snapdragon laptop. See the [original measurements](https://github.com/koderi-dp/rust-mstsc/tree/2d7af99a975fcdcacbb8450a36e672d5fde3816d/docs) and [collected tables](measurements.md).
 
 Automated checks:
 

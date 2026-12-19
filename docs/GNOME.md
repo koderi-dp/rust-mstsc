@@ -1,4 +1,4 @@
-# Server on GNOME Implementation Plan (plan 9)
+# GNOME server design and feasibility checks (Plan 9)
 
 > **Status: draft for approval (2026-12-19). No product code has been written and nothing has
 > been run on a GNOME machine.** Everything under "Facts checked" was read in the sources named
@@ -25,6 +25,10 @@ per second and a 3 to 5 ms round trip, with H.264 from the GPU.
 
 No change to GDM, Mutter or GNOME Shell is planned. If a gate shows one is needed, it is a
 decision for the user before any patch is written (see "Later").
+
+[GitHub milestone](https://github.com/koderi-dp/rust-mstsc/milestone/8) tracks scope and progress.
+The numbered tasks below describe design constraints and validation procedures.
+They do not indicate completion.
 
 ## In scope
 
@@ -156,7 +160,7 @@ keeps NLA; only the Linux server offers this mode.
 
 ## Global constraints
 
-- The rules in `CLAUDE.md` hold. A password never reaches arguments, logs, metrics or debug
+- The rules in `AGENTS.md` hold. A password never reaches arguments, logs, metrics or debug
   output; it is held in a `Secret`, given to PAM once and wiped. A wrong password is never
   retried. The reconnect cookie stays inside IronRDP.
 - `unsafe` only in `rmstsc-platform` (and the fork's native encoder crate, under the fork's
@@ -312,7 +316,7 @@ disconnect. Failing test first: restore after a killed agent.
 By hand on the test machine, with our client and with mstsc: the lifecycle in both directions
 (local then remote, remote then local), a drop of 10 s and of 75 s, a killed client, 60 frames
 per second and the round trip, sound, clipboard, resize, 150%. `docs/verification.md`,
-`docs/reference.md` (install, the PAM file, the firewall), `CLAUDE.md` (state, rules, what is
+`docs/reference.md` (install, the PAM file, the firewall), `AGENTS.md` (state, rules, what is
 easy to get wrong).
 
 ## Open risks

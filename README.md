@@ -47,11 +47,15 @@ just test    # unit tests
 just e2e     # reconnect and server tests, partly through a fault-injecting proxy
 ```
 
+## Development
+
+[Open issues](https://github.com/koderi-dp/rust-mstsc/issues) · [Milestones](https://github.com/koderi-dp/rust-mstsc/milestones) · [Development guide](docs/DEVELOPMENT.md) · [Testing](docs/TESTING.md) · [Benchmarks](docs/BENCHMARKS.md)
+
 ## More
 
 - [Reference](docs/reference.md): prerequisites in detail, all options, certificates, exit codes,
   the server.
-- [Roadmap](docs/05-roadmap.md): what is planned and why.
+- [Roadmap](docs/ROADMAP.md): what is planned and why.
 - [Verification](docs/verification.md): what has been tested, on which machines.
 
 ## Licence
