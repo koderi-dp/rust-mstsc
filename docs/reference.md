@@ -199,6 +199,17 @@ Install does not restart TermService. It says that a restart is needed; the rest
 
 `rmstsc-server recover` removes only the listener `RMSTSC-Tcp`, and only if it loads our provider. It needs neither the service nor the record. Run it first, over SSH, if remote logons stop working, then restart TermService (or pass `--restart-termservice`). `uninstall` still removes the rest afterwards.
 
+## The own transport (plan 7)
+
+Between our client and our server the whole RDP session can run inside one QUIC connection (TLS 1.3 over UDP). Off by default; it needs `--own-transport` on both sides.
+
+- Flags, the same on `rmstsc`, `rmstsc-gui`, `rmstsc-server` and `rmstsc-server install`: `--own-transport`, `--no-own-transport` (the default for now), `--quic-port <PORT>` (default: the RDP port plus 1000, so 4390 for the standalone server and 4391 for the service).
+- Firewall: inbound UDP on that port. `rmstsc-server install --firewall --own-transport` adds the rule `rmstsc-server-QUIC-In` and `uninstall --firewall` removes it. For the standalone server add it by hand, like the other two.
+- The client waits 400 ms for QUIC (1.5 s for a server that answered it before), then connects by TCP and stays on TCP for that server for 5 minutes. The logon happens only after that choice.
+- A silent connection is paused after 3 s and kept for 75 s; a paused connection never logs on. A longer drop ends in an ordinary reconnect.
+- Metrics (`--metrics`): `transport` and `transports`, `round_trip_ms_min`, `round_trip_ms_last`, `bytes_in`, `bytes_out`, `lost_packets`, `pauses_ms`. In the window: the NETWORK rows of the info panel.
+- Measuring it under delay and loss: `just loss` (about 45 minutes). Hand checks against the test machine: `docs/hand-checks/plan7.md`.
+
 ## Manual check against a real Windows host
 
 1. Start a session with `--metrics metrics.json` and no `--duration`.

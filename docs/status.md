@@ -56,7 +56,7 @@ congested link. Open: AVC444 (coloured thin text), no bandwidth figure for
 rate control while graphics go over UDP, a Linux implementation.
 
 Plan 6 (server on real Windows sessions,
-`docs/plans/06-windows-sessions.md`) is done on its branch (2026-12-15).
+`docs/plans/06-windows-sessions.md`) is merged into `master` (2026-12-15).
 `rmstsc-server install` registers a service, a listener of Windows' Remote Desktop service
 (`RMSTSC-Tcp`, port 3391), IronRDP's protocol provider and its display driver; `uninstall`
 removes exactly those, `recover` only the listener. Each logon becomes a Windows session of
@@ -76,6 +76,26 @@ way round, until it is logged off; a client closed while unread data is in its s
 taken for a dropped link (the session then waits out the 60 s grace period). Later: an Inno
 Setup installer, a signature for other people's machines, proposing the fork's changes
 upstream.
+
+Plan 7 (own transport, `docs/plans/07-own-transport.md`) is done (2026-12-19). Between our
+client and our server the whole RDP session can run inside one QUIC connection, with input and
+picture on streams of their own; `--own-transport` on both sides turns it on, it is off by
+default, and where UDP is blocked the client falls back to TCP. Checked by hand on `nuck10` in
+both server modes (`docs/verification.md`, "Plan 7: the hand checks"): connecting, the fallback,
+a link cut of 26 s and Wi-Fi off for 48 s without a reconnect, a cut of 96 s that rejoins the
+same Windows session, takeover, sign-out, clipboard, sound, a resolution change, install and
+uninstall against a snapshot. Not checked: Wi-Fi to a cable, the lock screen over it, half an
+hour of ordinary use, Linux and x64 clients by hand.
+
+Why it is not the default yet: a full screen of new random text at 2560 x 1600 (400 KB a frame)
+runs at about 34 frames a second over Wi-Fi, the target being 60; and at a 50 ms round trip with
+packet loss the frame rate falls far under its target. Datagrams with repair data (task 15) are
+postponed; the cheaper first step there is more frames in flight.
+
+Limits: after a drop longer than 75 s the client may come back over TCP for that session (QUIC
+was not answered while the link was down, which it remembers for 5 minutes); the first frame of a
+session, and the first change after the screen was still, are sent sharp, which takes seconds on
+a link of a few Mbit/s.
 
 ## Known limits of the transport (from plan 4)
 
@@ -98,9 +118,3 @@ upstream.
   panel's traffic rows describe only the TCP connection; the round trip has
   a row per transport (the UDP transport's own estimate, and TCP's lowest
   and smoothed values from the OS).
-
-
-Plan 7 (own transport, `docs/plans/07-own-transport.md`) is in progress on
-its branch: the `quinn` gate, UDP faults in the chaos proxy, the two fork changes and the
-server's QUIC listener (`--own-transport`, off by default) are done; the client's choice of QUIC
-with the fallback to TCP is next. Each task's state is in the plan.

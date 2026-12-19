@@ -38,6 +38,8 @@ just e2e     # end-to-end client and server tests (host architecture only)
 ## Rules
 
 - A wrong password must never be retried; retries can lock the account.
+- A paused connection never logs on. The client chooses between QUIC and TCP before the logon, so
+  one attempt is one logon.
 - The password never reaches arguments, logs, metrics or debug output. The CLI reads it only
   from `RMSTSC_PASSWORD`. The window holds it only in a `Secret` and stores it only when
   "Remember password" is ticked, then only in Windows Credential Manager. The service hands it
