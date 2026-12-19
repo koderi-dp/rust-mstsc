@@ -4,8 +4,9 @@
 > been run on a GNOME machine.** Everything under "Facts checked" was read in the sources named
 > there, not tried. Tasks 1 to 3 are gates that try it; the tasks after them assume the gates
 > pass and are rewritten if one does not. **Decided by the user (2026-12-19): the logon is TLS
-> with PAM, the port is 3391, the test machine runs Ubuntu 26.10.** The other decisions at the
-> end are open and belong to the user.
+> with PAM, the port is 3391, the test machine runs Ubuntu 26.10, monitors that cannot be
+> turned off show the lock screen, and the work starts after plan 7.** Which machine and GPU
+> is still open.
 
 **Goal:** `rmstsc-server` runs on a Linux machine with GNOME 50 or later and behaves towards
 the user as Windows' Remote Desktop does. A logon with the user's name and password:
@@ -192,8 +193,9 @@ Logged on at the machine, session locked. From SSH as that user and as root:
 - logind `Lock` locks; what the agent sees then.
 
 **Passes when** all of it works without touching GNOME's sources. If monitors cannot be turned
-off this way, the fallback to decide on is the monitors staying on and showing the lock screen
-or a blank picture.
+off this way, the work goes on with the monitors staying on and showing the lock screen
+(decision 4); the gate then also tries whether that can be done while the session is in use
+through the client.
 
 ### Task 2: Gate: start a session on the seat
 
@@ -351,11 +353,11 @@ Taken by the user on 2026-12-19:
 2. **The test machine runs Ubuntu 26.10.** Fedora is not tried in this plan.
 3. **The port is 3391**, as on Windows.
 
+4. **Monitors that cannot be turned off** (if gate 1 says so): go on, with the lock screen
+   showing on them.
+5. **The plan's place: after plan 7.** It depends on plans 5 and 6.
+
 Still open (the user):
 
-4. **Which machine and which GPU.** A physical machine with a monitor and VA-API; nothing here
+6. **Which machine and which GPU.** A physical machine with a monitor and VA-API; nothing here
    runs in WSL. The gates cannot start without it.
-5. **Monitors that cannot be turned off** (if gate 1 says so): stop, or go on with the lock
-   screen showing on them.
-6. **The plan's place.** It is written as plan 9 and depends on plans 5 and 6. Whether it comes
-   before plan 7.
