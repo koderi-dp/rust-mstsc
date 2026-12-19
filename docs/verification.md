@@ -1406,3 +1406,23 @@ The picture's return is read from summaries written once a second, so it is good
 Not checked: Wi-Fi to a cable (the laptop has no network port), the lock screen over the own
 transport (Windows offers no Lock in the session's Start menu), `--no-own-transport` in the
 window, 30 minutes of ordinary use.
+
+## The lab scripts replaced by one Python tool (2026-12-19)
+
+The thirteen PowerShell scripts of the plan 7 hand checks are now `tools/lab.py`, one file on
+Python's standard library, one subcommand per script (`python tools/lab.py --help`). The test
+host's name, address, SSH account and key and the test account come from an untracked `lab.toml`
+(template `tools/lab.example.toml`), so the repository names no machine. Run folders moved to
+`target/lab-runs`, snapshots to `target/lab-snapshots`; what the tool creates on the test host
+keeps its old names. `docs/hand-checks/plan7.md` lists the new commands. On the laptop (ARM64,
+Python 3.13), before the scripts were removed:
+
+| Check | Result |
+|---|---|
+| `python -m unittest discover -s tools -p "test_lab.py"` (settings, the password file and the child's environment, quoting, the bootstrap, client arguments, log parsing, `compare`, the command line, a guard against machine details) | 43 pass; the first 42 seen failing before the tool was written |
+| The remote scripts of the old and the new, both run with the SSH step replaced by a recorder (deploy and its restore, motion, unblock, snapshot, the service's install and uninstall, the fingerprint, the cut's block and unblock, the log reads, Windows' session log) | 64 of 68 byte for byte the same; the other 4 differ only where an error message named a removed script. The comparison found the motion writer written with LF where the old wrote CRLF; fixed |
+| `python -m py_compile tools/lab.py`; `--help` of the tool and of each subcommand | Pass |
+
+Nothing was run against the test host. Not checked: any subcommand end to end, the summaries of
+`cut`, `connect-times`, `headless`, `window` and `limited-link` against real client logs, the
+laptop's address watch (a local Windows PowerShell), and Ctrl+C during a cut.
