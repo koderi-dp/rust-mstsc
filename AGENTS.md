@@ -18,7 +18,15 @@ exists. Record test scope, revision, limitations and any follow-up issues.
 Update technical docs with changes and the roadmap when direction changes.
 Keep implementation checklists in GitHub and avoid parallel planning folders.
 
+Use one checkout and one active branch at a time. Keep build artifacts in
+its target directory. Only use a temporary short path for FTK1011, record it
+and clean it up after merge. Keep commits focused and go through a PR.
+
 ## Engineering rules
+
+- Select QUIC or TCP before authentication. One attempt means one logon.
+  Paused sessions never log on. Configure quinn with explicit aws-lc-rs
+  and early data disabled.
 
 - A wrong password must never be retried; retries can lock the account.
 - The password must never reach arguments, logs, metrics or debug output.

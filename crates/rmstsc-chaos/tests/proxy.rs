@@ -236,3 +236,49 @@ async fn records_what_each_client_sent() {
     // Only the client's side is recorded, per connection in the order they were accepted.
     assert_eq!(proxy.client_bytes(), vec![b"hello".to_vec(), b"world".to_vec()]);
 }
+
+/// A fixed delay each way: an echo takes both delays, the bytes keep their order, and a large
+/// transfer is not slowed to one buffer per delay.
+#[tokio::test]
+async fn a_delay_each_way_holds_every_byte_that_long_in_order() {
+    let upstream = echo_server().await;
+    let proxy = ChaosProxy::start(upstream).await.unwrap();
+    proxy.set_delay(Duration::from_millis(30), Duration::from_millis(20));
+    let mut client = TcpStream::connect(proxy.addr()).await.unwrap();
+
+    let started = tokio::time::Instant::now();
+    client.write_all(b"ping").await.unwrap();
+    let mut buf = [0u8; 4];
+    timeout(Duration::from_secs(2), client.read_exact(&mut buf)).await.unwrap().unwrap();
+    let took = started.elapsed();
+    assert_eq!(&buf, b"ping");
+    assert!(took >= Duration::from_millis(50), "both delays: {took:?}");
+    assert!(took < Duration::from_millis(150), "not much more: {took:?}");
+
+    // 4 MB both ways through the delays: in order, and in far less than 512 delays.
+    let data: Vec<u8> = (0..4 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let (mut read, mut write) = client.into_split();
+    let sent = data.clone();
+    let writer = tokio::spawn(async move { write.write_all(&sent).await.unwrap() });
+    let started = tokio::time::Instant::now();
+    let mut back = vec![0u8; data.len()];
+    timeout(Duration::from_secs(10), read.read_exact(&mut back)).await.unwrap().unwrap();
+    writer.await.unwrap();
+    assert!(back == data, "every byte back, in order");
+    assert!(started.elapsed() < Duration::from_secs(3), "the delay does not limit the rate: {:?}", started.elapsed());
+}
+
+#[tokio::test]
+async fn the_delay_applies_to_connections_accepted_after_it_is_set() {
+    let upstream = echo_server().await;
+    let proxy = ChaosProxy::start(upstream).await.unwrap();
+    let mut before = TcpStream::connect(proxy.addr()).await.unwrap();
+    before.write_all(b"a").await.unwrap();
+    let mut buf = [0u8; 1];
+    before.read_exact(&mut buf).await.unwrap();
+    proxy.set_delay(Duration::from_millis(100), Duration::from_millis(100));
+    let started = tokio::time::Instant::now();
+    before.write_all(b"b").await.unwrap();
+    before.read_exact(&mut buf).await.unwrap();
+    assert!(started.elapsed() < Duration::from_millis(100), "an open connection keeps its delay: {:?}", started.elapsed());
+}

@@ -28,6 +28,10 @@ enum Step {
     WaitForBreak,
     /// Reports a rejected certificate with this first fingerprint byte.
     CertificateRejected(u8),
+    /// The connection went silent (the own transport's pause).
+    Paused,
+    /// Packets arrive again on the same connection.
+    Resumed,
 }
 
 /// Input received by the fake engine: (zero-based engine run, resize width used as a marker, or
@@ -106,6 +110,8 @@ impl Engine for ScriptedEngine {
                         }
                     }
                     Step::WaitForBreak => broken.notified().await,
+                    Step::Paused => drop(events.send(EngineEvent::Paused).await),
+                    Step::Resumed => drop(events.send(EngineEvent::Resumed).await),
                     Step::CertificateRejected(first) => {
                         let mut certificate = rmstsc_session::ServerCertificate::describe(b"certificate", "UnknownIssuer", std::time::SystemTime::now());
                         certificate.sha256[0] = first;
@@ -190,6 +196,8 @@ fn label_all(e: &SessionEvent) -> Option<String> {
         SessionEvent::Pointer(PointerEvent::Position { x, y }) => format!("pointer:{x},{y}"),
         SessionEvent::Pointer(_) => "pointer:other".into(),
         SessionEvent::CertificateRejected(c) => format!("certificate:{:02x}", c.sha256[0]),
+        SessionEvent::Paused => "paused".into(),
+        SessionEvent::Resumed => "resumed".into(),
         SessionEvent::Stopped(r) => format!("stopped:{r:?}"),
     })
 }
@@ -799,4 +807,130 @@ async fn a_failed_resume_after_a_display_reset_is_never_retried_with_the_passwor
     assert_eq!(answers, [true, false]);
     assert_eq!(labels, ["reconnecting:1", "stopped:AuthFailed"]);
     assert_eq!(h.starts.load(Ordering::SeqCst), 1);
+}
+
+/// Limits under which a pause counted as an attempt or as part of an outage would stop the session:
+/// one attempt per outage, an outage of at most 10 s, and no connection stable enough to start the
+/// count over.
+fn tight_limits() -> Limits {
+    Limits { max_attempts: 1, initial_attempts: 1, max_outage: s(10), stable_after: s(100_000) }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pause_counts_no_attempt_and_no_outage() {
+    // Two pauses of a minute each inside one connection, then a real drop: its cookie reconnect is
+    // still the outage's first attempt, and the outage starts at the drop, not at the first pause.
+    let mut h = setup_full(Backoff::default(), tight_limits(), vec![vec![
+        Step::Connected,
+        Step::Paused,
+        Step::Wait(s(60)),
+        Step::Resumed,
+        Step::Wait(s(1)),
+        Step::Paused,
+        Step::Wait(s(60)),
+        Step::Resumed,
+        Step::Wait(s(1)),
+        Step::Prompt(1),
+        Step::Reconnected,
+        Step::WaitForClose,
+    ]]);
+    let labels = collect(&mut h, Some(("connected", 2))).await;
+    assert_eq!(
+        labels,
+        ["connecting:0", "connected", "paused", "resumed", "paused", "resumed", "reconnecting:1", "connected", "stopped:UserClosed"]
+    );
+    #[allow(clippy::unwrap_used)]
+    let answers = h.answers.lock().unwrap().clone();
+    assert_eq!(answers, [true], "the cookie reconnect after the pauses was allowed");
+    assert_eq!(h.starts.load(Ordering::SeqCst), 1, "a pause starts no engine run");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pause_that_ends_resumes_without_a_prompt() {
+    // Input typed while paused is dropped; on resume the window first clears its held keys
+    // (InputReset), then input goes to the same connection again.
+    let mut h = setup(vec![vec![Step::Connected, Step::Paused, Step::Wait(s(10)), Step::Resumed, Step::WaitForClose]]);
+    next_labelled(&mut h, "connected").await;
+    next_labelled(&mut h, "paused").await;
+    assert!(h.input.send(resize(1))); // while paused
+    settle().await;
+    let mut after = Vec::new();
+    while let Some(e) = h.rx.recv().await {
+        if let Some(l) = label_all(&e) {
+            let resumed = l == "resumed";
+            after.push(l);
+            if resumed {
+                break;
+            }
+        }
+    }
+    assert_eq!(after, ["input_reset", "resumed"], "resumed with the keys cleared first, and no prompt");
+    assert!(h.input.send(resize(2))); // resumed
+    settle().await;
+    h.close.cancel();
+    collect(&mut h, None).await;
+    #[allow(clippy::unwrap_used)]
+    let received = h.received.lock().unwrap().clone();
+    assert_eq!(received, [(0, 2)], "input while paused was dropped");
+    assert!(h.answers.lock().is_ok_and(|a| a.is_empty()), "no reconnect prompt");
+    assert_eq!(h.starts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pause_that_outlasts_the_limit_becomes_a_lost_transport_and_reconnects_as_before() {
+    // After the idle time the connection ends as a lost transport: the engine prompts for the
+    // cookie as after any drop, and the supervisor answers by its rules; a second prompt (the
+    // cookie refused) is declined, and the real error decides. Nothing about the pause changes it.
+    let mut h = setup(vec![
+        vec![
+            Step::Connected,
+            Step::Paused,
+            Step::Wait(s(75)),
+            Step::Prompt(1),
+            Step::Prompt(2),
+            Step::Ended(SessionEnd::TransportLost),
+        ],
+        vec![Step::Connected, Step::WaitForClose],
+    ]);
+    let labels = collect(&mut h, Some(("connected", 2))).await;
+    assert_eq!(
+        labels,
+        ["connecting:0", "connected", "paused", "reconnecting:1", "reconnecting:2", "connecting:2", "connected", "stopped:UserClosed"]
+    );
+    #[allow(clippy::unwrap_used)]
+    let answers = h.answers.lock().unwrap().clone();
+    assert_eq!(answers, [true, false], "the cookie once, then the engine's real error");
+    assert_eq!(h.starts.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_resume_after_a_reconnect_prompt_does_not_count_as_connected() {
+    // The own transport may report its new connection as not paused while the cookie reconnect
+    // runs: the link stays down until the engine reports `Reconnected`.
+    let mut h = setup(vec![vec![
+        Step::Connected,
+        Step::Paused,
+        Step::Wait(s(75)),
+        Step::Prompt(1),
+        Step::Resumed,
+        Step::Wait(s(5)),
+        Step::Reconnected,
+        Step::WaitForClose,
+    ]]);
+    let mut labels = Vec::new();
+    while let Some(e) = h.rx.recv().await {
+        let Some(l) = label(&e) else { continue };
+        labels.push(l.clone());
+        if l == "reconnecting:1" {
+            settle().await;
+            assert!(h.input.send(resize(1))); // the cookie reconnect runs
+        }
+        if l == "connected" && labels.iter().filter(|x| *x == "connected").count() == 2 {
+            h.close.cancel();
+        }
+    }
+    assert_eq!(labels, ["connecting:0", "connected", "paused", "reconnecting:1", "connected", "stopped:UserClosed"]);
+    #[allow(clippy::unwrap_used)]
+    let received = h.received.lock().unwrap().clone();
+    assert!(received.is_empty(), "{received:?}");
 }

@@ -168,6 +168,10 @@ pub struct SessionStats {
     down_since: Option<Instant>,
     reconnects: u32,
     last_outage: Option<Duration>,
+    /// Pauses of a connection inside QUIC: counted when they start; the last one that ended.
+    paused_since: Option<Instant>,
+    pauses: u32,
+    last_pause: Option<Duration>,
     /// Changed regions announced by the session (`FrameReady`, one per desktop update).
     pub updates: Rate,
     /// Frames drawn that carried new remote content.
@@ -186,6 +190,9 @@ impl SessionStats {
             down_since: None,
             reconnects: 0,
             last_outage: None,
+            paused_since: None,
+            pauses: 0,
+            last_pause: None,
             updates: Rate::new(now),
             frames: Rate::new(now),
             received: ByteRate::default(),
@@ -213,6 +220,29 @@ impl SessionStats {
     /// How long the current connection has been up.
     pub fn connected_for(&self, now: Instant) -> Option<Duration> {
         self.connected_since.map(|since| now.saturating_duration_since(since))
+    }
+
+    /// The connection went silent and was paused; repeated calls keep its start.
+    pub fn paused(&mut self, now: Instant) {
+        if self.paused_since.is_none() {
+            self.paused_since = Some(now);
+            self.pauses += 1;
+        }
+    }
+
+    /// The paused connection was heard again, or a reconnect ended the pause.
+    pub fn resumed(&mut self, now: Instant) {
+        if let Some(since) = self.paused_since.take() {
+            self.last_pause = Some(now.saturating_duration_since(since));
+        }
+    }
+
+    pub fn pauses(&self) -> u32 {
+        self.pauses
+    }
+
+    pub fn last_pause(&self) -> Option<Duration> {
+        self.last_pause
     }
 
     pub fn reconnects(&self) -> u32 {
@@ -299,6 +329,20 @@ mod tests {
         assert_eq!(stats.reconnects(), 1);
         assert_eq!(stats.last_outage(), Some(Duration::from_millis(5800)));
         assert_eq!(stats.connected_for(at(t, 16_800)), Some(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn a_pause_is_counted_beside_the_reconnects() {
+        let t = Instant::now();
+        let mut stats = SessionStats::new(t);
+        stats.connected(t);
+        stats.paused(at(t, 1_000));
+        stats.paused(at(t, 1_500)); // told again: the same pause
+        assert_eq!((stats.pauses(), stats.last_pause()), (1, None));
+        stats.resumed(at(t, 13_400));
+        stats.resumed(at(t, 14_000)); // nothing paused: nothing changes
+        assert_eq!((stats.pauses(), stats.last_pause()), (1, Some(Duration::from_millis(12_400))));
+        assert_eq!(stats.reconnects(), 0, "a pause is no reconnect");
     }
 
     #[test]

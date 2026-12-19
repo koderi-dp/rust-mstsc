@@ -1387,3 +1387,527 @@ fn the_service_loop_serves_the_control_pipe_in_windows_sessions_and_stops() {
     assert_eq!(*host.reports.lock().unwrap(), ["running", "stopping"]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Plan 7: a client inside QUIC that went silent keeps its connection until the idle time (75 s);
+/// its Windows session's grace period counts from the moment it went silent, so the stall and the
+/// grace take 75 s in all, not 75 s plus 60 s.
+#[test]
+fn the_grace_period_is_counted_from_the_stall() {
+    let fixture = Fixture::new("stall-grace", CREDENTIALS_BOUND);
+    let stand_in = fixture.stand_in();
+    let alices = peer(50011);
+    fixture.sessions.before_logon(alices);
+    assert_eq!(fixture.logon("alice", None, "right"), CredentialDecision::Accept);
+    let one = stand_in.take_incoming();
+    stand_in.credentials(one);
+    stand_in.bind(one, 2);
+    assert!(fixture.sessions.session_started(Some(alices), false));
+
+    // Silent for the whole idle time when the connection ends: parked, Windows not told yet.
+    let silent_since = Instant::now().checked_sub(crate::quic::IDLE_TIMEOUT).unwrap();
+    fixture.sessions.connection_ended_after_silence(alices, true, Some(silent_since));
+    assert_eq!(stand_in.poll(), ServiceEvent::NoIncoming, "parked, Windows told nothing yet");
+    assert_eq!(fixture.sessions.handoff().served_session(), Some(2));
+    // The grace period ran from the stall: it is over already.
+    fixture.sessions.expire_grace(silent_since + GRACE_PERIOD);
+    assert!(matches!(stand_in.poll(), ServiceEvent::ConnectionBroken { connection_id: 1, .. }), "Windows is told 75 s after the stall began");
+}
+
+// --- Plan 7: the same rules for a client inside QUIC ---
+
+/// The client's pause, and the server's stall, after 1 s without a packet: the tests wait few
+/// real seconds.
+fn quick_pause() -> rmstsc_session::PauseTiming {
+    rmstsc_session::PauseTiming { poll: Duration::from_millis(100), after: Duration::from_secs(1), ..rmstsc_session::PauseTiming::default() }
+}
+
+/// The server's limits with a stall after 1 s and the idle time `idle`.
+fn quick_limits(idle: Duration) -> crate::QuicLimits {
+    crate::QuicLimits { stall: Duration::from_secs(1), stall_poll: Duration::from_millis(100), idle, ..crate::QuicLimits::default() }
+}
+
+impl Fixture {
+    /// The server with this fixture's sessions and the own transport on (QUIC on any port, held to
+    /// `limits`); CredSSP checks the test's accounts itself.
+    fn quic_server(&self, name: &str, accounts: Vec<Credentials>, limits: crate::QuicLimits) -> crate::service::tests::ServiceServer {
+        self.quic_server_with(name, accounts, limits, |_| {})
+    }
+
+    /// As [`Fixture::quic_server`], with the service's options changed by `tweak`.
+    fn quic_server_with(
+        &self,
+        name: &str,
+        accounts: Vec<Credentials>,
+        limits: crate::QuicLimits,
+        tweak: impl FnOnce(&mut crate::service::ServiceOptions),
+    ) -> crate::service::tests::ServiceServer {
+        crate::service::tests::spawn_server_configured(
+            &self.service,
+            name,
+            Authentication::WindowsSessionsForTests { accounts, handoff: self.sessions.clone() },
+            |options| {
+                options.own_transport = true;
+                tweak(options);
+            },
+            move |config| {
+                if let Some(own) = config.own_transport.as_mut() {
+                    own.limits = limits;
+                }
+            },
+        )
+    }
+}
+
+/// Our client with the own transport: the supervisor (which reconnects by itself after a lost
+/// transport), the engine trying QUIC on `quic`'s port first.
+struct QuicClient {
+    rx: tokio::sync::mpsc::Receiver<SessionEvent>,
+    close: tokio_util::sync::CancellationToken,
+    own: rmstsc_session::OwnTransportState,
+}
+
+/// Our client to `tcp` (RDP's port), with QUIC on `quic`'s port of the same address, pinning
+/// `pin`; with `graphics` it decodes H.264 into that sink and offers frames on streams.
+fn quic_client(
+    tcp: std::net::SocketAddr,
+    quic: std::net::SocketAddr,
+    user: &str,
+    password: &str,
+    pin: [u8; 32],
+    timing: rmstsc_session::PauseTiming,
+    graphics: Option<rmstsc_session::GraphicsSinkFactory>,
+) -> QuicClient {
+    assert_eq!(tcp.ip(), quic.ip(), "the client asks QUIC at RDP's address");
+    let target = rmstsc_session::Target {
+        host: tcp.ip().to_string(),
+        port: tcp.port(),
+        username: user.to_owned(),
+        domain: None,
+        password: rmstsc_session::Secret::new(password.to_owned()),
+        width: WIDTH,
+        height: HEIGHT,
+        accept_invalid_certificate: false,
+        allow_tls_only: false,
+        pinned_cert_sha256: Some(pin),
+        ask_about_certificate: false,
+        silence_timeout: None,
+        scale_factor: None,
+        sound: false,
+        clipboard: None,
+        udp: None,
+        h264: graphics.is_some(),
+        decode: rmstsc_session::H264Decode::Cpu,
+        graphics,
+        own_transport: Some(rmstsc_session::QuicOffer { port: quic.port() }),
+    };
+    let engine = rmstsc_session::IronRdpEngine::new(&target).unwrap().with_pause_timing(timing);
+    let own = engine.own_transport().expect("the own transport was asked for");
+    let (tx, rx) = tokio::sync::mpsc::channel(1024);
+    let close = tokio_util::sync::CancellationToken::new();
+    let controller = rmstsc_resilience::ReconnectController::new(rmstsc_resilience::Backoff::default(), rmstsc_resilience::Limits::default());
+    tokio::spawn(rmstsc_session::Supervisor::new(engine, controller).run(tx, close.clone()));
+    QuicClient { rx, close, own }
+}
+
+/// The UDP relay to `quic`, following the client to a new socket as a NAT does (a paused client
+/// takes a new socket every second).
+async fn quic_relay(quic: std::net::SocketAddr) -> rmstsc_chaos::UdpChaos {
+    let relay = rmstsc_chaos::UdpChaos::start(quic).await.unwrap();
+    relay.set_follow_client_moves(true);
+    relay
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_logon_over_quic_is_handed_to_windows_once() {
+    let start = captured_log().lock().unwrap().len();
+    let (user, password) = ("zed-quic-user", "pw-quic-5813-secret");
+    limit(async {
+        let fixture = Fixture::new("quic-handoff", CREDENTIALS_BOUND);
+        fixture.accounts.0.lock().unwrap().push((user.into(), sid(8)));
+        let account = Credentials { username: user.into(), password: password.into(), domain: None };
+        let server = fixture.quic_server("quic-handoff", vec![account], crate::QuicLimits::default());
+        let stand_in = fixture.stand_in();
+        let termservice = PlayedTermService::start(stand_in.clone(), Script { temporary: None, session: 2 });
+        let mut c = quic_client(server.addr, server.quic.unwrap(), user, password, server.sha256, rmstsc_session::PauseTiming::default(), None);
+        wait_for_event(&mut c.rx, |e| matches!(e, SessionEvent::Connected)).await;
+        wait_for_event(&mut c.rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+        assert_eq!(c.own.current(), Some(rmstsc_session::ChosenTransport::Quic), "the session runs inside QUIC");
+        let played = termservice.played.clone();
+        blocking(move || wait_until("the provider fetched the credentials", Duration::from_secs(20), || !played.lock().unwrap().credentials.is_empty())).await;
+        {
+            let played = termservice.played();
+            assert_eq!(played.incoming, [1], "announced once");
+            assert_eq!(played.credentials.len(), 1, "fetched once");
+            let (connection, name, domain, given) = &played.credentials[0];
+            assert_eq!((*connection, name.as_str(), domain.as_str(), given.as_str()), (1, user, "MACHINE", password));
+        }
+        assert_eq!(fixture.sessions.handoff().credentials_held(), 0, "the holder is empty after the fetch");
+        let again = blocking(move || stand_in.ask(&ProviderCommand::GetConnectionCredentials { connection_id: 1 })).await;
+        assert_eq!(again, ServiceEvent::NoCredentials { connection_id: 1 }, "never twice");
+        assert_eq!(fixture.launcher.starts(), [2], "the screen agent runs in the session Windows named");
+        let stats = &server.stats;
+        assert_eq!(
+            (ServerStats::get(&stats.quic_handshakes), ServerStats::get(&stats.sessions_started), ServerStats::get(&stats.logons_failed)),
+            (1, 1, 0),
+            "one QUIC connection, one logon"
+        );
+        c.close.cancel();
+        drop(termservice);
+    })
+    .await;
+    let log = String::from_utf8_lossy(&captured_log().lock().unwrap()[start..]).into_owned();
+    assert!(!log.contains(password), "the password is in the log: {log}");
+    assert!(!log.contains(user), "the user name is in the log: {log}");
+}
+
+/// The protocol beside RDP (the hellos, input and frame streams) starts on a QUIC connection only
+/// once its logon was handed to Windows, or rejoined the session it was handed to: the connection
+/// is let go of the limits before the logon (`Phase::LoggedOn`) only then.
+#[test]
+fn media_is_allowed_only_after_the_handoff() {
+    use crate::liveness::{Connections, KillSwitch};
+    use crate::quic::{LinkState, Phase};
+    use ironrdp_server::ConnectionHandler as _;
+
+    let fixture = Fixture::new("quic-media", CREDENTIALS_BOUND);
+    let stand_in = fixture.stand_in();
+    let stats = Arc::new(ServerStats::default());
+    let connections = Arc::new(Connections::default());
+    let mut hooks = crate::hooks::Hooks {
+        resume: None,
+        throttle: Arc::new(Mutex::new(crate::throttle::LogonThrottle::new(crate::ThrottlePolicy::default()))),
+        stats: stats.clone(),
+        injector: None,
+        connections: connections.clone(),
+        handoff: Some(fixture.sessions.clone()),
+    };
+    // A QUIC connection handed to IronRDP, waiting for its logon.
+    let quic = |tag: u64, peer: std::net::SocketAddr| {
+        let link = Arc::new(LinkState::new(tag));
+        connections.quic_opened(&link);
+        let kill = Arc::new(KillSwitch::new(stats.clone()));
+        connections.opened_tagged(peer, tag, &kill);
+        link.handed();
+        (link, kill)
+    };
+    let session_starts = |hooks: &mut crate::hooks::Hooks, tag: u64, peer: std::net::SocketAddr, resumed: bool| {
+        let mut info = ironrdp_server::ConnectionInfo::new(0x409, ironrdp_pdu::gcc::KeyboardType::IBM_ENHANCED, String::new());
+        info.peer_addr = Some(peer);
+        info.tag = tag;
+        info.auto_reconnect = resumed;
+        hooks.on_connection_info(&info);
+    };
+
+    // A session that starts on a connection whose logon nobody handed to Windows (none was
+    // checked for it): it gets nothing beside RDP.
+    let (unknown, _unknown_kill) = quic(2, peer(50021));
+    session_starts(&mut hooks, 2, peer(50021), false);
+    assert_ne!(unknown.phase(), Phase::LoggedOn, "media without a logon handed to Windows");
+    assert_eq!(stand_in.poll(), ServiceEvent::NoIncoming, "Windows heard of nothing");
+
+    // Alice's logon: CredSSP lets it in, it is handed to Windows, then her session starts.
+    let (alices, _alices_kill) = quic(3, peer(50022));
+    assert!(hooks.logon_refusal(peer(50022)).is_none());
+    assert_eq!(alices.phase(), Phase::Handed);
+    assert_eq!(fixture.logon("alice", None, "right"), CredentialDecision::Accept);
+    assert_eq!(alices.phase(), Phase::Handed, "nothing beside RDP before the session starts");
+    session_starts(&mut hooks, 3, peer(50022), false);
+    assert_eq!(alices.phase(), Phase::LoggedOn, "media once the logon was handed to Windows");
+    assert_eq!(stand_in.take_incoming(), 1);
+
+    // A session resumed with a cookie on a connection whose logon was not checked: ended, and
+    // nothing beside RDP.
+    let (unchecked, unchecked_kill) = quic(4, peer(50023));
+    assert!(hooks.logon_refusal(peer(50023)).is_none());
+    session_starts(&mut hooks, 4, peer(50023), true);
+    assert_ne!(unchecked.phase(), Phase::LoggedOn);
+    assert_eq!(unchecked_kill.ended(), Some(crate::liveness::Ended::ByService));
+}
+
+/// A logon replaced by a second logon of the same account before its own session started: when
+/// that session starts after all, it is ended, not served beside the one that replaced it.
+#[test]
+fn a_replaced_logon_whose_session_starts_late_is_ended() {
+    use crate::liveness::{Connections, Ended, KillSwitch};
+    use ironrdp_server::ConnectionHandler as _;
+
+    let fixture = Fixture::new("replaced-late", CREDENTIALS_BOUND);
+    let stand_in = fixture.stand_in();
+    let stats = Arc::new(ServerStats::default());
+    let connections = Arc::new(Connections::default());
+    let mut hooks = crate::hooks::Hooks {
+        resume: None,
+        throttle: Arc::new(Mutex::new(crate::throttle::LogonThrottle::new(crate::ThrottlePolicy::default()))),
+        stats: stats.clone(),
+        injector: None,
+        connections: connections.clone(),
+        handoff: Some(fixture.sessions.clone()),
+    };
+    let session_starts = |hooks: &mut crate::hooks::Hooks, peer: std::net::SocketAddr| {
+        let mut info = ironrdp_server::ConnectionInfo::new(0x409, ironrdp_pdu::gcc::KeyboardType::IBM_ENHANCED, String::new());
+        info.peer_addr = Some(peer);
+        hooks.on_connection_info(&info);
+    };
+
+    // Alice logs on twice over TCP; the second logon replaces the first before its session starts.
+    let first_kill = Arc::new(KillSwitch::new(stats.clone()));
+    connections.opened(peer(50031), &first_kill);
+    assert!(hooks.logon_refusal(peer(50031)).is_none());
+    assert_eq!(fixture.logon("alice", None, "right"), CredentialDecision::Accept);
+    let second_kill = Arc::new(KillSwitch::new(stats.clone()));
+    connections.opened(peer(50032), &second_kill);
+    assert!(hooks.logon_refusal(peer(50032)).is_none());
+    assert_eq!(fixture.logon("alice", None, "right"), CredentialDecision::Accept);
+    session_starts(&mut hooks, peer(50032));
+    assert_eq!(second_kill.ended(), None, "the second logon's session goes on");
+
+    // The first one's session starts late: it is ended, and the second one is left alone.
+    session_starts(&mut hooks, peer(50031));
+    assert_eq!(first_kill.ended(), Some(Ended::ByService), "the replaced logon's session is ended");
+    assert_eq!(second_kill.ended(), None, "the session that replaced it goes on");
+    drop(stand_in);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_logon_of_the_same_account_over_quic_replaces_the_first() {
+    limit(async {
+        let fixture = Fixture::new("quic-takeover", CREDENTIALS_BOUND);
+        let server = fixture.quic_server("quic-takeover", vec![creds("alice"), creds("bob")], crate::QuicLimits::default());
+        let quic = server.quic.unwrap();
+        let termservice = PlayedTermService::start(fixture.stand_in(), Script { temporary: None, session: 2 });
+        let mut first = quic_client(server.addr, quic, "alice", "right", server.sha256, rmstsc_session::PauseTiming::default(), None);
+        wait_for_event(&mut first.rx, |e| matches!(e, SessionEvent::Connected)).await;
+        wait_for_event(&mut first.rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+        assert_eq!(first.own.current(), Some(rmstsc_session::ChosenTransport::Quic));
+
+        // Bob, with a right password, while alice's client is connected: refused before Windows
+        // hears of him, and alice keeps her connection.
+        let mut bob = quic_client(server.addr, quic, "bob", "right", server.sha256, rmstsc_session::PauseTiming::default(), None);
+        let refused = wait_for_event_returning(&mut bob.rx, |e| matches!(e, SessionEvent::Stopped(_) | SessionEvent::Connected)).await;
+        assert!(matches!(refused, SessionEvent::Stopped(StopReason::AuthFailed | StopReason::ConnectRejected)), "bob is refused: {refused:?}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(termservice.played().incoming, [1], "Windows never heard of bob");
+        assert_eq!(ServerStats::get(&server.stats.sessions_started), 1, "alice's session was not replaced");
+        assert!(ended_so_far(&mut first.rx).is_none(), "alice's client keeps its connection");
+
+        // The same account logs on again while the server holds the first connection: it replaces
+        // it, and Windows hears of one connection ending, then of one beginning.
+        let mut second = quic_client(server.addr, quic, "alice", "right", server.sha256, rmstsc_session::PauseTiming::default(), None);
+        wait_for_event(&mut second.rx, |e| matches!(e, SessionEvent::Connected)).await;
+        let end = connection_end(&mut first.rx).await;
+        assert!(matches!(end, SessionEvent::Stopped(StopReason::ServerClosed(ServerEndReason::Replaced))), "the replaced client is told and does not come back: {end:?}");
+        wait_for_event(&mut second.rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+        assert_eq!(second.own.current(), Some(rmstsc_session::ChosenTransport::Quic));
+        let played = termservice.played.clone();
+        blocking(move || wait_until("the second logon's credentials were fetched", Duration::from_secs(20), || played.lock().unwrap().credentials.len() == 2)).await;
+        assert_eq!(termservice.played().order, ["incoming 1", "broken 1", "incoming 2"], "one connection ends, then one begins");
+        assert!(termservice.played().credentials.iter().all(|(_, name, _, _)| name == "alice"));
+        first.close.cancel();
+        bob.close.cancel();
+        second.close.cancel();
+        drop(termservice);
+    })
+    .await;
+}
+
+/// A client inside QUIC (through a relay that can silence it; RDP's TCP port through a proxy that
+/// can refuse) logged on as alice, with her screen and user agents running in session 2.
+async fn quic_session_in_windows(fixture: &Arc<Fixture>, name: &str, idle: Duration) -> (crate::service::tests::ServiceServer, PlayedTermService, rmstsc_chaos::UdpChaos, rmstsc_chaos::ChaosProxy, QuicClient) {
+    fixture.users.0.lock().unwrap().insert(2, alice());
+    let server = fixture.quic_server(name, vec![creds("alice")], quick_limits(idle));
+    let termservice = PlayedTermService::start(fixture.stand_in(), Script { temporary: None, session: 2 });
+    let relay = quic_relay(server.quic.unwrap()).await;
+    let proxy = rmstsc_chaos::ChaosProxy::start(server.addr).await.unwrap();
+    let mut c = quic_client(proxy.addr(), relay.addr(), "alice", "right", server.sha256, quick_pause(), None);
+    wait_for_event(&mut c.rx, |e| matches!(e, SessionEvent::Connected)).await;
+    wait_for_event(&mut c.rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+    assert_eq!(c.own.current(), Some(rmstsc_session::ChosenTransport::Quic));
+    let running = fixture.clone();
+    blocking(move || {
+        running.service.check_sessions();
+        wait_until("the screen agent and alice's user agent in session 2", Duration::from_secs(10), || {
+            running.launcher.starts() == [2] && running.launcher.user_starts() == [(2, alice().sid)]
+        });
+    })
+    .await;
+    // Time for the server to hand the client its cookie.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    (server, termservice, relay, proxy, c)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pause_inside_the_limit_tells_windows_nothing() {
+    limit(async {
+        // The grace period is shorter than the pause: while the connection stands, it does not run.
+        let idle = Duration::from_secs(8);
+        let fixture = Arc::new(Fixture::with_grace("quic-pause", CREDENTIALS_BOUND, Duration::from_secs(4)));
+        let (server, termservice, relay, proxy, mut c) = quic_session_in_windows(&fixture, "quic-pause", idle).await;
+
+        relay.set_silence(true);
+        proxy.set_refuse(true);
+        let cut = Instant::now();
+        wait_for_event(&mut c.rx, |e| matches!(e, SessionEvent::Paused)).await;
+        let stalled = server.stats.clone();
+        blocking(move || wait_until("the server sees its client stall", Duration::from_secs(5), || ServerStats::get(&stalled.quic_stalls) == 1)).await;
+        tokio::time::sleep((cut + Duration::from_secs(5)).saturating_duration_since(Instant::now())).await;
+        let ticking = fixture.clone();
+        blocking(move || ticking.sessions.tick()).await;
+        assert!(termservice.played().broken.is_empty(), "inside the limit Windows is told nothing");
+        assert!(!fixture.launcher.done(0) && !fixture.launcher.user_done(0), "the agents stay with the session");
+
+        relay.set_silence(false);
+        proxy.set_refuse(false);
+        wait_for_event(&mut c.rx, |e| matches!(e, SessionEvent::Resumed)).await;
+        wait_for_event(&mut c.rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+        let ticking = fixture.clone();
+        blocking(move || ticking.sessions.tick()).await;
+        let stats = &server.stats;
+        assert_eq!(
+            (ServerStats::get(&stats.sessions_started), ServerStats::get(&stats.sessions_resumed_with_cookie), ServerStats::get(&stats.connections_ended)),
+            (1, 0, 0),
+            "one logon, no reconnect, the connection kept"
+        );
+        assert_eq!(proxy.connections_accepted(), 0, "no TCP connection");
+        {
+            let played = termservice.played();
+            assert_eq!(played.order, ["incoming 1"], "Windows was told nothing: no broken connection, no new logon");
+            assert_eq!(played.credentials.len(), 1);
+        }
+        assert_eq!(fixture.launcher.starts(), [2], "the same screen agent");
+        assert!(!fixture.launcher.done(0));
+        assert_eq!(fixture.launcher.user_starts(), [(2, alice().sid)], "the same user agent");
+        assert!(!fixture.launcher.user_done(0));
+        assert_eq!(fixture.sessions.handoff().served_session(), Some(2));
+        assert_eq!(fixture.sessions.cookie_log_for_tests(), ["renewed"], "the cookie stays");
+        c.close.cancel();
+        drop(termservice);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pause_past_the_limit_tells_windows_the_connection_broke() {
+    limit(async {
+        // The plan's times scaled down: idle 6 s for 75 s, the grace 4 s for 60 s, counted from the
+        // stall, so it is over when the connection ends.
+        let idle = Duration::from_secs(6);
+        let fixture = Arc::new(Fixture::with_grace("quic-pause-past", CREDENTIALS_BOUND, Duration::from_secs(4)));
+        let (server, termservice, relay, proxy, mut c) = quic_session_in_windows(&fixture, "quic-pause-past", idle).await;
+
+        relay.set_silence(true);
+        proxy.set_refuse(true);
+        let cut = Instant::now();
+        wait_for_event(&mut c.rx, |e| matches!(e, SessionEvent::Paused)).await;
+        tokio::time::sleep((cut + Duration::from_millis(4500)).saturating_duration_since(Instant::now())).await;
+        let ticking = fixture.clone();
+        blocking(move || ticking.sessions.tick()).await;
+        assert!(termservice.played().broken.is_empty(), "while the connection stands Windows is told nothing");
+
+        // The idle time ends the connection; the grace counted from the stall is over by then:
+        // Windows is told the connection broke, the cookie goes, the agents end.
+        let ended = server.stats.clone();
+        blocking(move || wait_until("the server ends the connection at the idle time", Duration::from_secs(10), || ServerStats::get(&ended.connections_ended) == 1)).await;
+        assert!(cut.elapsed() + Duration::from_millis(500) >= idle, "ended after {:?} of silence", cut.elapsed());
+        let (played, agents) = (termservice.played.clone(), fixture.clone());
+        blocking(move || {
+            // The service looks every second; the server reports the end a moment after it counts it.
+            // At once, not after a grace counted from the end (4 s).
+            wait_until("Windows is told the connection broke", Duration::from_secs(2), || {
+                agents.sessions.tick();
+                played.lock().unwrap().broken == [1]
+            });
+            wait_until("both agents ended", Duration::from_secs(5), || agents.launcher.done(0) && agents.launcher.user_done(0));
+        })
+        .await;
+
+        // The client gets through again: its cookie is refused, it logs on with its password, and
+        // Windows joins the new logon to the same session.
+        relay.set_silence(false);
+        proxy.set_refuse(false);
+        wait_for_event(&mut c.rx, |e| matches!(e, SessionEvent::Connected)).await;
+        wait_for_event(&mut c.rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+        let played = termservice.played.clone();
+        blocking(move || wait_until("the new logon's credentials were fetched", Duration::from_secs(20), || played.lock().unwrap().credentials.len() == 2)).await;
+        assert_eq!(termservice.played().order, ["incoming 1", "broken 1", "incoming 2"]);
+        assert_eq!(ServerStats::get(&server.stats.sessions_resumed_with_cookie), 0, "the cookie was refused");
+        assert_eq!(ServerStats::get(&server.stats.logons_failed), 0);
+        assert_eq!(fixture.sessions.cookie_log_for_tests(), ["renewed", "cleared", "renewed"], "a new cookie for each logon");
+        let agents = fixture.clone();
+        blocking(move || wait_until("a screen agent in the same session", Duration::from_secs(10), || agents.launcher.starts() == [2, 2])).await;
+        assert_eq!(fixture.sessions.handoff().served_session(), Some(2));
+        c.close.cancel();
+        drop(termservice);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_logoff_ends_the_quic_connection_with_logged_off() {
+    let start = captured_log().lock().unwrap().len();
+    limit(async {
+        let fixture = Arc::new(Fixture::new("quic-logoff", CREDENTIALS_BOUND));
+        fixture.users.0.lock().unwrap().insert(2, alice());
+        let server = fixture.quic_server("quic-logoff", vec![creds("alice")], crate::QuicLimits::default());
+        let termservice = PlayedTermService::start(fixture.stand_in(), Script { temporary: None, session: 2 });
+        let proxy = rmstsc_chaos::ChaosProxy::start(server.addr).await.unwrap();
+        let mut c = quic_client(proxy.addr(), server.quic.unwrap(), "alice", "right", server.sha256, rmstsc_session::PauseTiming::default(), None);
+        wait_for_event(&mut c.rx, |e| matches!(e, SessionEvent::Connected)).await;
+        wait_for_event(&mut c.rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+        assert_eq!(c.own.current(), Some(rmstsc_session::ChosenTransport::Quic));
+        let running = fixture.clone();
+        blocking(move || {
+            running.service.check_sessions();
+            wait_until("alice's user agent runs", Duration::from_secs(10), || running.launcher.user_starts() == [(2, alice().sid)]);
+        })
+        .await;
+
+        // Alice logs off inside the session: Windows ends it and closes the connection.
+        fixture.users.0.lock().unwrap().remove(&2);
+        let stand_in = fixture.stand_in();
+        let closed = blocking(move || stand_in.ask(&ProviderCommand::CloseConnection { connection_id: 1 })).await;
+        assert_eq!(closed, ServiceEvent::Ack);
+        let end = connection_end(&mut c.rx).await;
+        assert!(matches!(end, SessionEvent::Stopped(StopReason::ServerClosed(ServerEndReason::LoggedOff))), "logged off, not a dropped link: {end:?}");
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert_eq!(ServerStats::get(&server.stats.quic_handshakes), 1, "no reconnect attempt inside QUIC");
+        assert_eq!(proxy.connections_accepted(), 0, "nor over TCP");
+        assert_eq!(fixture.sessions.ended_for_tests(), [EndReason::LoggedOff]);
+        let ended = fixture.clone();
+        blocking(move || wait_until("both agents ended", Duration::from_secs(5), || ended.launcher.done(0) && ended.launcher.user_done(0))).await;
+        c.close.cancel();
+        drop(termservice);
+    })
+    .await;
+    // The QUIC connection was closed with the code for a logoff (for a client whose last RDP
+    // messages were lost); only this test logs a QUIC connection ended for a logoff.
+    let code = crate::quic::CloseCode::LoggedOff.code();
+    let log = String::from_utf8_lossy(&captured_log().lock().unwrap()[start..]).into_owned();
+    let closes: Vec<&str> = log.lines().filter(|l| l.contains("ending its QUIC connection")).collect();
+    assert!(closes.iter().any(|l| l.contains(&format!("code={code}"))), "no QUIC connection closed as logged off: {closes:#?}");
+}
+
+/// The screen agent's frames go on streams of their own when the client inside QUIC takes them
+/// (Windows only: elsewhere our client has no H.264 decoder).
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_screen_agents_frames_go_on_streams_over_quic() {
+    limit(async {
+        let fixture = Fixture::new("quic-frames", CREDENTIALS_BOUND);
+        let server = fixture.quic_server_with("quic-frames", vec![creds("alice")], crate::QuicLimits::default(), |options| options.h264 = true);
+        let termservice = PlayedTermService::start(fixture.stand_in(), Script { temporary: None, session: 2 });
+        let mut c = quic_client(server.addr, server.quic.unwrap(), "alice", "right", server.sha256, rmstsc_session::PauseTiming::default(), Some(rmstsc::sink::counting_sinks()));
+        wait_for_event(&mut c.rx, |e| matches!(e, SessionEvent::Connected)).await;
+        assert_eq!(c.own.current(), Some(rmstsc_session::ChosenTransport::Quic));
+        let stats = server.stats.clone();
+        let QuicClient { mut rx, close, .. } = c;
+        let drained = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        blocking(move || wait_until("the agent's frames on streams", Duration::from_secs(20), || ServerStats::get(&stats.h264_stream_frames) >= 5)).await;
+        assert_eq!(fixture.launcher.starts(), [2], "the frames are the screen agent's in session 2");
+        let stats = server.stats.clone();
+        blocking(move || wait_until("frames shown from streams", Duration::from_secs(10), || ServerStats::get(&stats.stream_frames_shown) >= 5)).await;
+        close.cancel();
+        drained.abort();
+        drop(termservice);
+    })
+    .await;
+}

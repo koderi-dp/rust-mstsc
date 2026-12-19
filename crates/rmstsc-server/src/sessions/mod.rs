@@ -30,7 +30,8 @@
 //! - **The client leaves on purpose** (its disconnect, or its socket closed in order): Windows is
 //!   told the connection broke at once; it disconnects the session and keeps it.
 //! - **The link drops** (the OS gave up on it, a reset, the stall watch): for the grace period
-//!   ([`GRACE_PERIOD`], from when the server noticed) Windows is told nothing and the session's
+//!   ([`GRACE_PERIOD`], from when the server noticed; inside QUIC from when the client went
+//!   silent, so a stall and its grace take 75 s in all) Windows is told nothing and the session's
 //!   screen and user agents stay. The same account coming back with its reconnect cookie rejoins
 //!   the same connection, session and agents; held keys were let go at the drop and the new
 //!   connection's capture starts with the whole picture. After the grace period Windows is told
@@ -45,6 +46,12 @@
 //!   connection: Windows hears of the old one ending, then of the new one.
 //! - **Windows closes the client's connection**: the client is told why (`crate::EndReason`):
 //!   logged off, disconnected by Windows, or a logon Windows refused; none of them is retried.
+//! - **Inside QUIC** (plan 7): every rule here holds for a connection of the own transport as for a
+//!   TCP one. What it carries beside RDP (its input and frame streams) starts only once its logon
+//!   was handed to Windows, or it rejoined its session ([`LogonHandoff::handed_over`]). A pause
+//!   (the client silent) tells Windows nothing; at the idle time the connection ends as a dropped
+//!   link, whose grace counts from the start of the silence (75 s in all), and Windows is then told
+//!   it broke. Windows' reasons close the QUIC connection with their close codes.
 //! - **TermService stops or restarts** (its process is gone or another; its listener stopped):
 //!   the connections it knew of are gone, the client's ends with a reason, and the next logon goes
 //!   to the provider that asks next.
@@ -141,10 +148,23 @@ pub trait LogonHandoff: Send + Sync + 'static {
         let _ = (peer, resumed);
         true
     }
+    /// Whether the session that started on the connection from `peer` is the one whose logon was
+    /// handed to Windows (or rejoined its session): only then does a QUIC connection carry media
+    /// beside RDP (its input and frame streams). Asked after [`LogonHandoff::session_started`].
+    fn handed_over(&self, peer: Option<SocketAddr>) -> bool {
+        let _ = peer;
+        true
+    }
     /// The server's connection from `peer` ended; `dropped`: not by the client's own disconnect
     /// (the link failed, or the server ended it).
     fn connection_ended(&self, peer: SocketAddr, dropped: bool) {
         let _ = (peer, dropped);
+    }
+    /// As [`LogonHandoff::connection_ended`], for a client that had been silent since
+    /// `silent_since` (a stall inside QUIC): a grace period is counted from then, not from now.
+    fn connection_ended_after_silence(&self, peer: SocketAddr, dropped: bool, silent_since: Option<Instant>) {
+        let _ = silent_since;
+        self.connection_ended(peer, dropped);
     }
 }
 
@@ -490,12 +510,25 @@ impl LogonHandoff for WindowsSessions {
                 self.clear_cookie();
                 false
             }
-            handoff::Started::Unknown => true,
+            handoff::Started::Unknown => {
+                // No logon handed to Windows is known for it, e.g. one that a second logon of the
+                // same account replaced before its session started: not served beside the other.
+                warn!(?peer, "a session started that no logon handed to Windows is known for: it is ended");
+                false
+            }
         }
     }
 
+    fn handed_over(&self, peer: Option<SocketAddr>) -> bool {
+        self.handoff.carries_the_client(peer)
+    }
+
     fn connection_ended(&self, peer: SocketAddr, dropped: bool) {
-        match self.handoff.connection_ended(peer, dropped) {
+        self.connection_ended_after_silence(peer, dropped, None);
+    }
+
+    fn connection_ended_after_silence(&self, peer: SocketAddr, dropped: bool, silent_since: Option<Instant>) {
+        match self.handoff.connection_ended_since(peer, dropped, silent_since) {
             Some(handoff::Ended::Parked(connection)) => {
                 info!(connection, grace = ?self.handoff.grace(), "the client's link dropped: its Windows session and agents wait for it; Windows is not told");
                 self.sync();

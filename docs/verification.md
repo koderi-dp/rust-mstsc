@@ -187,7 +187,8 @@ reconnect, the three release archives of `v0.1.0` (built, not downloaded and run
 ## Plan 3: hardware decode on Windows ARM64 (2026-12-10 and 2026-12-11)
 
 Snapdragon laptop (Adreno X2-90) against the test VM (`nuck10.lan`, Windows 11, pinned
-certificate), window client. See the [original measurements](https://github.com/koderi-dp/rust-mstsc/tree/2d7af99a975fcdcacbb8450a36e672d5fde3816d/docs) and [collected tables](measurements.md).
+certificate), window client. Details and the tables behind these rows are in
+`docs/measurements.md`.
 
 | What | Result |
 |---|---|
@@ -214,7 +215,8 @@ frames per second with GPU decode over UDP; one of four default runs ended by th
 
 Merged into `master` on 2026-12-12 (pull request 9, merge commit `9249eb1`); IronRDP from
 the fork at `4af131df` (the first tables below were measured at `658bf387`). Server: `rmstsc-server` on `nuck10` (inventory below), started in the
-desktop session; client: the Snapdragon laptop. See the [original measurements](https://github.com/koderi-dp/rust-mstsc/tree/2d7af99a975fcdcacbb8450a36e672d5fde3816d/docs) and [collected tables](measurements.md).
+desktop session; client: the Snapdragon laptop. Details and the tables behind these rows are in
+`docs/measurements.md`.
 
 Automated checks:
 
@@ -757,6 +759,579 @@ through the client and the sharing going on in the same connection, a UAC prompt
 Ctrl+Alt+End, the sound stopping and returning around a lock by ear, the driver's log turned
 on, the ARM64 driver loaded anywhere.
 
+## Plan 7, gate: `quinn` in our build (2026-12-15)
+
+The question before any product code of plan 7
+(`docs/QUIC.md`): does `quinn` work in our build, with the
+TLS provider we have, and do the things the design leans on. Snapdragon laptop (Windows 11
+ARM64), toolchain 1.100.1. `quinn` 0.11.12 as a test-only dependency of `rmstsc-session`, without
+default features, with `rustls-aws-lc-rs` and `runtime-tokio`. Tests in
+`crates/rmstsc-session/tests/quic_gate.rs`; each was seen to fail with one thing broken.
+
+| Check | Result |
+|---|---|
+| `just check` (x64 and ARM64, clippy `-D warnings`) | pass |
+| `just test` | pass; the gate's 7 tests are part of it now (about 9 s) |
+| `cargo test -p rmstsc-session --test quic_gate`, four runs | 7 passed each time |
+| One TLS provider | `cargo tree -e features`, both Windows targets: one `rustls` (0.23.48) with aws-lc-rs and no `ring` feature; `quinn-proto` with `rustls-aws-lc-rs` only. Before this change `quinn` was in the lock file but not built (reqwest's HTTP/3 is off). `ring` the crate is built only for `rcgen` in tests, as before |
+| Handshake with the server's kind of certificate (RSA 2048, self-signed) accepted by its SHA-256 only, protocol name `rmstsc/1` | Pass; a wrong fingerprint fails on both sides |
+| No process default provider needed | Pass: both configurations built by hand with aws-lc-rs named; an IronRDP session in the same process before and after. With `ring` added to rustls on purpose, IronRDP's thread panics ("Could not automatically determine the process-level CryptoProvider"), as `CLAUDE.md` warns |
+| Early data | With `max_early_data_size = 0` on the server a resumed client is not offered 0-RTT at all. With quinn's default the same client's early data is accepted, so the setting must be explicit |
+| A stream of higher priority | Through a 5 Mbit/s relay, 1 MB at a higher priority is complete while three busy streams gained about 0.02 MB each; at equal priority they gained about 1 MB each |
+| Streams of equal priority | Share evenly (1,197,870 and 1,162,591 bytes in 4 s) |
+| A rebind of the client from `127.0.0.1` to `127.0.0.2` during a transfer | The transfer completes and the server sees the new address; with migration off on the server the connection times out |
+| A silent peer, idle time 3 s | Open at 2 s, timed out at 3.0 s on both sides; with a 500 ms keep-alive and a working link, still open after 6 s |
+| Handshake time on loopback (full handshake, median of 20) | 1.3 ms release, 6.0 ms debug |
+| CPU of an idle connected pair with a 1 s keep-alive each way, 10 s | Release: below what the method resolves (under about 30 ms); debug: about 110 ms. About 21 datagrams a side |
+
+Found, for the tasks that follow:
+
+- A stream holds at most about 1.25 MB ahead of what the receiver has read (the receiver's
+  per-stream window), so a large paste keeps that much queued.
+- IronRDP's client installs rustls' process default provider at its first connection. Harmless
+  while only aws-lc-rs is compiled in.
+
+Not checked: Windows x64 and Linux (CI runs them with the pull request); a rebind across real
+interfaces (Wi-Fi to cable), which is plan 7's pause-and-resume hand check.
+
+## Plan 7: UDP faults for tests, and the two fork changes (2026-12-15)
+
+Snapdragon laptop (ARM64), toolchain 1.100.1.
+
+| Check | Result |
+|---|---|
+| `rmstsc_chaos::udp::UdpChaos`, its own tests | 12 pass in about 3 s; each seen to fail with the code under it broken. The rate limit measured 1.000 and 1.003 of the value set |
+| A UDP socket's receive error after a closed peer port (Windows) | Counted, the relay keeps forwarding (2 errors in the test, both directions still work) |
+| The gate's tests through the new relay | 7 pass, three runs |
+| The seven end-to-end tests of RDP's UDP channel through the new relay | Pass, assertions unchanged |
+| Fork: a client session over a supplied stream (`8aa1fd0b`), the tag of the connection that logged on (`c3ce5810`) | In the fork: client 40 tests, server 40, end-to-end suite 779 pass |
+| With the pin at `c3ce5810`: `just check`, `just test`, `just e2e` | Pass (end to end: 1, 27 and 51 tests, 1 ignored) |
+
+Not checked: Linux and Windows x64 (CI, with the pull request).
+
+## Plan 7, task 4: the server listens for QUIC (2026-12-15)
+
+Snapdragon laptop (Windows 11 ARM64), toolchain 1.100.1, loopback only. Our client's engine with
+a stream connector of the test's own that opens the QUIC connection and its session stream
+(`crates/rmstsc-server/tests/e2e_quic.rs`); the limits tried with `quinn` clients and, for the
+Retry, a raw UDP socket that sends a captured client Initial and never answers.
+
+| Check | Result |
+|---|---|
+| `just check` (x64 and ARM64, clippy `-D warnings`) | pass |
+| `just test` | pass; `rmstsc-server` 217 unit tests (6 ignored) and 5 of the program |
+| `just e2e` | pass: 1 and 27 (`rmstsc-session`), 11 (`e2e_quic`, new, about 30 s), 51 (`e2e_server`, 1 ignored, unchanged) |
+| `e2e_quic` alone, three runs | 11 passed each time |
+| The pattern through QUIC | Bitmaps, and H.264 (OpenH264 on the server, our client's Windows decoder); one connector call each; RDP's UDP side channel not set up (the client reports it not asked for) |
+| A wrong password over QUIC | Refused once, never retried; the next attempt from the address held back as over TCP |
+| Before the logon | A second stream of either kind closes the connection (code 19); the server offers no datagrams; a handshake stalled in the client is dropped at 5 s (the test allows 4.9 to 6.5 s); no session stream: closed after 5 s (code 17) and nothing counted against the address; half a logon with 300 ms keep-alives: closed at the logon limit (3 s in the test, code 18) |
+| Retry | A sender that never answers gets a Retry (under 400 bytes, no TLS) for each Initial and nothing else; no handshake is started for it |
+| Limits | The 17th connection at once is refused, and a 3rd from one address; room again once the 16 are closed |
+| Early data | A client that would send it gets no 0-RTT keys from the server |
+| The end of a session | Cut by the server: the QUIC connection closes with code 5; a logoff told to the client: the client stops with "logged off", connects no second time, and the connection closes with code 1; the client closing its QUIC connection ends the server's session |
+| No UDP side channel over QUIC (2026-12-16, pin `41c10bfb`) | `no_udp_side_channel_is_offered_over_quic`: an IronRDP client driven by hand that asks for UDP is offered it over TCP and not inside QUIC; seen to fail before QUIC connections were marked. In the fork: the end-to-end suite 781 (2 new, each seen to fail with the switch ignored), the server's unit tests 47 |
+| Each new test seen to fail | 15 breakages, one at a time, each caught by its test for its own reason: no Retry, no limit on waiting connections, no handshake limit, extra streams let through, datagrams offered, no session-stream limit, no logon limit, early data allowed, no close code, QUIC past the throttle, a logon letting any QUIC connection go, no QUIC firewall rule, uninstall leaving it, the flag ignored, QUIC never handed to IronRDP |
+
+Found: IronRDP shuts a connection's stream down after a deliberate end (a logoff) but keeps the
+stream a while longer, so the QUIC connection is ended at the shutdown and not only at the drop
+(the logoff test failed until then). With aws-lc-rs's post-quantum key share a client's first
+flight is two datagrams, so a Retry or a refusal goes out twice per connection.
+
+Not checked: Linux and Windows x64 (CI, with the pull request); the service with
+`--own-transport` and its firewall rule on `nuck10` (the install test runs on the fake machine
+only); a real network.
+
+## Plan 7, task 5: the client chooses QUIC and falls back to TCP (2026-12-18)
+
+Snapdragon laptop (Windows 11 ARM64), toolchain 1.100.1, loopback only. Our client's engine with
+the own transport on, against `rmstsc-server` with QUIC on
+(`crates/rmstsc-server/tests/e2e_own_transport.rs`); TCP through `rmstsc-chaos`'s proxy where a test
+counts TCP connections, QUIC through its UDP relay where a test silences or delays it. A stand-in
+QUIC server that relays to the RDP test server and closes with a chosen code
+(`crates/rmstsc-session/tests/own_transport.rs`).
+
+| Check | Result |
+|---|---|
+| `just check` (x64 and ARM64, clippy `-D warnings`) | pass |
+| `just test` | pass; `rmstsc-session` 121 unit tests, supervisor 28, quic_gate 7; `rmstsc` 24; `rmstsc-gui` 198 (1 ignored); `rmstsc-server` 217 (6 ignored) and 5 |
+| `just e2e` | pass (second run; the first stopped on the lost-connection test, fixed as below): 1, 27 and 2 (`own_transport`, new) in `rmstsc-session`; 11 (`e2e_own_transport`, new, about 15 s), 12 (`e2e_quic`), 51 (`e2e_server`, 1 ignored) |
+| `e2e_own_transport` alone | 5 runs in a row, 11 passed each (about 15 s) |
+| QUIC answering | The session runs inside QUIC; no TCP connection at all |
+| UDP silent | Over TCP after the 400 ms wait (connected under 3 s on loopback); no handshake reached the server |
+| QUIC completing just after the wait (120 ms delay each way) | Over TCP; the late handshake closed without a stream; one CredSSP exchange in all |
+| No trace on the server | Inside QUIC and after a fallback: no failed, delayed, dropped or refused logon, no connection ended while the session lives |
+| A certificate not trusted | With the window's question: `CertificateRejected` with the server's fingerprint, no TCP connection; with the pin the next session runs inside QUIC and nothing was sticky. Headless: stops as a negotiation failure, no credential reached the server |
+| A wrong password | Stops with `AuthFailed`, one logon counted on the server, no TCP connection |
+| Sticky fallback | After an unanswered handshake the reconnect does not try QUIC; after a route change it does and runs inside it |
+| A QUIC connection lost in a session | The cookie resume tries QUIC for 1.5 s, then TCP; resumed with the cookie |
+| A close code as the only word | Code 1 (logged off): the client stops with "logged off" and connects no second time; code 6 (client stalled): resumed with the cookie, inside QUIC again |
+| The close-code tables | Client and server agree for codes 0 to 1024 |
+| Each new test seen to fail | The end-to-end tests with the connector switched off (10 of 11; the table check passes by construction), the logoff-by-code test with the close-code lookup switched off, the choice rule against a stub |
+
+Found: a cookie resume while the server still holds the session it replaces is taken by the server
+as a new logon (IronRDP renews its cookie on a preemption), over TCP as well; in one of three runs
+the test of a lost QUIC connection hit this until the server was made to see the end first. A
+display reset the supervisor is not listening for is not remembered (one run in three timed out);
+the tests ask again until the supervisor reconnects.
+
+Not checked: Linux and Windows x64 (CI); against `nuck10` by hand (inside QUIC, and over TCP with
+the UDP port closed, with times); a real network.
+
+## Plan 7, task 6: pause and resume instead of reconnect (2026-12-18)
+
+Snapdragon laptop (Windows 11 ARM64), toolchain 1.100.1, loopback only. Our client's engine with
+the own transport on, against `rmstsc-server` with QUIC on, QUIC through `rmstsc-chaos`'s UDP relay
+(`crates/rmstsc-server/tests/e2e_pause.rs`), the relay set to move its upstream socket when the
+client takes a new one, as a NAT does. Most tests shorten the pause and stall times to 1 s; the
+ten-second silence and the held key keep the plan's 3 s.
+
+| Check | Result |
+|---|---|
+| `just check` (x64 and ARM64, clippy `-D warnings`) | pass |
+| `just test` | pass; `rmstsc-session` 123 unit tests, supervisor 32 (4 new), quic_gate 7; `rmstsc-resilience` 24 (3 new); `rmstsc-chaos` udp 14 (2 new); `rmstsc` 25 (1 new); `rmstsc-gui` 199 (1 new, 1 ignored); `rmstsc-server` 220 (3 new, 6 ignored) and 5 |
+| `just e2e` | first run: everything passed but `e2e_quic`'s `a_logoff_over_quic_is_shown_and_not_retried` (the client's QUIC connection saw no close within 5 s); that test then passed 13 times alone and in `e2e_quic` three times in a row; second full run: all passed (1, 27, 2 in `rmstsc-session`; 11, 10, 12, 51 with 1 ignored in `rmstsc-server`) |
+| `e2e_pause` (new, about 62 s) | 10 passed, in four full runs |
+| Silence of 10 s | Paused 2.5 to 4 s after the cut (the target: a card within 4 s), resumed when the link returned; one logon, no cookie resume, no connection ended on the server; the server saw one stall and its end |
+| A changed address (relay's new port) and a route change (a new socket of the client's own) | The server sees the client at the new address; pictures go on; one logon |
+| A server restarted during a pause (same port, same certificate) | A probe finds it; the paused connection is given up; IronRDP reconnects inside the probe's connection, no handshake of its own; the new server counts one logon |
+| A restarted server that refuses the password | Probes count no logon; the reconnect is refused once, `AuthFailed`, never retried |
+| A key held when the link goes | Let go on the server within 4 s of the cut |
+| A still and a moving screen | Both stall and resume; with H.264 a key frame after the stall |
+| A stalled client | Kept below the idle time (6 s in the test), nothing captured for it meanwhile; ended at the idle time |
+| A client returning from an address the policy refuses (127.0.0.2) | Closed with `Refused`; the client reconnects |
+| `--silence-timeout 2 s`, silence of 4 s | Paused and resumed, not reconnected |
+| The grace of a Windows session | Counted from the stall (unit test with the service's stand-ins) |
+| Each new end-to-end test seen to fail | With the client's pause rule off: 7 of 10; with the server's key release, the path check, the probes, the rebind after a route change, the silence-timeout exemption and the whole picture on return off: 7 of 10; with the capture going on during a stall: the stalled-client test. Never seen failing: `a_changed_address_keeps_the_session` (`quinn`'s migration does it; our code only counts it) |
+
+Found: after a silence of 10 s the server's `quinn` connection answers nothing, acknowledgements
+included, until its next loss probe (15 s and more later): its congestion window is full of the
+silence's unacknowledged packets, and while stream data waits `quinn` sends no acknowledgement
+alone. A new path starts its bytes in flight at zero, so the paused client takes a new socket every
+second. Seen in the trace of the first runs, where the ten-second test was given up by its probe
+instead of resumed; with it, every run resumed. The time from the link's return to the resume is
+not measured here (it is bounded by that second and a keep-alive).
+
+Not checked: Linux and Windows x64 (CI); against `nuck10` by hand (the firewall cut of 26 s, Wi-Fi off
+for 30 s, Wi-Fi to a cable, each with `metrics.json`); a real NAT; the 75 s idle end with the plan's
+times end to end.
+
+## Plan 7, task 7: the connection's figures in the info panel and the metrics (2026-12-18)
+
+Snapdragon laptop (Windows 11 ARM64), toolchain 1.100.1, loopback only.
+
+| Check | Result |
+|---|---|
+| `just check` (x64 and ARM64, clippy `-D warnings`) | pass |
+| `just test` | pass; `rmstsc-session` 124 unit tests (1 new); `rmstsc` 27 (2 new); `rmstsc-gui` 204 (5 new, 1 ignored); the rest unchanged |
+| `e2e_pause` | 11 passed (1 new: the headless client's metrics fed from a session paused for 2 s through the chaos UDP relay name `quic`, count one pause of at least 2 s, no reconnect, and carry the QUIC connection's bytes and round trip) |
+| New tests seen to fail first | The row texts (`media_rows`: transport, round trip, packets lost, path packet size, pauses), pause counting in the window's statistics, `QuicStats` from quinn's figures, the metrics' `transport` and QUIC figures. Not seen failing: the history's QUIC line and the end-to-end test (written after their code) |
+
+Not checked: the panel by eye, and `--log-info-panel` against `nuck10` over the own transport;
+Linux and Windows x64 (CI).
+
+## Plan 7, task 8: the hellos, and input on its own stream (2026-12-18)
+
+Snapdragon laptop (Windows 11 ARM64), toolchain 1.100.1, loopback only.
+
+| Check | Result |
+|---|---|
+| `just check` (x64 and ARM64, clippy `-D warnings`) | pass |
+| `just test` | pass; `rmstsc-wire` 16 unit tests (new crate); `rmstsc-session` 127 (3 new); `rmstsc-server` 221 (1 new); the rest unchanged |
+| `e2e_wire_input` (new) | 6 passed |
+| `e2e_own_transport`, only `the_client_and_the_server_agree_on_the_close_codes` | pass (close code 20 added on both sides) |
+| New tests seen to fail first | 13 of the 16 wire tests (decoders disabled), all 6 end-to-end tests (against stubs) |
+
+A key press while the client pastes 20 MB to the server, QUIC through the chaos UDP relay at
+5 Mbit/s with 10 ms each way and a 50 ms queue, the key pressed once the client had sent 1 MB of
+the paste; from the press to the server's input sink:
+
+| Input on | Time | Note |
+|---|---|---|
+| The input stream | 44, 48, 52, 70 ms (four runs) | The paste still running; no relay drop while the key travelled (the relay dropped 30 to 64 packets of the paste) |
+| RDP, inside the session stream | 33.5 s, 36.2 s, 36.5 s | After the whole paste; recorded, not a limit |
+
+Before the client's input was routed off IronRDP's thread, the first run on the stream took
+327 ms, of which up to 46 ms the key waited for that thread.
+
+`input_is_never_logged` checked once against a deliberate leak (the decoded events logged at
+debug level): it failed on the code of a typed character. Not checked: Linux and Windows x64
+(CI); the other end-to-end files (`e2e_server`, `e2e_quic`, `e2e_pause`, `e2e_own_transport`) were
+not run.
+
+## Plan 7, task 9: a stream per frame (2026-12-18)
+
+Snapdragon laptop (Windows 11 ARM64), toolchain 1.100.1, loopback only.
+
+| Check | Result |
+|---|---|
+| `just check` (x64 and ARM64, clippy `-D warnings`) | pass |
+| `just test` | pass; `rmstsc-session` 132 unit tests (5 new); `rmstsc-server` 224 (3 new, 6 ignored); `rmstsc` `cli` 28 (1 new); the rest unchanged |
+| `just e2e`, once | `e2e_input` 1, `e2e_reconnect` 27, `own_transport` 2, `e2e_frames` (new) 6, `e2e_own_transport` 11, `e2e_pause` 11, `e2e_quic` 12 passed; `e2e_server` 50 passed, 1 failed (`a_wrong_password_is_refused_and_not_retried`: `logons_failed` read 0, wanted 1), 1 ignored; `e2e_wire_input` not reached |
+| The failed test alone, five times | 5 passed |
+| `e2e_server` and `e2e_wire_input` again | 51 passed, 1 ignored; 6 passed |
+| New tests seen to fail first | The reader's 4 and the shared adapter's interleaving test (against stubs), the sharp pass's 2 (against stubs), the headless sink's (missing); 4 of the 6 end-to-end tests (no frame on a stream, against a server that did not offer own frames) |
+
+The failure looks like a race in that plan 5 test, which this task did not change: the server
+counts a failed logon in its hook after CredSSP refuses it, and the client can report the
+refusal before that. No own transport is involved.
+
+The still pattern through frame streams against RDP's graphics channel, both composed by the
+test's CPU sink, compared where the parked bar is the same in both:
+
+| Encoder | Pixels compared | Mean difference | Largest |
+|---|---|---|---|
+| OpenH264 | 480000 | 0.000 | 0 |
+| The GPU's (Adreno) | 470400 | 0.004 | 8 |
+
+Ten blinks of plan 5's cursor on streams: 10 frames, no key frame, 675 bytes of access units (the
+same as plan 5 measured in RDP's channel). With the client's hello 1.5 s late: 44 frames in RDP's
+channel, then only on streams. A resolution change twice: one surface each, nothing drawn on a
+surface that was gone.
+
+Not checked: the window against `nuck10` (60 frames per second, by eye, the info panel); Linux
+and Windows x64 (CI).
+
+## Plan 7, task 10: after a stall, one fresh frame (2026-12-18)
+
+Snapdragon laptop (Windows 11 ARM64), toolchain 1.100.1, loopback only, the UDP relay of
+`rmstsc-chaos` between client and server.
+
+| Check | Result |
+|---|---|
+| `just check` (x64 and ARM64, clippy `-D warnings`) | pass |
+| `just test` | pass; `rmstsc-session` 133 unit tests (1 new); `rmstsc-server` 227 (3 new, 6 ignored); the rest unchanged |
+| `just e2e`, once | `e2e_input` 1, `e2e_reconnect` 27, `own_transport` 2, `e2e_frames` 9 (3 new), `e2e_own_transport` 11, `e2e_pause` 11, `e2e_quic` 12, `e2e_server` 51 (1 ignored), `e2e_wire_input` 6: all passed |
+| New tests seen to fail first | The carrier's 3 (against stubs); the reader's restart test (the restart frame waited for the frames given up); `after_silence_one_restart_frame_arrives_and_it_shows_the_current_screen` against the code before this task (the first frame shown after the silence was captured 3.05 s before the link came back) |
+| New tests that passed before as well | `while_the_link_is_silent_nothing_is_encoded` (4 frames in the first 400 ms of silence, none after, before and after this task); `a_slow_link_gets_fewer_frames_not_older_ones` at the size chosen (below) |
+
+After 3 s of silence (moving pattern with a frame counter, OpenH264): the first frame shown came
+172 to 384 ms after the link returned, captured 33 to 184 ms after it, one restart frame, 4 frame
+streams reset.
+
+Frame age (shown minus captured, by the counter in the picture) through the relay at 1 Mbit/s
+each way, 20 ms round trip, a queue of 200 ms, after 3 s to settle, over 10 s:
+
+| Picture | Before this task | With it |
+|---|---|---|
+| Pattern and counter only (40 kbit/s; the link does not limit) | median 100 ms, largest 123 ms | not measured at 1 Mbit/s; on an unlimited link median 85 to 91 ms, largest 105 to 119 ms |
+| 96 x 72 of noise, about 7 KB a frame (the test) | 14 frames/s, median 174 ms, largest 246 ms | 14 frames/s, median 165 ms, largest 211 to 242 ms (5 runs) |
+| 112 x 84 of noise, about 10 KB a frame | 11 frames/s, median 307 ms, largest 510 ms | 11 frames/s, median 221 to 227 ms, largest 289 to 369 ms |
+| 160 x 120 of noise, about 24 KB a frame | 4.9 frames/s, median 857 ms, largest 1065 ms | 2.9 frames/s, median 355 ms, largest 708 ms |
+
+With a 50 ms or 100 ms queue the frames were not younger (loss and retransmission instead of
+queueing): 7 KB frames largest 264 and 305 ms, 14 KB frames 320 and 504 ms. About 85 ms of every
+age is the debug build's own path on this laptop (an unlimited link shows it). The limit of the
+plan (250 ms plus the round trip) holds up to about 7 KB a frame at 1 Mbit/s; smaller frames on a
+slow link are task 11's.
+
+Not checked: Linux and Windows x64 (CI); a real link.
+
+## Plan 7, task 11: the encoder follows the connection (2026-12-18)
+
+Snapdragon laptop (Windows 11 ARM64), toolchain 1.100.1, debug build, loopback through the UDP
+relay of `rmstsc-chaos` with 10 ms each way; the Qualcomm GPU encoder (memory pictures).
+
+| Check | Result |
+|---|---|
+| `just check` (x64 and ARM64, clippy `-D warnings`) | pass |
+| `just test` | pass; `rmstsc-server` 234 unit tests (7 new, 6 ignored); the rest unchanged |
+| `just e2e`, once | `e2e_input` 1, `e2e_reconnect` 27, `own_transport` 2, `e2e_frames` 12 (3 new), `e2e_own_transport` 11, `e2e_pause` 11, `e2e_quic` 12, `e2e_server` 51 (1 ignored), `e2e_wire_input` 6: all passed |
+| New tests seen to fail first | `rate.rs`'s 6 and the carrier's report test (against stubs or the rule before them); `when_the_limit_is_lifted_the_quality_returns_within_five_seconds` and `after_a_pause_the_quality_is_back_within_five_seconds` against `rate.rs` and `gfx.rs` before this task (the offset not back in 5 s; the restart a sharp frame) |
+| New test that passed before as well | `at_five_megabits_the_picture_stays_under_the_limit_and_current` (largest age 103 ms before; the RDP probe's round trip over the QUIC stream already held it) |
+
+A whole screen of moving grain (amplitude 4 to 48 by bands) at 25 to 27 frames a second; GPU
+frame sizes by quantiser: 30: 66 KB, 32: 47 KB, 34: 32 KB, 36: 20 KB, 38: 9 KB, 40: 2.7 KB.
+
+| Run | Figures |
+|---|---|
+| Unlimited, after the start settled (offset 0 after 0 to 3.8 s: the first window is small) | 13.4 to 13.7 Mbit/s, 25.4 to 26.0 frames/s |
+| 5 Mbit/s, queue 200 ms, after 3 s, over 10 s (5 runs) | 1.96 to 2.02 Mbit/s, 26.9 to 27.3 frames/s; frame age median 66 to 70 ms, 95th 151 to 161 ms, largest 184 to 187 ms; offset up to 10; no wait for the window (the round trip over its lowest raised it) |
+| The limit lifted | offset back at zero (and staying there 0.5 s) after 0.9 to 1.3 s (3 runs) |
+| After 4 s of silence (pattern with 96 x 72 of noise, 22 frames/s) | one restart frame, at motion quality; offset at zero and half the frame rate or more after 1.0 to 4.9 s (8 runs) |
+
+About 60 ms of every age is the debug build's own path here. Measured on the way, before the
+deviations in the plan's note: with a refusal counted at three quarters of the window, the pause
+test missed 5 s in most runs (the offset stayed raised 5 to 5.5 s); with the sharp pass running while held back, three 216 KB sharp
+frames went right after the restart.
+
+Not checked: OpenH264 under a limit (its quantiser does not follow the offset); loss as a signal;
+`nuck10` by hand; Linux and Windows x64 (CI).
+
+**Found by hand check 2026-12-19:** server on `nuck10`, 2560 x 1600, a full screen of changing
+random text, through the relay with 10 ms each way: 49 frames in 40 s without a limit and 17 in
+40 s at 5 Mbit/s, all sharp, about 2.2 MB each (the cause and the fix are in the plan's note).
+Checked after the fix on the Snapdragon laptop, debug build, Qualcomm GPU encoder:
+
+| Check | Result |
+|---|---|
+| 800 x 600 of loud grain, 5 Mbit/s from the start, 20 ms round trip, 10 s: before | 11 frames (1.1 a second), 11 sharp, 468 KiB on average |
+| The same after (first run) | 75 frames (7.5 a second), none sharp, 77 KiB on average; the sharp pass 1.3 s after the screen stopped, once |
+| `just check` (x64 and ARM64, clippy `-D warnings`) | pass |
+| `rmstsc-server` unit tests | 244 passed, 6 ignored (2 new: one seen failing, every one of 20 changes sharp; one a guard that passed before) |
+| `e2e_frames`, `e2e_server`, once | 13 passed (1 new, seen failing; the same figures as the first run); 51 passed, 1 ignored |
+
+**The second finding of 2026-12-19:** with that fix `nuck10` sent motion frames, but 56 in 40 s
+without a limit (1060 KiB on average), 23 to 34 in 40 s at 5 Mbit/s (573 KiB), and 14 a second in
+the window over Wi-Fi (390 KiB). Reproduced and fixed on the Snapdragon laptop (debug build,
+Qualcomm GPU encoder, 800 x 600 of loud grain, about 230 KB a motion frame at offset 0, through the
+UDP relay, which dropped nothing on the runs without a limit); one run each unless noted:
+
+| Run | Before | After |
+|---|---|---|
+| 2 Mbit/s, queue 20 ms, 20 ms round trip | offset 0 throughout, 5 to 6 frames in 16 s | offset 12 from the third frame |
+| 3 Mbit/s, queue 20 ms, 12 s from the third frame (the new test; 2 runs before, with the wait rule off, 3 after) | offset 2 to 4, 1.2 frames/s, 186 to 195 KiB | offset 12 throughout, 2.1 to 2.3 frames/s, 75 to 91 KiB |
+| 5 Mbit/s, queue 50 ms | offset 12 after 6 s, then 4 frames/s | offset 12 after the first frame, then 4 frames/s |
+| No limit, 20 ms round trip, 14 to 16 s | client's receive buffer 64 KB: 17 packets lost in 8 events, window 230 to 460 KB, offset 2 to 10, 10 to 18 Mbit/s, 10 to 14 frames/s | 2 MB: none lost, window 1.1 to 2.0 MB, offset 0 once settled, 37 Mbit/s, 20 frames/s (the test client's CPU decode is the limit) |
+| No limit, 4 ms round trip, 10 s | 64 KB (with the new rate rule): 57 lost in 10 events, offset 4 to 10, 14 to 21 Mbit/s | 2 MB: none lost, offset 0 to 4, 31 to 35 Mbit/s |
+
+| Check | Result |
+|---|---|
+| `just check` (x64 and ARM64, clippy `-D warnings`) | pass |
+| `rmstsc-server` unit tests | 250 passed, 6 ignored (6 new, 3 seen failing) |
+| `rmstsc-session` unit tests | 135 passed (1 new, seen failing) |
+| `e2e_frames` | 14 passed (1 new, seen failing). The full run before it failed one test: `after_a_pause_the_quality_is_back_within_five_seconds` |
+
+**`after_a_pause_the_quality_is_back_within_five_seconds` is unreliable**, with and without these
+fixes. Run by itself: 3 of 7 runs over 5 s with both fixes switched off, 0 of 7 with only the 2 MB
+buffer, 1 of 7 with only the wait rule, 1 of 7 with both, and 4 of 8 with both as committed (the
+wait after a restart frame is left out, which was meant to help and did not show that it does).
+The samples are too small to tell these apart, so a slower return after a pause is not ruled out.
+
+Not checked: `nuck10` with these fixes (so whether the window's 14 frames a second rise, and to
+what); Linux and Windows x64 (CI).
+
+## Plan 7, task 12: measured under loss (2026-12-18)
+
+Snapdragon laptop (Windows 11 ARM64), toolchain 1.100.1, **release build** (`cargo test --release`;
+it built without trouble this time, `aws-lc-sys` included), loopback through the relays of
+`rmstsc-chaos`; the Qualcomm GPU encoder (memory pictures), CPU decode, a sink that reads the
+picture's number from the bottom strip. `just loss` ran the 12 ignored tests of `e2e_loss.rs` once,
+30 s measured per run after a 3 s warm-up, 60 runs in about 45 minutes; the loss seeded the same
+(`0x1055`) in every run. The screens make 60 pictures a second at 800 x 600: `text` is console
+text scrolled one 16-pixel line every picture, `pattern` a whole screen of moving grain (the rate
+tests' screen). A key press goes every 200 ms.
+
+The three ways to carry the session:
+
+- `frames`: the own transport, frame streams and the input stream (tasks 8 to 11).
+- `quic-rdp`: the own transport's first stage: RDP inside the QUIC stream, the picture in RDP's
+  graphics channel and input in RDP (the client offers neither frames nor input; new
+  `IronRdpEngine::with_own_frames(false)`).
+- `tcp+udp`: RDP over TCP with RDP's UDP side channel (MS-RDPEUDP in our IronRDP fork), which
+  carries the graphics. The round trip is split over the TCP proxy (new: a fixed delay each way)
+  and the UDP relay. **The loss applies to the UDP side channel only**: the TCP proxy cannot lose
+  packets (it sees a byte stream, and a packet-level tool is out of scope), so input, the frame
+  acknowledgements and the rest of RDP on TCP see the delay but no loss.
+
+What the columns mean (milliseconds unless named):
+
+- Frames/s: frames shown with a readable number, per second.
+- Age: shown time minus capture time of the picture shown. On this laptop about 15 to 18 ms of it
+  is the test's own path at 5 ms round trip without loss.
+- Added: a frame's age minus the median age of the same transport, round trip and screen without
+  loss (so the loss-0 row has 0 at its median, and a run with a smaller picture can go negative).
+- Wait behind: how long a frame waited behind the one before it: the frame before it was shown only
+  after this one would have been shown at the usual age (its capture time plus the loss-0 median).
+  Measured at the sink, the same way for every transport, because neither QUIC's nor TCP's queues
+  are visible to the test. The plan's "an older frame waited behind a newer one" is read as this
+  wait of one frame behind another.
+- Key: from the client's key press to the server's input sink.
+- Picture kbit/s: the H.264 the server handed over; Down kbit/s: what the UDP relay carried to the
+  client (for `tcp+udp` the UDP side channel only). Datagrams: lost by the relay / relayed, both ways.
+- Notes: the encoder, the largest motion quantiser offset in the run, key frames, restart frames
+  and stale give-ups (frame streams), frames with an unreadable number or out of order, keys that
+  never arrived, and "2 sessions" where the session ended and resumed (its figures mix both).
+
+| Transport | RTT ms | Screen | Loss | Frames/s | Age p50 | Age p95 | Added p50 | Added p95 | Wait behind p95 | Wait behind max | Key p50 | Key p95 | Picture kbit/s | Down kbit/s (relay) | Datagrams lost/relayed | Notes |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| frames | 50 | pattern | 0% | 45.4 | 53.4 | 77.8 | 0.0 | 24.4 | 0.0 | 66.6 | 29.4 | 39.4 | 24002 | 24579 | 0/75257 | gpu, offset up to 0, 0 key, 0 restart, 0 stale |
+| frames | 50 | pattern | 0.5% | 44.8 | 36.0 | 100.5 | -17.3 | 47.1 | 24.4 | 167.2 | 31.1 | 38.8 | 1873 | 1960 | 52/9159 | gpu, offset up to 12, 0 key, 0 restart, 0 stale |
+| frames | 50 | pattern | 1% | 45.2 | 36.0 | 100.0 | -17.4 | 46.6 | 21.1 | 85.1 | 31.2 | 40.4 | 1561 | 1674 | 87/8326 | gpu, offset up to 12, 0 key, 0 restart, 0 stale |
+| frames | 50 | pattern | 3% | 41.1 | 35.7 | 110.9 | -17.7 | 57.6 | 40.2 | 239.2 | 32.4 | 62.9 | 632 | 700 | 142/5158 | gpu, offset up to 12, 0 key, 0 restart, 0 stale |
+| frames | 50 | pattern | 100 ms/5 s | 25.4 | 103.3 | 179.7 | 49.9 | 126.3 | 86.8 | 467.1 | 31.7 | 41.6 | 12314 | 12645 | 653/39100 | gpu, offset up to 4, 0 key, 0 restart, 0 stale |
+| frames | 50 | text | 0% | 57.6 | 34.9 | 42.4 | 0.0 | 7.5 | 0.0 | 8.0 | 29.8 | 35.0 | 2142 | 2225 | 0/11498 | gpu, offset up to 0, 0 key, 0 restart, 0 stale |
+| frames | 50 | text | 0.5% | 11.9 | 95.4 | 175.6 | 60.5 | 140.7 | 60.7 | 102.5 | 33.0 | 42.0 | 2271 | 2326 | 52/8479 | gpu, offset up to 12, 0 key, 0 restart, 0 stale |
+| frames | 50 | text | 1% | 9.0 | 105.6 | 215.0 | 70.7 | 180.1 | 61.7 | 92.1 | 32.6 | 40.2 | 1822 | 1868 | 78/7329 | gpu, offset up to 12, 0 key, 0 restart, 0 stale |
+| frames | 50 | text | 3% | 4.0 | 257.2 | 446.1 | 222.4 | 411.2 | 82.8 | 132.1 | 33.0 | 43.2 | 1274 | 1304 | 150/5366 | gpu, offset up to 12, 0 key, 0 restart, 0 stale |
+| frames | 50 | text | 100 ms/5 s | 33.6 | 49.9 | 123.9 | 15.1 | 89.0 | 75.1 | 307.8 | 31.8 | 41.9 | 4271 | 4382 | 94/14958 | gpu, offset up to 2, 0 key, 0 restart, 0 stale |
+| frames | 5 | pattern | 0% | 59.5 | 23.7 | 39.4 | 0.0 | 15.7 | 0.0 | 38.1 | 5.7 | 14.6 | 27620 | 28304 | 0/86571 | gpu, offset up to 2, 0 key, 0 restart, 0 stale |
+| frames | 5 | pattern | 0.5% | 59.3 | 18.2 | 26.6 | -5.5 | 2.9 | 0.0 | 28.6 | 8.5 | 17.3 | 2021 | 2115 | 60/10577 | gpu, offset up to 12, 0 key, 0 restart, 0 stale |
+| frames | 5 | pattern | 1% | 57.5 | 16.8 | 30.4 | -6.9 | 6.7 | 0.0 | 38.0 | 7.4 | 11.0 | 1459 | 1527 | 92/8693 | gpu, offset up to 12, 0 key, 0 restart, 0 stale |
+| frames | 5 | pattern | 3% | 57.0 | 17.2 | 39.8 | -6.5 | 16.1 | 0.0 | 120.5 | 7.0 | 13.2 | 713 | 766 | 179/6259 | gpu, offset up to 12, 0 key, 0 restart, 0 stale |
+| frames | 5 | pattern | 100 ms/5 s | 57.0 | 17.9 | 30.0 | -5.9 | 6.3 | 0.0 | 326.0 | 5.8 | 14.7 | 25716 | 26344 | 916/80744 | gpu, offset up to 4, 0 key, 0 restart, 0 stale |
+| frames | 5 | text | 0% | 59.6 | 15.0 | 16.5 | 0.0 | 1.5 | 0.0 | 0.0 | 7.2 | 9.9 | 2149 | 2234 | 0/11758 | gpu, offset up to 0, 0 key, 0 restart, 0 stale |
+| frames | 5 | text | 0.5% | 59.4 | 17.0 | 25.3 | 2.0 | 10.4 | 0.0 | 40.2 | 7.8 | 16.4 | 1759 | 1834 | 59/10327 | gpu, offset up to 12, 0 key, 0 restart, 0 stale |
+| frames | 5 | text | 1% | 58.8 | 17.9 | 35.7 | 3.0 | 20.7 | 0.0 | 44.6 | 8.2 | 17.0 | 1532 | 1604 | 104/9644 | gpu, offset up to 12, 0 key, 0 restart, 0 stale |
+| frames | 5 | text | 3% | 41.5 | 18.2 | 76.0 | 3.3 | 61.1 | 9.0 | 58.5 | 8.1 | 16.5 | 1823 | 1890 | 281/9714 | gpu, offset up to 12, 0 key, 0 restart, 0 stale |
+| frames | 5 | text | 100 ms/5 s | 55.7 | 15.4 | 23.3 | 0.4 | 8.4 | 0.0 | 227.5 | 7.5 | 16.5 | 2523 | 2613 | 107/12587 | gpu, offset up to 2, 0 key, 0 restart, 0 stale |
+| quic-rdp | 50 | pattern | 0% | 40.9 | 37.0 | 45.5 | 0.0 | 8.5 | 0.0 | 7.6 | 32.1 | 41.1 | 152 | 226 | 0/3418 | gpu, offset up to 12, 0 key |
+| quic-rdp | 50 | pattern | 0.5% | 39.9 | 36.0 | 43.8 | -1.0 | 6.8 | 0.0 | 71.6 | 32.4 | 41.1 | 146 | 219 | 15/3404 | gpu, offset up to 12, 0 key |
+| quic-rdp | 50 | pattern | 1% | 38.0 | 38.1 | 50.6 | 1.1 | 13.6 | 0.0 | 115.0 | 32.3 | 42.0 | 143 | 212 | 29/3271 | gpu, offset up to 12, 0 key |
+| quic-rdp | 50 | pattern | 3% | 13.2 | 40.6 | 127.6 | 3.6 | 90.6 | 65.8 | 3188.3 | 33.6 | 50.6 | 970 | 857 | 113/4066 | gpu, offset up to 12, 0 key |
+| quic-rdp | 50 | pattern | 100 ms/5 s | 38.9 | 38.4 | 49.1 | 1.4 | 12.1 | 0.0 | 265.5 | 32.8 | 43.6 | 144 | 215 | 37/3283 | gpu, offset up to 12, 0 key |
+| quic-rdp | 50 | text | 0% | 42.0 | 36.2 | 45.2 | 0.0 | 9.0 | 0.0 | 8.1 | 30.7 | 40.3 | 1048 | 1157 | 0/7033 | gpu, offset up to 12, 0 key |
+| quic-rdp | 50 | text | 0.5% | 28.9 | 38.9 | 182.2 | 2.6 | 145.9 | 118.8 | 266.7 | 32.2 | 41.5 | 1623 | 1729 | 46/8314 | gpu, offset up to 12, 0 key |
+| quic-rdp | 50 | text | 1% | 14.2 | 42.4 | 1467.8 | 6.2 | 1431.5 | 757.2 | 1779.6 | 33.4 | 42.4 | 1813 | 1813 | 73/6966 | gpu, offset up to 12, 0 key |
+| quic-rdp | 50 | text | 3% | 4.3 | 170.9 | 2929.2 | 134.7 | 2892.9 | 1965.8 | 2571.8 | 33.3 | 44.4 | 1339 | 1321 | 146/5301 | gpu, offset up to 12, 0 key |
+| quic-rdp | 50 | text | 100 ms/5 s | 39.1 | 36.5 | 48.7 | 0.2 | 12.5 | 0.2 | 305.5 | 31.7 | 42.4 | 1159 | 1270 | 63/7290 | gpu, offset up to 12, 0 key |
+| quic-rdp | 5 | pattern | 0% | 59.7 | 17.1 | 23.4 | 0.0 | 6.3 | 0.0 | 0.0 | 8.6 | 16.1 | 854 | 991 | 0/6530 | gpu, offset up to 12, 0 key |
+| quic-rdp | 5 | pattern | 0.5% | 59.4 | 17.2 | 25.0 | 0.2 | 7.9 | 0.0 | 41.7 | 9.1 | 16.5 | 601 | 720 | 32/5604 | gpu, offset up to 12, 0 key |
+| quic-rdp | 5 | pattern | 1% | 59.0 | 16.8 | 25.1 | -0.3 | 8.0 | 0.0 | 41.4 | 8.4 | 16.7 | 436 | 558 | 50/5162 | gpu, offset up to 12, 0 key |
+| quic-rdp | 5 | pattern | 3% | 57.9 | 16.9 | 35.6 | -0.2 | 18.6 | 0.0 | 64.8 | 8.4 | 19.0 | 271 | 380 | 123/4641 | gpu, offset up to 12, 0 key |
+| quic-rdp | 5 | pattern | 100 ms/5 s | 57.7 | 16.4 | 25.8 | -0.7 | 8.8 | 0.0 | 215.2 | 6.9 | 16.7 | 7988 | 8417 | 307/28009 | gpu, offset up to 12, 0 key |
+| quic-rdp | 5 | text | 0% | 59.7 | 17.9 | 24.0 | 0.0 | 6.1 | 0.0 | 0.0 | 8.9 | 16.9 | 1288 | 1432 | 0/9004 | gpu, offset up to 12, 0 key |
+| quic-rdp | 5 | text | 0.5% | 59.6 | 16.7 | 25.4 | -1.3 | 7.5 | 0.0 | 41.7 | 7.5 | 16.6 | 1308 | 1454 | 50/9078 | gpu, offset up to 12, 0 key |
+| quic-rdp | 5 | text | 1% | 59.4 | 17.4 | 26.3 | -0.5 | 8.3 | 0.0 | 40.1 | 8.5 | 17.3 | 1330 | 1476 | 99/9202 | gpu, offset up to 12, 0 key |
+| quic-rdp | 5 | text | 3% | 54.1 | 24.5 | 54.6 | 6.6 | 36.7 | 17.6 | 96.5 | 7.7 | 22.6 | 1472 | 1615 | 273/9363 | openh264, offset up to 12, 0 key |
+| quic-rdp | 5 | text | 100 ms/5 s | 58.0 | 16.9 | 22.9 | -1.0 | 5.0 | 0.0 | 227.0 | 6.7 | 17.4 | 1387 | 1533 | 67/9223 | gpu, offset up to 12, 0 key |
+| tcp+udp | 50 | pattern | 0% | 3.6 | 814.9 | 851.6 | 0.0 | 36.7 | 0.0 | 0.0 | 33.5 | 92.2 | 6173 | 6435 | 0/59172 | gpu, offset up to 12, 0 key |
+| tcp+udp | 50 | pattern | 0.5% | 0.1 | 900.0 | 973.8 | 85.1 | 159.0 | 0.0 | 0.0 | 33.4 | 60.0 | 173 | 142 | 6/1301 | gpu, offset up to 12, 0 key, 136 keys missing |
+| tcp+udp | 50 | pattern | 1% | 0.1 | 811.2 | 838.7 | -3.7 | 23.8 | 0.0 | 0.0 | 33.5 | 1732.1 | 348 | 260 | 21/2379 | gpu, offset up to 12, 1 key, 1 out of order, 63 keys missing, 2 sessions |
+| tcp+udp | 50 | pattern | 3% | 0.1 | 896.4 | 969.6 | 81.5 | 154.7 | 0.0 | 0.0 | 37.2 | 39.4 | 173 | 199 | 46/1767 | gpu, offset up to 12, 0 key, 136 keys missing |
+| tcp+udp | 50 | pattern | 100 ms/5 s | 0.2 | 804.4 | 8910.8 | -10.5 | 8095.9 | 7795.3 | 7795.3 | 31.4 | 41.7 | 347 | 324 | 64/2981 | gpu, offset up to 12, 0 key, 94 keys missing |
+| tcp+udp | 50 | text | 0% | 42.0 | 36.0 | 44.7 | 0.0 | 8.7 | 0.0 | 10.2 | 31.6 | 40.8 | 1049 | 1163 | 0/18465 | gpu, offset up to 12, 0 key |
+| tcp+udp | 50 | text | 0.5% | 1.5 | 38.7 | 6997.5 | 2.8 | 6961.5 | 2604.5 | 10722.1 | 33.1 | 41.4 | 302 | 298 | 15/3022 | gpu, offset up to 12, 0 key |
+| tcp+udp | 50 | text | 1% | 1.7 | 38.2 | 690.8 | 2.2 | 654.8 | 555.3 | 598.0 | 38.5 | 1551.5 | 377 | 278 | 25/2833 | gpu, offset up to 12, 1 key, 1 out of order, 7 keys missing, 2 sessions |
+| tcp+udp | 50 | text | 3% | 0.7 | 101.6 | 858.1 | 65.6 | 822.1 | 67.4 | 807.7 | 37.8 | 1791.9 | 206 | 147 | 34/1354 | gpu, offset up to 12, 1 key, 8 keys missing, 2 sessions |
+| tcp+udp | 50 | text | 100 ms/5 s | 3.3 | 38.5 | 928.0 | 2.6 | 892.0 | 259.8 | 892.0 | 34.6 | 1759.1 | 414 | 396 | 47/4178 | gpu, offset up to 12, 1 key, 1 out of order, 8 keys missing, 2 sessions |
+| tcp+udp | 5 | pattern | 0% | 59.4 | 18.4 | 24.3 | 0.0 | 5.9 | 0.0 | 34.2 | 7.1 | 14.0 | 12692 | 13334 | 0/132055 | gpu, offset up to 12, 0 key |
+| tcp+udp | 5 | pattern | 0.5% | 4.4 | 58.9 | 285.7 | 40.4 | 267.3 | 147.3 | 8123.4 | 9.2 | 17.6 | 266 | 293 | 14/2808 | gpu, offset up to 12, 0 key, 77 keys missing |
+| tcp+udp | 5 | pattern | 1% | 5.8 | 17.2 | 33.7 | -1.2 | 15.3 | 0.0 | 15.2 | 6.8 | 16.5 | 205 | 135 | 21/2247 | gpu, offset up to 12, 0 key, 124 keys missing |
+| tcp+udp | 5 | pattern | 3% | 0.2 | 21.6 | 35.3 | 3.2 | 16.9 | 0.0 | 0.0 | 9.8 | 17.5 | 369 | 120 | 28/1065 | gpu, offset up to 10, 1 key, 66 keys missing, 2 sessions |
+| tcp+udp | 5 | pattern | 100 ms/5 s | 23.6 | 16.6 | 23.0 | -1.8 | 4.5 | 0.0 | 348.9 | 9.9 | 1268.4 | 1523 | 1640 | 158/19039 | gpu, offset up to 12, 1 key, 1 out of order, 6 keys missing, 2 sessions |
+| tcp+udp | 5 | text | 0% | 59.6 | 17.9 | 24.1 | 0.0 | 6.2 | 0.0 | 0.0 | 6.1 | 13.9 | 1705 | 1878 | 0/28273 | gpu, offset up to 12, 0 key |
+| tcp+udp | 5 | text | 0.5% | 1.1 | 18.0 | 14348.4 | 0.1 | 14330.5 | 12386.9 | 14219.0 | 9.3 | 17.2 | 233 | 278 | 10/1921 | gpu, offset up to 12, 0 key |
+| tcp+udp | 5 | text | 1% | 2.0 | 19.4 | 391.7 | 1.5 | 373.8 | 174.7 | 555.6 | 9.7 | 1276.6 | 313 | 286 | 24/2646 | gpu, offset up to 10, 1 key, 1 out of order, 6 keys missing, 2 sessions |
+| tcp+udp | 5 | text | 3% | 0.8 | 18.6 | 56.8 | 0.7 | 38.9 | 15.0 | 22.0 | 16.8 | 1324.9 | 71 | 86 | 22/877 | gpu, offset up to 6, 1 key, 6 keys missing, 2 sessions |
+| tcp+udp | 5 | text | 100 ms/5 s | 17.5 | 17.8 | 25.9 | -0.0 | 8.1 | 0.0 | 365.9 | 16.3 | 1299.6 | 794 | 838 | 66/10850 | gpu, offset up to 8, 1 key, 1 out of order, 6 keys missing, 2 sessions |
+
+**Against the targets** (plan 7, "Measurable targets"):
+
+- **1 % loss at 5 ms, scrolling text** (57 frames a second or more; 95 % of frames within one frame
+  interval plus two round trips, 26.7 ms): on frame streams 58.8 frames a second: holds. Ages: the
+  95th percentile is 35.7 ms, over 26.7 ms if read as the whole age; the added delay's 95th
+  percentile is 20.7 ms, within 26.7 ms. The whole age includes the test's capture, encode and
+  decode path (16.5 ms at the 95th percentile without loss), which the target does not count, so
+  the target holds read as added delay, and does not as whole age. The moving pattern at 1 %:
+  57.5 frames a second, added 6.7 ms. At 3 % the text falls to 41.5 frames a second.
+- **1 % loss at 50 ms** (under 50 frames a second, or a 95th percentile of added delay over 50 ms,
+  calls for task 15): on frame streams the text shows 9.0 frames a second with 180 ms added at the
+  95th percentile (0.5 %: 11.9 and 141 ms), the pattern 45.2 frames a second with 46.6 ms. **Both
+  miss: by the plan's rule task 15 is called for.** Without loss at 50 ms the text shows 57.6 and
+  the pattern only 45.4 frames a second.
+
+What else the numbers say:
+
+- At 50 ms a frame stream that loses a packet holds the frames behind it (wait behind up to 60 to
+  80 ms at the 95th percentile) and the carrier's rule of at most 4 frames awaiting the client's
+  report then lets few new frames out: the text's 57.6 frames a second without loss is about 4
+  frames per round trip plus decode, and every retransmission stalls that window. Whether
+  datagrams with repair data (task 15) or a larger window of frames is the better answer is not
+  something this measurement decides.
+- Loss lowers the picture's quality on frame streams: with 0.5 % loss and more the motion quantiser
+  offset goes to 12 (the carrier sees refusals for lack of window as cubic shrinks the window) and
+  the pattern's picture falls from 24 to 28 Mbit/s to 0.6 to 2 Mbit/s. The fewer bytes are why its
+  ages at 5 ms are lower with loss than without.
+- `quic-rdp` (stage 1) at 5 ms is as good as frame streams or better (text at 1 %: 59.4 frames a
+  second, 8.3 ms added), with the offset at 12 from the start (RDP's own rate rule over the QUIC
+  stream). At 50 ms it shows 41 to 42 frames a second without loss (RDP's frame acknowledgements)
+  and the text collapses with loss (1 %: 14.2 frames a second, 1.4 s added): one ordered stream.
+- `tcp+udp` copes with no loss at all: from 0.5 % at either round trip it falls to 0.1 to 6 frames
+  a second with seconds of delay, sessions end and resume ("2 sessions"), and keys go missing.
+  Even without loss the pattern at 50 ms ran at 3.6 frames a second, 815 ms old. This is our fork's
+  MS-RDPEUDP against our server, not Windows' own; it is no reference for what mstsc does.
+- Key presses: on frame streams the key's median is the one-way delay plus 3 to 8 ms (5 ms:
+  5.7 to 8.5 ms, 50 ms: 29.4 to 33.0 ms) and its 95th percentile stays within 17.3 ms (5 ms) and
+  43.2 ms (50 ms) at every loss but 3 % on the pattern at 50 ms (62.9 ms); the input stream is
+  not held up by the picture.
+- One run (`quic-rdp`, 5 ms, text, 3 %) was encoded by OpenH264: the GPU encoder did not open for
+  that session; not looked into.
+
+| Check | Result |
+|---|---|
+| `just check` (x64 and ARM64, clippy `-D warnings`) | pass |
+| `cargo test -p rmstsc-chaos` | 12 proxy tests (2 new), 14 UDP: pass |
+| `cargo test -p rmstsc-session --lib` | 134 (1 new): pass |
+| `cargo test -p rmstsc-server --lib --bins` | 234 passed, 6 ignored: pass |
+| `cargo test -p rmstsc-server --test e2e_loss` (not ignored) | the 2 helper tests: pass; the 12 series ignored |
+| `just loss` (release) | 12 series, 60 rows, above |
+| `just e2e`, once | `e2e_input` 1, `e2e_reconnect` 27, `own_transport` 2, `e2e_frames` 12, `e2e_own_transport` 11, `e2e_pause` 11, `e2e_quic` 12, `e2e_server` 51 (1 ignored), `e2e_wire_input` 6: all passed |
+| Found on the way | the first version of the proxy's delay sent a clean FIN before the reset of a kill: `kill_connections_resets_instead_of_closing_cleanly` failed in about half its runs and three `sessions` unit tests of the server (which kill through the proxy) with it; fixed before the measurement's TCP rows were used and before `just e2e`, then 8 runs of the proxy tests and 2 of the sessions tests passed |
+| New tests seen to fail first | `a_delay_each_way_holds_every_byte_that_long_in_order` (against a `set_delay` that did nothing: 0.56 ms round trip), `frames_are_offered_with_a_sink_unless_turned_off` (against a switch that was not looked at), `percentile_is_the_nearest_rank` and `a_late_frame_holds_back_the_ones_after_it` (against stubs) |
+| New test that passed before as well | `the_delay_applies_to_connections_accepted_after_it_is_set` (a guard) |
+
+Not measured: loss on TCP (no packet-level tool); RDP's UDP side channel of Windows' own host;
+the 2560 x 1600 desktop of the targets table (the test screens are 800 x 600); a real link; the
+debug build (task 10's 85 ms are not in these figures); Linux and Windows x64.
+
+## Plan 7, task 13: the service and Windows sessions inside QUIC (2026-12-18)
+
+Snapdragon laptop (Windows 11 ARM64), toolchain 1.100.1, debug build, loopback; plan 6's fakes for
+the Remote Desktop service, its provider and the agents; the UDP relay of `rmstsc-chaos` for the
+pauses. Nothing was run on `nuck10`: the install, the firewall cuts of 26 s and 96 s, a second
+client, the logoff, the uninstall and the snapshot comparison move to the hand checks with task 14.
+
+| Check | Result |
+|---|---|
+| `just check` (x64 and ARM64, clippy `-D warnings`) | pass |
+| `cargo test -p rmstsc-server --lib` | 241 passed, 6 ignored (7 new; 6 of them run on Linux too); passed 3 times in a row after one fix to a test (below) |
+| `e2e_server`, `e2e_quic`, `e2e_own_transport`, `e2e_pause`, `e2e_frames`, once each | 51 (1 ignored), 12, 11, 11, 12: all passed |
+| New test seen to fail first | `media_is_allowed_only_after_the_handoff`: "media without a logon handed to Windows", phase `LoggedOn` for a session the handoff did not know |
+| New tests that passed before, each seen failing with its mechanism broken on purpose | `a_logon_over_quic_is_handed_to_windows_once` (credentials not taken out at the fetch: "the holder is empty after the fetch", 1 against 0); `a_second_logon_of_the_same_account_over_quic_replaces_the_first` (another account not refused: "bob is refused: Connected"; the live connection not broken first: order `incoming 1, incoming 2, broken 1`); `a_pause_inside_the_limit_tells_windows_nothing` (a stall closing the connection: "the agents stay with the session"); `a_pause_past_the_limit_tells_windows_the_connection_broke` (grace counted from the end: "not within 2s: Windows is told the connection broke"); `a_logoff_ends_the_quic_connection_with_logged_off` (logoff mapped to code 0: only `code=0` in the server's line); `the_screen_agents_frames_go_on_streams_over_quic` (the server's frame offer off: "not within 20s: the agent's frames on streams") |
+
+The pause tests scale the plan's times down: the server stalls a silent client after 1 s, ends it
+after 8 s (inside) or 6 s (past), and the grace is 4 s, counted from the stall. The test of a pause
+past the limit failed once in the whole suite (Windows not told): the server counts a connection
+ended a moment before its hooks report the end, and the test looked once; it now looks every
+iteration, as the service does every second, but within 2 s, so a grace counted from the end (4 s)
+still fails it.
+
+Not checked: the real Remote Desktop service and display driver, the times of 75 s and 60 s
+themselves, `nuck10` by hand; Linux and Windows x64 (CI).
+
+## Plan 7: the hand-check session prepared (2026-12-19)
+
+Scripts in `scripts/nuck10/` for the hand checks still open (`docs/hand-checks/plan7.md`), and a
+small program `rmstsc-chaos-relay` (`crates/rmstsc-chaos/src/bin/relay.rs`: the TCP and UDP chaos
+relays on loopback in front of a real server, with a rate limit, delay and queue). Nothing that
+changes `nuck10` was run.
+
+| Check | Result |
+|---|---|
+| Every script parsed with `[System.Management.Automation.Language.Parser]::ParseFile` | No errors |
+| `snapshot.ps1 -Name trial-prepare-20261219` against `nuck10` (read-only, 30 s) | 13 comparisons and 2 informational files written; the provider's class, `C:\ProgramData\IronRDPDisplay`, `C:\ProgramData\rmstsc-server` and the Ctrl+Alt+Del policy absent, two `rmstsc-server` rules for 3390; no session of `test` |
+| `compare.ps1` of that snapshot with itself | 13 of 13 the same |
+| The read-only helpers against `nuck10`: the standalone server's certificate fingerprint, its log's length and tail, Windows' session log | Fingerprint `a8cf36f9...` as noted before; the rest read |
+| `cargo test -p rmstsc-chaos --bin rmstsc-chaos-relay`; the relay run for 2 s | 2 passed (its arguments); it printed both ports and its counters |
+
+Not run: the cut, the connect times, the limited link, the window, the motion, the deploy and the
+service's install and uninstall; their log parsing was checked only on a sample line.
+
+## Plan 7: the Windows end-to-end tests on slow machines (2026-12-19)
+
+On the laptop (ARM64), after failures on GitHub's runners (run 50481928360). "One core" is the test
+program bound to one core, which gives the runner's figures for the slow link (oldest frame 319 ms
+here, 318 ms there).
+
+| Check | Result |
+|---|---|
+| `a_probes_connection_the_server_never_confirmed_is_not_used` before the fix, 3 runs | Failed each time: 2 connections given up instead of 1 |
+| `new_sockets_while_paused_do_not_break_a_probes_handshake` before the fix | Failed: no handshake got through within 20 s |
+| `a_server_restarted_during_a_pause_is_found_by_the_probe_and_reconnected`, 3 at a time | 45 of 45 pass (about 1 in 8 failed before); the two new tests 12 of 12 each |
+| `frames_move_to_streams_also_when_one_is_always_unacknowledged` (the server's unit tests) before the fix | Failed: 303 frames in RDP's channel in 10 s, none on a stream |
+| The slow link, the silent link and the move to streams, on two cores | 4 of 4 pass each |
+| The slow link and the silent link, on one core | 3 of 3 pass each, oldest frame 340 ms (limit about 400 ms). The move fails there at its last check: Media Foundation's decoder gives no picture for the first frame, 4 frames are dropped until the key frame it asks for |
+| The slow link with both window rules switched off; the silent link with the stale rule switched off | Both tests fail: oldest frame 1.5 s (limit 342 ms); stale after 3.4 s (limit 556 ms) |
+| `just check` (x64 and ARM64) | Passes |
+| `cargo test -p rmstsc-session --lib`; `cargo test -p rmstsc-server --lib` | 135 and 251 pass |
+| `e2e_pause`, `e2e_frames`, `e2e_own_transport`, `e2e_quic`, once each | 13, 14, 11 and 12 pass |
+
+Found by it: on a screen that keeps changing, frames never moved from RDP's channel to streams of
+their own when one was always unacknowledged (a slow client). No new frame now goes into RDP's
+channel from the hellos' agreement until those sent are acknowledged. The other three failures were
+the tests': one looked at the server's count after the client had left, two had limits for a fast
+machine; they now use the machine's own frame times.
+
 ## Hardware inventory
 
 For plans 2, 3, 5 and 8. Reported only; no code uses it yet.
@@ -800,3 +1375,34 @@ attached: see "Running it on the test machine" in `reference.md`.
   creates the same Microsoft H.264 MFT without a D3D manager, so our client
   currently decodes H.264 on the CPU. Plan 3 adds the device manager rather
   than a new decoder; it must not look for a vendor MFT.
+
+## Plan 7: the hand checks (2026-12-19)
+
+The laptop (ARM64, Wi-Fi, about 230 Mbit/s from `nuck10` by `scp`) against `nuck10`, with the
+scripts in `scripts/nuck10/` and the list in `docs/hand-checks/plan7.md`. Release builds. The
+session found four faults, fixed the same day: a screen that keeps changing went out sharp on a
+slow link, frames far too large for the link were not made coarser, the client's UDP socket had
+too small a receive buffer, and a paused client could break the handshake that was to bring it
+back (tasks 6 and 11 in the plan). The last of them, and the move of frames to streams on a screen that never
+rests, were fixed after these runs and have not been repeated on `nuck10`.
+
+| Check | Standalone server | Service (Windows session) |
+|---|---|---|
+| Time to connect, median: TCP / inside QUIC / UDP blocked | 130 / 107 / 512 ms (5 each) | 109 / 148 / 555 ms (3 each; QUIC over the 10 ms target) |
+| Link cut for 26 s | Pause after 2.8 s; no reconnect; picture back within about 2 s | Pause after 3.1 s; no reconnect; picture back within about 1 s; nothing in Windows' log during the cut |
+| Link cut for 96 s | Not run | Windows told 75 s after the silence began; one reconnect; the same Windows session; that session then ran over TCP |
+| Wi-Fi off for 48 s | No reconnect; resumed 1.2 s after the laptop had its address, picture 1.3 s | Not run |
+| Scrolling console text | 35 to 40 redraws a second, the text's own pace (a line every 30 ms); smooth by eye | Window use and a video: smooth by eye |
+| A full screen of new random text (about 400 KB a frame), Wi-Fi, GPU decode | 14 frames a second before the fixes, 34 after (21 to 53, 185 Mbit/s); the target of 60 is missed | Not run |
+| The same through the relay, 20 ms round trip, no limit | 1 frame a second before, 27 after | Not run |
+| The same at 5 Mbit/s | About 1 frame a second before and after; the rate stayed within the limit | Not run |
+| Clipboard (text, image, file), resolution change | Pass (the user) | Not asked again |
+| Second client as the same account | Not run | The first ends with "another connection took over", no reconnect |
+| Sound, a file copy and typing at once; sign-out | Not run | Pass (the user); the window ends as logged off, no reconnect |
+| Install, uninstall against the snapshot | | 13 of 13 comparisons the same |
+
+The picture's return is read from summaries written once a second, so it is good to about a second.
+
+Not checked: Wi-Fi to a cable (the laptop has no network port), the lock screen over the own
+transport (Windows offers no Lock in the session's Start menu), `--no-own-transport` in the
+window, 30 minutes of ordinary use.

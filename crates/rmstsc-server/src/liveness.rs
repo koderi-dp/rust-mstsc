@@ -24,6 +24,12 @@
 //!   graphics pipeline stopped, and graphics lost on the UDP side channel. It cannot see a stuck
 //!   client while the screen is still (no frame is sent, so none is missing).
 //!
+//! A connection inside QUIC (plan 7) has none of the first three: no TCP, no bound on a write, and
+//! the graphics rule does not apply. Its rule is a **stall** (`quic`): no packet from the client
+//! for 3 s stops encoding and lets go of every key and button the client held, the session is
+//! kept, and the connection's idle time (75 s) ends it. In Windows sessions the grace period of a
+//! dropped link is counted from the moment the stall began.
+//!
 //! The RDP heartbeat the server also sends (when the client asks for it) goes one way: it lets
 //! the client notice a dead server, and the server learns nothing from it.
 //!
@@ -86,8 +92,14 @@ impl Ended {
 #[derive(Default)]
 struct KillState {
     ended: Option<Ended>,
+    /// The reason the client was told its session ends (see `SessionEnder::end_current_with`).
+    told: Option<crate::EndReason>,
     /// The OS ended the connection with a timeout (counted once).
     timed_out: bool,
+    /// A connection inside QUIC: its own rules notice a silent client.
+    quic: bool,
+    /// Since when its client has been silent (the stall), if it is.
+    stalled_since: Option<std::time::Instant>,
     read: Option<Waker>,
     write: Option<Waker>,
 }
@@ -133,9 +145,46 @@ impl KillSwitch {
         ServerStats::bump(&self.stats.connections_timed_out_by_the_os);
     }
 
+    /// The connection runs inside QUIC: the rules for TCP and for unacknowledged frames do not
+    /// apply to it.
+    pub fn mark_quic(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.quic = true;
+        }
+    }
+
+    pub fn is_quic(&self) -> bool {
+        self.state.lock().is_ok_and(|s| s.quic)
+    }
+
+    /// Its client went silent at `since` (`None`: it is heard again).
+    pub fn set_stalled(&self, since: Option<std::time::Instant>) {
+        if let Ok(mut state) = self.state.lock() {
+            state.stalled_since = since;
+        }
+    }
+
+    /// Whether its client is silent now: nothing is encoded for it.
+    pub fn stalled(&self) -> bool {
+        self.state.lock().is_ok_and(|s| s.stalled_since.is_some())
+    }
+
     /// Why the connection was ended, if it was.
     pub fn ended(&self) -> Option<Ended> {
         self.state.lock().ok().and_then(|s| s.ended)
+    }
+
+    /// Notes the reason the client is being told its session ends (the first counts), for a
+    /// transport that can carry it once more when it closes (a QUIC connection's close code).
+    pub fn told(&self, reason: crate::EndReason) {
+        if let Ok(mut state) = self.state.lock() {
+            state.told.get_or_insert(reason);
+        }
+    }
+
+    /// The reason the client was told, if any.
+    pub fn told_reason(&self) -> Option<crate::EndReason> {
+        self.state.lock().ok().and_then(|s| s.told)
     }
 
     /// The error to fail with when killed; otherwise remembers who to wake.
@@ -159,7 +208,9 @@ impl KillSwitch {
 pub struct GuardedStream<S> {
     inner: S,
     kill: Arc<KillSwitch>,
-    write_limit: Duration,
+    /// `None`: a write may wait as long as the transport lets it (a QUIC connection, whose own
+    /// rules notice a silent client).
+    write_limit: Option<Duration>,
     /// Since when a write has been waiting without progress.
     stalled_since: Option<Instant>,
     timer: Option<Pin<Box<Sleep>>>,
@@ -167,7 +218,12 @@ pub struct GuardedStream<S> {
 
 impl<S> GuardedStream<S> {
     pub(crate) fn new(inner: S, kill: Arc<KillSwitch>, write_limit: Duration) -> Self {
-        Self { inner, kill, write_limit, stalled_since: None, timer: None }
+        Self { inner, kill, write_limit: Some(write_limit), stalled_since: None, timer: None }
+    }
+
+    /// With the kill switch only: no bound on a write that waits.
+    pub(crate) fn without_write_limit(inner: S, kill: Arc<KillSwitch>) -> Self {
+        Self { inner, kill, write_limit: None, stalled_since: None, timer: None }
     }
 
     /// The stream inside.
@@ -189,7 +245,8 @@ impl<S> GuardedStream<S> {
 
     /// The write waits: arms the timer from the first wait, and fails once the limit has passed.
     fn waiting(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
-        let deadline = *self.stalled_since.get_or_insert_with(Instant::now) + self.write_limit;
+        let Some(limit) = self.write_limit else { return Poll::Pending };
+        let deadline = *self.stalled_since.get_or_insert_with(Instant::now) + limit;
         let timer = self.timer.get_or_insert_with(|| Box::pin(tokio::time::sleep_until(deadline)));
         if timer.deadline() != deadline {
             timer.as_mut().reset(deadline);
@@ -278,39 +335,177 @@ impl Stall {
     }
 }
 
-#[derive(Default)]
-struct ConnectionsState {
-    open: Vec<(SocketAddr, Weak<KillSwitch>)>,
-    current: Weak<KillSwitch>,
+/// An open connection: the client's address and port, the tag the connection source gave it, and
+/// its kill switch.
+struct Open {
+    peer: SocketAddr,
+    tag: u64,
+    kill: Weak<KillSwitch>,
 }
 
-/// The kill switches of the open connections, by the client's address and port, and which of them
-/// carries the session (the one whose session started last).
+#[derive(Default)]
+struct ConnectionsState {
+    open: Vec<Open>,
+    current: Weak<KillSwitch>,
+    /// The QUIC connections, by their tag, until they go.
+    links: Vec<Weak<crate::quic::LinkState>>,
+    /// Clients silent now, by the address their session started from: since when. Kept until the
+    /// end of the connection is reported (see [`Connections::take_stall`]) or the client is heard.
+    stalls: Vec<(SocketAddr, std::time::Instant)>,
+}
+
+/// What the server does when a client stalls: let go of every key and button it held.
+pub(crate) type StallHook = Arc<dyn Fn() + Send + Sync>;
+
+/// The kill switches of the open connections, and which of them carries the session (the one
+/// whose session started last); and the QUIC connections, which are allowed more than their
+/// session stream only once their own logon is accepted.
+///
+/// A connection is found by its tag ([`ironrdp_server::IncomingConnection::tag`], unique in this
+/// server's run). Only for a session whose connection has none (tag 0: IronRDP's own entry
+/// points, which this server does not use) is the client's address and port used, which a TCP
+/// and a UDP connection can share; QUIC connections are never found that way.
 #[derive(Default)]
 pub(crate) struct Connections {
     state: Mutex<ConnectionsState>,
+    on_stall: Mutex<Option<StallHook>>,
+    /// The input handler RDP's input reaches, for the own transport's input stream.
+    input: Mutex<Option<crate::input::SharedHandler>>,
 }
 
 impl Connections {
-    /// A connection was accepted from `peer`.
-    pub fn opened(&self, peer: SocketAddr, kill: &Arc<KillSwitch>) {
+    /// A connection tagged `tag` was accepted from `peer`.
+    pub fn opened_tagged(&self, peer: SocketAddr, tag: u64, kill: &Arc<KillSwitch>) {
         if let Ok(mut state) = self.state.lock() {
-            state.open.retain(|(_, k)| k.strong_count() > 0);
-            state.open.push((peer, Arc::downgrade(kill)));
+            state.open.retain(|o| o.kill.strong_count() > 0);
+            state.open.push(Open { peer, tag, kill: Arc::downgrade(kill) });
         }
     }
 
-    /// The session of the connection from `peer` started.
-    pub fn session_started(&self, peer: Option<SocketAddr>) {
+    /// A connection without a tag was accepted from `peer`.
+    #[cfg(test)]
+    pub fn opened(&self, peer: SocketAddr, kill: &Arc<KillSwitch>) {
+        self.opened_tagged(peer, 0, kill);
+    }
+
+    /// The session of the connection tagged `tag` (with 0: the untagged one from `peer`) started.
+    pub fn session_started_tagged(&self, tag: u64, peer: Option<SocketAddr>) {
         if let Ok(mut state) = self.state.lock() {
-            let found = peer.and_then(|peer| state.open.iter().find(|(p, _)| *p == peer).map(|(_, k)| k.clone()));
+            let found = if tag != 0 {
+                state.open.iter().find(|o| o.tag == tag).map(|o| o.kill.clone())
+            } else {
+                peer.and_then(|peer| state.open.iter().find(|o| o.peer == peer).map(|o| o.kill.clone()))
+            };
             state.current = found.unwrap_or_default();
         }
+    }
+
+    /// The session of the untagged connection from `peer` started.
+    #[cfg(test)]
+    pub fn session_started(&self, peer: Option<SocketAddr>) {
+        self.session_started_tagged(0, peer);
     }
 
     /// The kill switch of the connection that carries the session.
     pub fn current(&self) -> Option<Arc<KillSwitch>> {
         self.state.lock().ok().and_then(|s| s.current.upgrade())
+    }
+
+    /// A QUIC connection whose session stream is about to be handed to the server.
+    pub fn quic_opened(&self, link: &Arc<crate::quic::LinkState>) {
+        if let Ok(mut state) = self.state.lock() {
+            state.links.retain(|l| l.strong_count() > 0);
+            state.links.push(Arc::downgrade(link));
+        }
+    }
+
+    /// What to do when a client stalls (let go of what it holds).
+    pub fn set_on_stall(&self, hook: StallHook) {
+        if let Ok(mut slot) = self.on_stall.lock() {
+            *slot = Some(hook);
+        }
+    }
+
+    /// The client of the connection tagged `tag` (its kill switch `kill`) went silent at `since`:
+    /// nothing is encoded for it, and what it held is let go now.
+    pub fn stall_began(&self, tag: u64, kill: Option<&KillSwitch>, since: std::time::Instant) {
+        if let Some(kill) = kill {
+            kill.set_stalled(Some(since));
+        }
+        if let Ok(mut state) = self.state.lock()
+            && let Some(peer) = state.open.iter().find(|o| o.tag == tag).map(|o| o.peer)
+        {
+            state.stalls.retain(|(p, _)| *p != peer);
+            state.stalls.push((peer, since));
+        }
+        let hook = self.on_stall.lock().ok().and_then(|h| h.clone());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// The client of the connection tagged `tag` is heard again.
+    pub fn stall_ended(&self, tag: u64, kill: Option<&KillSwitch>) {
+        if let Some(kill) = kill {
+            kill.set_stalled(None);
+        }
+        if let Ok(mut state) = self.state.lock()
+            && let Some(peer) = state.open.iter().find(|o| o.tag == tag).map(|o| o.peer)
+        {
+            state.stalls.retain(|(p, _)| *p != peer);
+        }
+    }
+
+    /// Since when the client whose connection from `peer` just ended had been silent, if it was;
+    /// forgotten here.
+    pub fn take_stall(&self, peer: SocketAddr) -> Option<std::time::Instant> {
+        let mut state = self.state.lock().ok()?;
+        let index = state.stalls.iter().position(|(p, _)| *p == peer)?;
+        Some(state.stalls.remove(index).1)
+    }
+
+    /// The input handler RDP's input reaches; the input stream's events go there too.
+    pub fn set_input_handler(&self, handler: crate::input::SharedHandler) {
+        if let Ok(mut slot) = self.input.lock() {
+            *slot = Some(handler);
+        }
+    }
+
+    /// Events from the input stream of the connection tagged `tag`, in order: given to the input
+    /// handler while that connection carries the session, dropped otherwise (a connection another
+    /// one replaced). Whether they were given.
+    pub fn stream_input(&self, tag: u64, events: Vec<ironrdp_pdu::input::fast_path::FastPathInputEvent>) -> bool {
+        let carries = self.state.lock().ok().is_some_and(|state| {
+            state.current.strong_count() > 0 && state.open.iter().any(|o| o.tag == tag && Weak::ptr_eq(&o.kill, &state.current))
+        });
+        if !carries {
+            return false;
+        }
+        let Some(handler) = self.input.lock().ok().and_then(|h| h.clone()) else { return false };
+        let Ok(mut handler) = handler.lock() else { return false };
+        for event in events {
+            crate::input::fast_path_event(&mut *handler, event);
+        }
+        true
+    }
+
+    /// What the frame carriers of the QUIC connection whose kill switch is `kill` share; `None`
+    /// for a TCP connection.
+    pub fn frame_link(&self, kill: &Arc<KillSwitch>) -> Option<Arc<crate::carrier::FrameLink>> {
+        let state = self.state.lock().ok()?;
+        state.links.iter().filter_map(Weak::upgrade).find(|l| l.killed_by(kill)).map(|l| l.frames())
+    }
+
+    /// The logon of the connection tagged `tag` was accepted: if it is a QUIC connection, that
+    /// one (and no other) may now do more than its session stream. Tag 0 matches nothing.
+    pub fn logged_on(&self, tag: u64) {
+        if tag == 0 {
+            return;
+        }
+        let link = self.state.lock().ok().and_then(|state| state.links.iter().filter_map(Weak::upgrade).find(|l| l.tag() == tag));
+        if let Some(link) = link {
+            link.logged_on();
+        }
     }
 }
 

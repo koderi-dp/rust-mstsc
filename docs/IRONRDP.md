@@ -7,17 +7,10 @@ and [Cargo.lock](../Cargo.lock) define the actual revision.
 
 ## Fork baseline
 
-IronRDP comes from our fork `koderi-dp/Iron-rdp`, pinned to commit
-  `1849c7f64de27178d2775bd95f134a8c5b7b1d20` (branch `rmstsc/tcp-stream-hook`:
-  upstream `5f0c63d7db4e93ec759afaef003a968358e7eec2` plus our changes, since
-  2026-12-10: the TCP stream hook, the disconnect code, per-frame timing
-  in the graphics client, embedder-chosen graphics capability sets, and
-  H.264 decode on a D3D11 device with pictures in shared textures, external composition of the graphics pipeline, and a UDP setup that runs
-  alongside the connection, the server's bitmap scan width in bytes, which
-  mstsc requires, a Media Foundation H.264 encoder that takes Direct3D 11 textures, auto-detect only for clients that support it, the bandwidth of a single write, the UDP side channel's state and round trip reported to the embedder, clipboards created on several threads at once, no file names in the clipboard's log lines, the UDP transport's traffic and retransmits reported to the embedder, and a hardened session protocol provider: no panic across COM, credentials fetched once and wiped, only a control pipe made with administrative rights is asked, a protocol version in its messages; and it names Windows' remote audio component, so its sessions have a sound device; and a hardened display driver: its structures asserted against the headers, no call to a function the framework lacks, its log off unless asked for and capped, no panic out of a callback, an ARM64 package). Never depend on a branch; moving the pin or the upstream base
-  is a deliberate task. A change to IronRDP is made in a clone of the fork,
-  tested there, pushed, and then pinned here. Keep each change small enough
-  to propose upstream.
+See the [commit inventory](ironrdp-fork.md) for application hooks, codecs,
+Windows service components and the transport integration. The Plan 7 pin
+is `41c10bfbea4a9cbaa1a6ef1319a2861177977dd1`. Never depend on a moving
+branch. Proposing changes upstream requires separate authorization.
 
 ## Changing the pin
 
@@ -39,7 +32,7 @@ Written 2026-12-09, after reading IronRDP's source at commit
 
 ## Correction to the earlier survey
 
-`02-rust-building-blocks-survey.md` was written from IronRDP's README. The
+`research/rust-building-blocks-survey.md` was written from IronRDP's README. The
 source tree shows far more already exists, so several "gaps" in that document
 are wrong:
 

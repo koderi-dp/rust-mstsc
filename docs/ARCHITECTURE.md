@@ -21,7 +21,8 @@ Crates under [crates](../crates/)
 |---|---|
 | `rmstsc-resilience` | Pure reconnect policy: backoff, retry-or-stop rules, budgets. Std only. |
 | `rmstsc-session` | Supervisor, IronRDP adapter, end-to-end tests. |
-| `rmstsc-chaos` | TCP fault-injection proxy for tests. |
+| `rmstsc-chaos` | TCP and UDP fault-injection proxy for tests. |
+| `rmstsc-wire` | Versioned messages and limits alongside RDP inside QUIC, without I/O. |
 | `rmstsc` | Headless command-line client with metrics. |
 | `rmstsc-input` | winit keys and mouse to RDP input events. |
 | `rmstsc-render` | wgpu renderer: the desktop texture, scaling and dimming in a shader. |
@@ -39,7 +40,7 @@ Crates under [crates](../crates/)
 - **Plan 3.** Prefer Media Foundation decoding into D3D11 textures shared
   with the DirectX 12 renderer. The GUI composes on the GPU where supported.
   Headless GPU readback has different costs. Verify the actual display path
-  and retain software fallback. See [GPU research](03-mstsc-gpu-pipeline.md).
+  and retain software fallback. See [GPU research](research/mstsc-gpu-pipeline.md).
 - **Plan 5.** Standalone mode shares the interactive Windows desktop on
   port 3390. Windows validates the sharing account. Keep test credentials
   confined to tests. The native encoder lives in the fork. Start with
@@ -52,8 +53,7 @@ Crates under [crates](../crates/)
 
 ## Proposals and evidence
 
-[QUIC work](https://github.com/koderi-dp/rust-mstsc/pull/12) is opt-in on a
-separate branch. Treat the [GNOME design](GNOME.md) as a feasibility proposal.
+[QUIC](QUIC.md) is available when both endpoints opt in. Treat the [GNOME design](GNOME.md) as a feasibility proposal.
 See [verification](verification.md) for what actually ran and the
 [historical design material](https://github.com/koderi-dp/rust-mstsc/tree/2d7af99a975fcdcacbb8450a36e672d5fde3816d/docs) for original plan context.
 

@@ -57,9 +57,10 @@ fn main() -> ExitCode {
 
 async fn run(args: Args, password: String) -> anyhow::Result<u8> {
     let target = target_from(&args, password);
-    let engine = IronRdpEngine::new(&target)?;
-    let link = engine.link();
     let network = NetworkChanges::default();
+    let engine = IronRdpEngine::new(&target)?.with_network_changes(network.clone());
+    let link = engine.link();
+    let own_transport = engine.own_transport();
     let _route_watch = watch_route(target.host.clone(), target.port, network.clone());
     drop(target);
     let controller = ReconnectController::new(Backoff::default(), Limits::default());
@@ -94,20 +95,23 @@ async fn run(args: Args, password: String) -> anyhow::Result<u8> {
         let event = tokio::select! {
             event = rx.recv() => event,
             _ = link_sample.tick() => {
-                if let Some(stats) = link.stats() {
-                    metrics.record_link(stats);
-                }
+                metrics.sample(&link, own_transport.as_ref());
                 continue;
             }
         };
         let Some(event) = event else { break };
-        metrics.record(&event, start.elapsed());
+        metrics.observe(&event, start.elapsed(), own_transport.as_ref());
+        if let (SessionEvent::Connected, Some(own)) = (&event, &own_transport) {
+            tracing::info!(transport = ?own.current(), "transport");
+        }
         match &event {
             // The headless client sends no input, so there is no input state to reset.
             // Not reported: the headless client does not ask about certificates.
             SessionEvent::FrameReady | SessionEvent::InputReset | SessionEvent::Pointer(_) | SessionEvent::CertificateRejected(_) => {}
             SessionEvent::Connecting { attempt } => tracing::info!(attempt, "connecting"),
             SessionEvent::Connected => tracing::info!("connected"),
+            SessionEvent::Paused => tracing::info!("paused: no packet from the server; the session is kept"),
+            SessionEvent::Resumed => tracing::info!("resumed"),
             SessionEvent::Reconnecting { attempt, delay } => {
                 tracing::info!(attempt, delay_ms = delay.as_millis(), "reconnecting");
             }

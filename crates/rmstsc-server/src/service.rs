@@ -833,6 +833,12 @@ impl SessionService {
         config.h264 = options.h264;
         config.encoder = options.encoder;
         config.udp = options.udp;
+        if options.own_transport {
+            match crate::quic::port(options.port, options.quic_port) {
+                Ok(port) => config.own_transport = Some(crate::OwnTransport::beside(&config.listen, port)),
+                Err(error) => warn!(error = format_args!("{error:#}"), "QUIC is not taken"),
+            }
+        }
         config.clipboard = true;
         config.injected_clipboard = Some(InjectedClipboard(Arc::new(self.user_agent.clipboard())));
         config.sound = true;
@@ -1002,6 +1008,9 @@ pub struct ServiceOptions {
     pub h264: bool,
     pub encoder: crate::h264::EncoderPreference,
     pub udp: bool,
+    /// Take RDP inside QUIC too (the own transport, plan 7), on `quic_port` or the port plus 1000.
+    pub own_transport: bool,
+    pub quic_port: Option<u16>,
     /// The hidden development switch: serve the console's session to its own account.
     pub console_session: bool,
 }
@@ -1016,6 +1025,8 @@ impl ServiceOptions {
             h264: true,
             encoder: crate::h264::EncoderPreference::Auto,
             udp: true,
+            own_transport: false,
+            quic_port: None,
             console_session: false,
         }
     }

@@ -25,7 +25,7 @@ measure tracked follow-ups only.
 
 ## Sequencing
 
-[Plan 7 review](https://github.com/koderi-dp/rust-mstsc/issues/16) and
+[Plan 7 verification](https://github.com/koderi-dp/rust-mstsc/issues/16) and
 [baseline design](https://github.com/koderi-dp/rust-mstsc/issues/14) can
 proceed together. Use the same workload to decide whether QUIC should
 expand beyond opt-in. Preserve the standard path for Microsoft hosts.

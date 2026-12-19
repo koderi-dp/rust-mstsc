@@ -24,12 +24,22 @@ check:
 
 test:
     cargo test --workspace --exclude rmstsc-session --exclude rmstsc-server
-    cargo test -p rmstsc-session --lib --test supervisor --test framebuffer
+    cargo test -p rmstsc-session --lib --test supervisor --test framebuffer --test quic_gate
     cargo test -p rmstsc-server --lib --bins
 
 e2e:
-    cargo test -p rmstsc-session --test e2e_reconnect --test e2e_input -- --test-threads=1
-    cargo test -p rmstsc-server --test e2e_server -- --test-threads=1
+    cargo test -p rmstsc-session --test e2e_reconnect --test e2e_input --test own_transport -- --test-threads=1
+    cargo test -p rmstsc-server --test e2e_server --test e2e_quic --test e2e_own_transport --test e2e_pause --test e2e_wire_input --test e2e_frames -- --test-threads=1
+
+# The measurement under loss (plan 7): the ignored tests of e2e_loss.rs, one at a time, in a
+# release build unless other cargo flags are given (`just loss ""` for a debug build). The whole
+# output goes to target/loss.log; the table of its rows is printed at the end.
+# RMSTSC_LOSS_SECONDS shortens each run (30 s by default).
+loss *flags="--release":
+    set -o pipefail; cargo test {{flags}} -p rmstsc-server --test e2e_loss -- --ignored --test-threads=1 --nocapture 2>&1 | tee target/loss.log
+    @echo "| Transport | RTT ms | Screen | Loss | Frames/s | Age p50 | Age p95 | Added p50 | Added p95 | Wait behind p95 | Wait behind max | Key p50 | Key p95 | Picture kbit/s | Down kbit/s (relay) | Datagrams lost/relayed | Notes |"
+    @echo "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
+    @grep -o 'LOSS|.*' target/loss.log | sed 's/^LOSS|/|/'
 
 # The test machine for tests that need SYSTEM (plan 6): key login as Administrator over Windows'
 # OpenSSH; its remote shell is cmd.
@@ -92,10 +102,41 @@ system-test filter="system_tests::":
 gui *args:
     cargo run -p rmstsc-gui -- {{args}}
 
+# Cargo never removes old build output, so `target` only grows (it reached 360 GB once). This
+# deletes what was not used for `days` days in every worktree of this repository and in the fork's
+# clones. Needs `cargo install cargo-sweep`. `just sweep 0 --dry-run` shows what a full sweep
+# would free without deleting.
+ironrdp_work_clone := env("RMSTSC_IRONRDP_WORK_CLONE", "C:/source/projects/Iron-rdp")
+short_targets := env("RMSTSC_SHORT_TARGETS", "C:/rt")
+
+sweep days="3" *flags:
+    #!/usr/bin/env bash
+    set -eu
+    cargo sweep --version >/dev/null 2>&1 || { echo "error: cargo-sweep is not installed (cargo install cargo-sweep --locked)" >&2; exit 1; }
+    {
+      git worktree list --porcelain | sed -n 's/^worktree //p'
+      echo "{{ironrdp_clone}}"
+      echo "{{ironrdp_work_clone}}"
+      git -C "{{ironrdp_work_clone}}" worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p'
+    } | sort -u | while IFS= read -r dir; do
+      [ -d "$dir/target" ] || continue
+      echo "== $dir"
+      cargo sweep --time {{days}} {{flags}} "$dir"
+    done
+    # Short build folders for worktrees whose own path is too long (see CLAUDE.md): whole
+    # folders, removed once nothing in them was written for `days` days.
+    for dir in "{{short_targets}}"/*/; do
+      [ -f "$dir/CACHEDIR.TAG" ] || continue
+      if [ -z "$(find "$dir" -maxdepth 2 -mtime -{{days}} -print -quit)" ]; then
+        echo "== $dir: unused for {{days}} days"
+        case " {{flags}} " in *" --dry-run "*|*" -d "*) ;; *) rm -rf -- "$dir" ;; esac
+      fi
+    done
+
 # The parts a Windows-sessions install needs besides the program (plan 6): IronRDP's protocol
 # provider and its display driver, built for x64 from a clone of our fork. The clone must be
 # clean and at the commit this workspace pins, so what is installed is what was reviewed.
-ironrdp_clone := env("RMSTSC_IRONRDP_CLONE", "C:/src/irdp-ph")
+ironrdp_clone := env("RMSTSC_IRONRDP_CLONE", "C:/source/projects/irdp-ph")
 # SHA-1 thumbprint of the code-signing certificate the driver is signed with. It is looked up in
 # the current user's certificate store; its private key never leaves this machine.
 driver_cert := env("RMSTSC_DRIVER_CERT", "")

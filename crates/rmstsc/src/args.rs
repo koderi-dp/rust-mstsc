@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use rmstsc_session::{H264Decode, Secret, Target, UdpOffer};
+use rmstsc_session::{H264Decode, QuicOffer, Secret, Target, UdpOffer};
 
 /// The password is deliberately not an option: it is read from `RMSTSC_PASSWORD`.
 #[derive(clap::Parser, Debug)]
@@ -59,6 +59,17 @@ pub struct Args {
     /// than CPU decode for desktop content (measured 2026-12-10).
     #[arg(long)]
     pub gpu_decode: bool,
+    /// Run the session inside QUIC to our own server (rmstsc-server) when it answers; otherwise
+    /// connect by TCP as without it, after a wait of 400 ms (1.5 s for a server that answered QUIC
+    /// before in this run). Off by default while the own transport is measured.
+    #[arg(long)]
+    pub own_transport: bool,
+    /// Connect by TCP only (the default for now).
+    #[arg(long, conflicts_with = "own_transport")]
+    pub no_own_transport: bool,
+    /// The server's QUIC port (default: the RDP port plus 1000).
+    #[arg(long, value_name = "PORT")]
+    pub quic_port: Option<u16>,
 }
 
 pub fn target_from(args: &Args, password: String) -> Target {
@@ -89,7 +100,14 @@ pub fn target_from(args: &Args, password: String) -> Target {
         }),
         h264: args.h264,
         decode: if args.gpu_decode { H264Decode::Gpu } else { H264Decode::Cpu },
-        // Headless: no GPU to compose on; the framebuffer composes as always.
-        graphics: None,
+        // Headless: no GPU to compose on; the framebuffer composes as always, except with the own
+        // transport, whose frames on streams of their own need a sink (one that only counts).
+        graphics: own_transport(args).map(|_| crate::sink::counting_sinks()),
+        own_transport: own_transport(args),
     }
+}
+
+/// The own transport asked for on the command line, to its QUIC port.
+fn own_transport(args: &Args) -> Option<QuicOffer> {
+    (args.own_transport && !args.no_own_transport).then(|| QuicOffer::for_rdp_port(args.port, args.quic_port)).flatten()
 }

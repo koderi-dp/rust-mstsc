@@ -30,6 +30,14 @@ results. Distinguish testing both halves of this project from interoperation
 with independent clients and servers. Record the commit, OS, hardware,
 commands, expected and observed behavior, skipped checks and cleanup.
 
+## Transport checks
+
+`just e2e` includes the client own_transport suite and server QUIC,
+fallback, pause, input and frame tests. Run `just loss` for the longer controlled QUIC comparison. Use the
+[Plan 7 lab procedure](hand-checks/plan7.md) only on an authorized test host.
+Check the [transport targets](QUIC.md#measurable-targets) against actual
+results and record incomplete checks separately.
+
 ## Privileged checks
 
 Review the [justfile](../justfile) before running `just system-test`.

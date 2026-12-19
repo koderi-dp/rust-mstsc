@@ -31,6 +31,12 @@ pub enum SessionEvent {
     InputReset,
     Connected,
     Reconnecting { attempt: u32, delay: Duration },
+    /// The connection went silent and is kept (the own transport's pause): no attempt and no
+    /// outage is counted, input is dropped, the picture stays. Ends with `Resumed`, or with
+    /// `Reconnecting` when the connection is given up.
+    Paused,
+    /// The paused connection carries packets again. Sent right after an `InputReset`.
+    Resumed,
     /// The framebuffer changed; read it with `SharedFramebuffer::take_dirty`. Notifications are
     /// dropped when the consumer is slow, which loses nothing.
     FrameReady,
@@ -157,6 +163,8 @@ impl<E: Engine> Supervisor<E> {
             let mut connected = false;
             // A display reset broke the connection; its cookie resume is not counted.
             let mut reset_pending = false;
+            // The connection is paused (see `EngineEvent::Paused`).
+            let mut paused = false;
 
             // Drive one engine run until it ends or we decide to stop.
             let end = loop {
@@ -191,6 +199,7 @@ impl<E: Engine> Supervisor<E> {
                     None => break SessionEnd::TransportLost,
                     Some(EngineEvent::Ended(end)) => break end,
                     Some(EngineEvent::Connected | EngineEvent::Reconnected) => {
+                        paused = false;
                         // Drop whatever was queued while no connection was up, apart from clipboard
                         // messages (see above).
                         while let Ok(item) = input.try_recv() {
@@ -203,6 +212,30 @@ impl<E: Engine> Supervisor<E> {
                         drop(out.send(SessionEvent::InputReset).await);
                         drop(out.send(SessionEvent::Connected).await);
                         connected = true;
+                    }
+                    Some(EngineEvent::Paused) => {
+                        // The connection is kept and nothing is counted: no attempt, no outage, no
+                        // credential. Input is dropped until it resumes.
+                        if connected {
+                            connected = false;
+                            paused = true;
+                            drop(out.send(SessionEvent::Paused).await);
+                        }
+                    }
+                    Some(EngineEvent::Resumed) => {
+                        // Only a pause of this connection ends here; after a reconnect prompt the
+                        // link is down until the engine reports `Reconnected`.
+                        if std::mem::take(&mut paused) {
+                            while let Ok(item) = input.try_recv() {
+                                if matches!(item, SessionInput::Clipboard(_)) {
+                                    drop(run_input.try_send(item));
+                                }
+                            }
+                            // The window lets go of the keys it holds before input goes on.
+                            drop(out.send(SessionEvent::InputReset).await);
+                            drop(out.send(SessionEvent::Resumed).await);
+                            connected = true;
+                        }
                     }
                     Some(EngineEvent::Pointer(pointer)) => {
                         if pointer.is_droppable() {
@@ -222,6 +255,7 @@ impl<E: Engine> Supervisor<E> {
                     Some(EngineEvent::ReconnectPrompt { attempt, respond }) => {
                         // The link is down until the engine reports `Reconnected`.
                         connected = false;
+                        paused = false;
                         // IronRDP prompts again after every failed cookie reconnect and hides why it
                         // failed. A second prompt means the cookie did not work (possibly a wrong
                         // password, where more tries risk an account lockout). Declining makes IronRDP

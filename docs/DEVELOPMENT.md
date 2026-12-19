@@ -35,12 +35,10 @@ Close only with acceptance evidence. Keep issue status out of Markdown.
 
 ## Resuming work
 
-At the migration baseline (`2d7af99`), Plans 1–6 had landed. The
-[QUIC PR](https://github.com/koderi-dp/rust-mstsc/pull/12) has additional
-code and hand checks. Check its current head and CI before working on
-transport. When reconciling its docs, retain new technical findings and
-hardware results, migrate open tasks to issues and keep the shared agent
-entry point. See [Plan 7 review](https://github.com/koderi-dp/rust-mstsc/issues/16).
+Plans 1–7 have landed. QUIC stays opt-in. See the [transport design](QUIC.md),
+[hand checks](hand-checks/plan7.md) and [GitHub milestone](https://github.com/koderi-dp/rust-mstsc/milestone/6)
+before changing transport defaults. Use `just sweep` with cargo-sweep for
+unused build output after checking its scope.
 
 Run [targeted checks](TESTING.md), review [fork constraints](IRONRDP.md),
 and use [benchmark procedures](BENCHMARKS.md) for performance changes.

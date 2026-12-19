@@ -146,6 +146,9 @@ impl AverageRate {
 pub struct Reading {
     /// The session socket's smoothed round trip and its byte counters (in, out), from the OS.
     pub tcp: Option<(Duration, u64, u64)>,
+    /// The QUIC connection's smoothed round trip and its byte counters (in, out), while the
+    /// session runs inside QUIC (then there is no TCP socket).
+    pub quic: Option<(Duration, u64, u64)>,
     /// The UDP transport's smoothed round trip, while a tunnel is up.
     pub udp_round_trip: Option<Duration>,
     /// The UDP transport's traffic, while a tunnel is up.
@@ -175,6 +178,7 @@ fn millis(d: Duration) -> f32 {
 pub struct History {
     pub round_trip_udp: Series,
     pub round_trip_tcp: Series,
+    pub round_trip_quic: Series,
     /// Bits per second over TCP and UDP together, and over UDP alone.
     pub receiving: Series,
     pub sending: Series,
@@ -202,8 +206,10 @@ impl History {
             Moment::Waiting | Moment::Down => None,
         };
         let r = reading.unwrap_or_default();
-        let tcp_in = self.tcp_in.rate(now, r.tcp.map(|t| t.1));
-        let tcp_out = self.tcp_out.rate(now, r.tcp.map(|t| t.2));
+        // The session's own connection: the TCP socket, or the QUIC connection in its place.
+        let connection = r.tcp.or(r.quic);
+        let tcp_in = self.tcp_in.rate(now, connection.map(|t| t.1));
+        let tcp_out = self.tcp_out.rate(now, connection.map(|t| t.2));
         let udp_in = self.udp_in.rate(now, r.udp.map(|u| u.bytes_received));
         let udp_out = self.udp_out.rate(now, r.udp.map(|u| u.bytes_sent));
         let retransmits = self.udp_retransmits.rate(now, r.udp.map(|u| u.retransmits));
@@ -213,6 +219,7 @@ impl History {
         let total = |tcp: Option<f64>, udp: Option<f64>| tcp.map(|t| bits(t + udp.unwrap_or(0.0)));
         self.round_trip_tcp.push(r.tcp.map(|t| millis(t.0)));
         self.round_trip_udp.push(r.udp_round_trip.map(millis));
+        self.round_trip_quic.push(r.quic.map(|q| millis(q.0)));
         self.receiving.push(total(tcp_in, udp_in));
         self.sending.push(total(tcp_out, udp_out));
         self.receiving_udp.push(udp_in.map(bits));
@@ -236,7 +243,8 @@ impl History {
     pub fn round_trip_graph(&self) -> Option<Graph> {
         let udp = self.round_trip_udp.ever().then(|| line("UDP", Tone::Accent, &self.round_trip_udp));
         let tcp = self.round_trip_tcp.ever().then(|| line("TCP", Tone::Secondary, &self.round_trip_tcp));
-        (udp.is_some() || tcp.is_some()).then(|| self.graph(Unit::Millis, [udp, tcp, None]))
+        let quic = self.round_trip_quic.ever().then(|| line("QUIC", Tone::Accent, &self.round_trip_quic));
+        (udp.is_some() || tcp.is_some() || quic.is_some()).then(|| self.graph(Unit::Millis, [udp, tcp, quic]))
     }
 
     /// Traffic: receiving and sending in total as lines, and what UDP receives as a faint area
@@ -375,6 +383,7 @@ mod tests {
     fn reading(tcp_in: u64, udp: Option<UdpTraffic>) -> Moment {
         Moment::Connected(Reading {
             tcp: Some((Duration::from_millis(3), tcp_in, tcp_in / 10)),
+            quic: None,
             udp_round_trip: udp.map(|_| Duration::from_micros(2_500)),
             udp,
             frame_rate: Some(60.0),
@@ -421,6 +430,21 @@ mod tests {
         // Waiting is not an outage: no mark.
         h.record(at(t, 6000), Moment::Waiting);
         assert!(!h.traffic_graph().unwrap().down[SAMPLES - 1]);
+    }
+
+    #[test]
+    fn inside_quic_the_round_trip_and_traffic_are_the_quic_connections() {
+        let t = Instant::now();
+        let mut h = History::default();
+        for s in 0..3 {
+            let quic = Some((Duration::from_millis(4), s * 1000, s * 100));
+            h.record(at(t, s * 1000), Moment::Connected(Reading { quic, frame_rate: Some(60.0), ..Reading::default() }));
+        }
+        assert_eq!(h.round_trip_quic.latest(), Some(4.0));
+        assert_eq!(h.round_trip_tcp.latest(), None);
+        assert_eq!(h.receiving.latest(), Some(8_000.0), "1000 B/s inside QUIC");
+        let round_trip = h.round_trip_graph().unwrap();
+        assert_eq!(round_trip.traces().map(|t| t.legend).collect::<Vec<_>>(), vec!["QUIC"]);
     }
 
     #[test]

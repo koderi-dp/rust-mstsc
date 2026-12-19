@@ -10,7 +10,7 @@
 
 use std::time::Duration;
 
-use rmstsc_session::UdpState;
+use rmstsc_session::{ChosenTransport, QuicStats, UdpState};
 use rmstsc_session::media::{Codec, CodecSet, FrameRecord, MediaSnapshot};
 
 use crate::path::CpuDecode;
@@ -186,6 +186,57 @@ pub fn transport_row(udp: UdpState) -> String {
     }
 }
 
+/// Transport with the own transport on (`--own-transport`): `QUIC`, `QUIC (paused 12 s)` while
+/// the connection is paused, and on TCP today's texts, saying the QUIC handshake went unanswered.
+/// `None` (before the first connection, or without the own transport) is today's row.
+pub fn own_transport_row(chosen: Option<ChosenTransport>, paused_for: Option<Duration>, udp: UdpState) -> String {
+    match (chosen, paused_for) {
+        (None, _) => transport_row(udp),
+        (Some(ChosenTransport::Quic), None) => "QUIC".to_owned(),
+        (Some(ChosenTransport::Quic), Some(paused)) => format!("QUIC (paused {} s)", paused.as_secs()),
+        (Some(ChosenTransport::TcpQuicNotAnswered), _) => {
+            let tcp = transport_row(udp);
+            match tcp.strip_suffix(')') {
+                Some(open) => format!("{open}; QUIC not answered)"),
+                None => format!("{tcp} (QUIC not answered)"),
+            }
+        }
+    }
+}
+
+/// Round trip inside QUIC: quinn's smoothed estimate, the lowest it measured beside it.
+pub fn quic_round_trip_row(stats: Option<&QuicStats>) -> String {
+    let Some(stats) = stats else { return NONE.to_owned() };
+    let smoothed = format_millis(stats.round_trip);
+    if stats.min_round_trip.is_zero() { smoothed } else { format!("{smoothed} (lowest {})", format_millis(stats.min_round_trip)) }
+}
+
+/// Packets lost on the QUIC path, of those sent.
+pub fn lost_packets_row(stats: Option<&QuicStats>) -> String {
+    let Some(stats) = stats else { return NONE.to_owned() };
+    let (lost, sent) = (stats.lost_packets, stats.sent_packets);
+    if lost == 0 {
+        return format!("None of {sent} sent");
+    }
+    let percent = lost as f64 * 100.0 / sent.max(1) as f64;
+    let share = if percent < 0.05 { "< 0.1 %".to_owned() } else { format!("{percent:.1} %") };
+    format!("{lost} of {sent} sent ({share})")
+}
+
+/// The largest UDP payload the QUIC path carries now.
+pub fn path_packet_size_row(stats: Option<&QuicStats>) -> String {
+    stats.map_or(NONE.to_owned(), |s| format!("{} bytes", s.path_mtu))
+}
+
+/// Pauses of a connection inside QUIC, beside the reconnects: none were reconnected.
+pub fn pauses_row(count: u32, last: Option<Duration>) -> String {
+    match (count, last) {
+        (0, _) => "None".to_owned(),
+        (n, Some(last)) => format!("{n} (last {:.1} s)", last.as_secs_f32()),
+        (n, None) => format!("{n} (one going on)"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -315,6 +366,57 @@ mod tests {
         assert_eq!(format_millis(Duration::from_micros(6_340)), "6.3 ms");
         assert_eq!(format_millis(Duration::from_micros(9_960)), "10 ms");
         assert_eq!(format_millis(Duration::from_micros(12_400)), "12 ms");
+    }
+
+    fn quic(round_trip_us: u64, lowest_us: u64, lost: u64, sent: u64, mtu: u16) -> QuicStats {
+        QuicStats {
+            connection: 1,
+            round_trip: Duration::from_micros(round_trip_us),
+            min_round_trip: Duration::from_micros(lowest_us),
+            bytes_in: 0,
+            bytes_out: 0,
+            lost_packets: lost,
+            sent_packets: sent,
+            path_mtu: mtu,
+        }
+    }
+
+    #[test]
+    fn the_own_transport_says_quic_paused_or_tcp_after_no_answer() {
+        assert_eq!(own_transport_row(Some(ChosenTransport::Quic), None, UdpState::NotAsked), "QUIC");
+        assert_eq!(own_transport_row(Some(ChosenTransport::Quic), Some(Duration::from_millis(12_400)), UdpState::NotAsked), "QUIC (paused 12 s)");
+        assert_eq!(own_transport_row(Some(ChosenTransport::Quic), Some(Duration::from_millis(300)), UdpState::Unknown), "QUIC (paused 0 s)");
+        assert_eq!(own_transport_row(Some(ChosenTransport::TcpQuicNotAnswered), None, UdpState::NotAsked), "TCP (QUIC not answered)");
+        // On TCP the UDP side channel still says what it does.
+        assert_eq!(own_transport_row(Some(ChosenTransport::TcpQuicNotAnswered), None, UdpState::InUse), "TCP + UDP (QUIC not answered)");
+        assert_eq!(
+            own_transport_row(Some(ChosenTransport::TcpQuicNotAnswered), None, UdpState::SettingUp),
+            "TCP (UDP being set up; QUIC not answered)"
+        );
+        // Before the first connection, or without the own transport: today's texts.
+        assert_eq!(own_transport_row(None, None, UdpState::NotAsked), "TCP");
+        assert_eq!(own_transport_row(None, None, UdpState::InUse), "TCP + UDP");
+    }
+
+    #[test]
+    fn the_quic_figures_read_naturally() {
+        assert_eq!(quic_round_trip_row(Some(&quic(5_200, 2_100, 0, 0, 1200))), "5.2 ms (lowest 2.1 ms)");
+        assert_eq!(quic_round_trip_row(Some(&quic(5_200, 0, 0, 0, 1200))), "5.2 ms");
+        assert_eq!(quic_round_trip_row(None), "—");
+        assert_eq!(lost_packets_row(Some(&quic(1, 1, 0, 2_400, 1200))), "None of 2400 sent");
+        assert_eq!(lost_packets_row(Some(&quic(1, 1, 3, 2_400, 1200))), "3 of 2400 sent (0.1 %)");
+        assert_eq!(lost_packets_row(Some(&quic(1, 1, 1, 20_000, 1200))), "1 of 20000 sent (< 0.1 %)");
+        assert_eq!(lost_packets_row(Some(&quic(1, 1, 30, 200, 1200))), "30 of 200 sent (15.0 %)");
+        assert_eq!(lost_packets_row(None), "—");
+        assert_eq!(path_packet_size_row(Some(&quic(1, 1, 0, 0, 1452))), "1452 bytes");
+        assert_eq!(path_packet_size_row(None), "—");
+    }
+
+    #[test]
+    fn pauses_are_counted_with_the_last_one() {
+        assert_eq!(pauses_row(0, None), "None");
+        assert_eq!(pauses_row(1, Some(Duration::from_millis(12_400))), "1 (last 12.4 s)");
+        assert_eq!(pauses_row(2, None), "2 (one going on)");
     }
 
     #[test]
