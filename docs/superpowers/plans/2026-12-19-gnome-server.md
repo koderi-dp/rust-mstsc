@@ -3,7 +3,9 @@
 > **Status: draft for approval (2026-12-19). No product code has been written and nothing has
 > been run on a GNOME machine.** Everything under "Facts checked" was read in the sources named
 > there, not tried. Tasks 1 to 3 are gates that try it; the tasks after them assume the gates
-> pass and are rewritten if one does not. The decisions at the end belong to the user.
+> pass and are rewritten if one does not. **Decided by the user (2026-12-19): the logon is TLS
+> with PAM, the port is 3391, the test machine runs Ubuntu 26.10.** The other decisions at the
+> end are open and belong to the user.
 
 **Goal:** `rmstsc-server` runs on a Linux machine with GNOME 50 or later and behaves towards
 the user as Windows' Remote Desktop does. A logon with the user's name and password:
@@ -98,13 +100,14 @@ Read in the `main` branches of GNOME's repositories on that day, and in our pinn
   needs the account's password on the server. Linux keeps no password that NTLM can be checked
   against (`/etc/shadow` holds a different kind of hash), and the server cannot read the
   delegated password without finishing NTLM. So NLA with the machine's own accounts does not
-  work on Linux as it does on Windows. This is decision 1.
+  work on Linux as it does on Windows. Hence decision 1.
 
 ## The design
 
 ### Processes
 
-- **The service** (`rmstsc-server service`, a systemd system unit, root): listener, TLS, the
+- **The service** (`rmstsc-server service`, a systemd system unit, root): listener on port
+  3391, TLS, the
   logon check, the user's session found through logind, GDM asked for a session when there is
   none, logind asked to unlock and lock. It holds the RDP connection, as on Windows.
 - **The agent** (`rmstsc-server agent`, a systemd user unit wanted by the graphical session,
@@ -131,9 +134,9 @@ The monitors must come back and the session must be locked whatever fails: the a
 on its own when the service's socket closes, and the service locks when the agent's socket
 closes. Both have a test.
 
-### Logon (decision 1 chooses)
+### Logon (decided 2026-12-19)
 
-Recommended: **TLS without NLA.** The client sends the name and password in the Client Info
+**TLS without NLA.** The client sends the name and password in the Client Info
 PDU inside TLS, and the service checks them with PAM (a service file of our own,
 `/etc/pam.d/rmstsc-server`) before any channel is joined. This is what xrdp does. The fork's
 acceptor already reports where credentials came from (`CredentialOrigin::ClientInfo`). Windows
@@ -169,7 +172,7 @@ keeps NLA; only the Linux server offers this mode.
 
 ## Stage 0: gates (by hand, on a GNOME 51 machine)
 
-Needed: a physical machine with Ubuntu 26.10 or Fedora 45, a monitor, a GPU with VA-API, SSH.
+Needed: a physical machine with Ubuntu 26.10, a monitor, a GPU with VA-API, SSH.
 The gates use small throwaway scripts (`gdbus`, `busctl`, `loginctl`, a PipeWire viewer); none
 of it is product code. Results go into this file as "Gate results" and into
 `docs/verification.md`.
@@ -184,7 +187,7 @@ Logged on at the machine, session locked. From SSH as that user and as root:
 - A temporary `ApplyMonitorsConfig` with only the virtual monitor turns the real monitors off;
   restoring it turns them on. Where the windows end up each time is written down.
 - Scale 150% on the virtual monitor: accepted or refused, and whether fractional scaling has to
-  be switched on first on Ubuntu and on Fedora.
+  be switched on first on Ubuntu.
 - Changing the stream's size mid-stream resizes the monitor.
 - logind `Lock` locks; what the agent sees then.
 
@@ -217,7 +220,7 @@ A throwaway server from the fork's examples with TLS only.
 - A PAM check of the received password from a root process with our own service file works for
   a local account, and a wrong one is refused once.
 
-**Passes when** both clients log on. If mstsc will not, decision 1 is reopened.
+**Passes when** both clients log on. If mstsc will not, decision 1 goes back to the user.
 
 ## Stage 1: the session's screen and input
 
@@ -339,16 +342,20 @@ easy to get wrong).
 - Packages and a repository. NVIDIA's encoder, Vulkan Video, AVC444. Files through the
   clipboard. Kerberos, which would bring NLA back for domain machines. KDE.
 
-## Decisions needed before coding starts (the user)
+## Decisions
 
-1. **The logon.** (a) TLS without NLA, password checked by PAM: recommended; works for every
-   local account with nothing to set up. (b) NLA with a password the user enrols once with
-   `rmstsc-server` (stored for root only, in a form NTLM can be checked against, which is as
-   good as the password to anyone who reads it). (c) Kerberos only, for domain machines.
-2. **The test machine.** Which machine, which distribution (Ubuntu 26.10 or Fedora 45), which
-   GPU. The plan cannot start without one; nothing here runs in WSL.
-3. **The port.** 3389 where GNOME's own server is off, or 3391 as on Windows.
-4. **Monitors that cannot be turned off** (if gate 1 says so): stop, or go on with the lock
+Taken by the user on 2026-12-19:
+
+1. **The logon: TLS without NLA, the password checked by PAM.** Not taken: NLA with a password
+   enrolled once in `rmstsc-server`; Kerberos only.
+2. **The test machine runs Ubuntu 26.10.** Fedora is not tried in this plan.
+3. **The port is 3391**, as on Windows.
+
+Still open (the user):
+
+4. **Which machine and which GPU.** A physical machine with a monitor and VA-API; nothing here
+   runs in WSL. The gates cannot start without it.
+5. **Monitors that cannot be turned off** (if gate 1 says so): stop, or go on with the lock
    screen showing on them.
-5. **The plan's number and place.** It is written as plan 9, after the roadmap's eight, and
-   depends on plans 5 and 6. Whether it comes before plan 7.
+6. **The plan's place.** It is written as plan 9 and depends on plans 5 and 6. Whether it comes
+   before plan 7.
