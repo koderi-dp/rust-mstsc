@@ -11,7 +11,7 @@ decode: see "Platforms" in `docs/05-roadmap.md`.
 
 ## Where things are
 
-- `docs/05-roadmap.md`: the eight plans and why we build on IronRDP. Read first.
+- `docs/05-roadmap.md`: the nine plans and why we build on IronRDP. Read first.
 - `docs/superpowers/plans/2026-12-09-resilient-client-core.md`: plan 1, task level.
 - `README.md`: the short introduction; keep it short. `docs/reference.md`:
   prerequisites, build, run, flags, exit codes, manual host check.

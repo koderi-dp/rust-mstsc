@@ -76,6 +76,7 @@ Each plan produces working, testable software on its own.
 | 6 | Server on real Windows sessions | Evaluate and harden IronRDP's TermService provider and display driver | 5 |
 | 7 | Own transport between our client and our server | A QUIC connection (see "Plan 7 direction" below): video as unreliable datagrams that skip stale frames, input and clipboard on reliable streams, bitrate driven by the congestion signal, connection migration so a network change needs no reconnect; fall back to plain RDP over TCP when UDP is blocked; evaluate AV1 | 4, 5 |
 | 8 | Benchmarks against mstsc and Moonlight | Reconnect time, input-to-photon latency, frame rate, CPU and GPU load on NVIDIA, Intel and Snapdragon; mstsc as the RDP baseline, Moonlight (with a Sunshine host) as the low-latency streaming baseline | 2, 3 (7 for the transport comparison) |
+| 9 | Server on GNOME (`docs/superpowers/plans/2026-12-19-gnome-server.md`, draft) | `rmstsc-server` on Linux with GNOME 50 or later: a logon joins the user's existing session or starts one on the machine's seat, at the client's resolution and scale, with the machine's monitors off; locked on disconnect. Mutter screen cast over PipeWire, libei input, VA-API encode | 5, 6; started after 7 |
 
 State on 2026-12-12: plans 1 to 5 are merged into `master`. Plan 5
 (`docs/superpowers/plans/2026-12-11-standalone-server.md`) is implemented for Windows; several
