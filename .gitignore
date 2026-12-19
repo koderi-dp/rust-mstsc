@@ -1,3 +1,8 @@
 /target
 *.log
 metrics*.json
+
+# Claude Code: worktrees and local state
+/.claude/worktrees/
+/.claude/scheduled_tasks.lock
+/.claude/settings.local.json

@@ -50,6 +50,14 @@ getrandom = "0.3"
 # The computer name for the certificate; already in the lock file.
 gethostname = "=1.1.0"
 async-trait = "0.1"
+# The own transport (plan 7): QUIC with rustls on aws-lc-rs only; its TLS configuration is built
+# here by hand (`certificate`), never by quinn's convenience constructors.
+quinn.workspace = true
+# The protocol beside RDP inside QUIC (plan 7): its messages and limits, shared with the other side.
+rmstsc-wire = { path = "../rmstsc-wire" }
+bytes = "1"
+# The silence rule of the own transport's stall, shared with the client's pause.
+rmstsc-resilience = { path = "../rmstsc-resilience" }
 tokio = { workspace = true, features = ["signal"] }
 tracing.workspace = true
 tracing-subscriber = "0.3"
@@ -60,10 +68,18 @@ anyhow = "1"
 rmstsc-session = { path = "../rmstsc-session" }
 rmstsc-resilience = { path = "../rmstsc-resilience" }
 rmstsc-chaos = { path = "../rmstsc-chaos" }
+# The headless client's metrics, fed from a session paused end to end (`e2e_pause`).
+rmstsc = { path = "../rmstsc" }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-util.workspace = true
 # The client's input, as the window sends it, in the input test.
 ironrdp-input.workspace = true
+# A client that asks for UDP over QUIC, driven step by step (`e2e_quic`): its configuration, the
+# connection sequence and RDP's TLS on a QUIC stream.
+ironrdp-client.workspace = true
+ironrdp-connector.workspace = true
+ironrdp-tls.workspace = true
+ironrdp-tokio.workspace = true
 
 [lints]
 workspace = true

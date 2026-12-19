@@ -7,7 +7,7 @@ use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ironrdp_pdu::input::fast_path::SynchronizeFlags;
+use ironrdp_pdu::input::fast_path::{FastPathInputEvent, SynchronizeFlags};
 use ironrdp_server::{KeyboardEvent, MouseButton, MouseEvent, RdpServerInputHandler};
 use rmstsc_platform::LockKeyState;
 use rmstsc_platform::capture::OutputInfo;
@@ -232,6 +232,47 @@ impl RdpServerInputHandler for InputHandler {
             let inputs = mouse_input(event);
             self.inject(inputs);
         }
+    }
+}
+
+/// The input handler, shared by the RDP server (fast-path and slow-path input) and the own
+/// transport's input stream (plan 7), so both reach the same counting, filter and sink.
+pub(crate) type SharedHandler = Arc<Mutex<dyn RdpServerInputHandler>>;
+
+/// The shared handler as the RDP server's input handler.
+pub(crate) struct SharedInputHandler(pub SharedHandler);
+
+impl RdpServerInputHandler for SharedInputHandler {
+    fn keyboard(&mut self, event: KeyboardEvent) {
+        if let Ok(mut handler) = self.0.lock() {
+            handler.keyboard(event);
+        }
+    }
+
+    fn mouse(&mut self, event: MouseEvent) {
+        if let Ok(mut handler) = self.0.lock() {
+            handler.mouse(event);
+        }
+    }
+
+    fn advanced_input_opened(&mut self) {
+        if let Ok(mut handler) = self.0.lock() {
+            handler.advanced_input_opened();
+        }
+    }
+}
+
+/// One fast-path input event from the input stream, given to `handler` as IronRDP gives the same
+/// event on RDP's fast path (mouse events included: our client's mouse is the core input's).
+pub(crate) fn fast_path_event(handler: &mut dyn RdpServerInputHandler, event: FastPathInputEvent) {
+    match event {
+        FastPathInputEvent::KeyboardEvent(flags, code) => handler.keyboard((code, flags).into()),
+        FastPathInputEvent::UnicodeKeyboardEvent(flags, unit) => handler.keyboard((unit, flags).into()),
+        FastPathInputEvent::SyncEvent(flags) => handler.keyboard(flags.into()),
+        FastPathInputEvent::MouseEvent(pdu) => handler.mouse(pdu.into()),
+        FastPathInputEvent::MouseEventEx(pdu) => handler.mouse(pdu.into()),
+        FastPathInputEvent::MouseEventRel(pdu) => handler.mouse(pdu.into()),
+        FastPathInputEvent::QoeEvent(_) => {}
     }
 }
 

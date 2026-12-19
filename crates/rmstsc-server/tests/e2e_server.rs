@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use rmstsc_chaos::ChaosProxy;
+use rmstsc_chaos::{ChaosProxy, UdpChaos};
 use rmstsc_resilience::{Backoff, Limits, ReconnectController, StopReason};
 use rmstsc_server::{
     AddressPolicy, Authentication, Button, CaptureError, Credentials, DisplaySource, DisplayState, FrameInfo, Held as HeldInput, InjectedInput,
@@ -132,6 +132,7 @@ fn target(addr: SocketAddr, user: &str, password: &str, pin: [u8; 32]) -> Target
         h264: false,
         decode: rmstsc_session::H264Decode::Cpu,
         graphics: None,
+        own_transport: None,
     }
 }
 
@@ -275,6 +276,9 @@ async fn a_wrong_password_is_refused_and_not_retried() {
         assert!(matches!(ev, SessionEvent::Stopped(StopReason::AuthFailed)), "got {ev:?}");
         assert_eq!(c.task.await.unwrap(), StopReason::AuthFailed);
         assert_eq!(proxy.connections_accepted(), 1, "the wrong password must not be tried again");
+        // The server counts the failed logon when its authentication step ends, which can come
+        // after the client has already stopped: wait for it, then check it is exactly one.
+        eventually("the failed logon is counted", || ServerStats::get(&server.stats.logons_failed) >= 1).await;
         assert_eq!(ServerStats::get(&server.stats.logons_failed), 1);
         assert_eq!(ServerStats::get(&server.stats.sessions_started), 0);
     })
@@ -292,6 +296,9 @@ async fn another_accounts_right_password_is_refused_and_not_retried() {
         let ev = wait_for(&mut c.rx, |e| matches!(e, SessionEvent::Stopped(_) | SessionEvent::Connected)).await;
         assert!(matches!(ev, SessionEvent::Stopped(StopReason::AuthFailed)), "got {ev:?}");
         assert_eq!(proxy.connections_accepted(), 1, "a refused account must not be tried again");
+        // The server counts the failed logon when its authentication step ends, which can come
+        // after the client has already stopped: wait for it, then check it is exactly one.
+        eventually("the failed logon is counted", || ServerStats::get(&server.stats.logons_failed) >= 1).await;
         assert_eq!(ServerStats::get(&server.stats.logons_failed), 1);
         assert_eq!(ServerStats::get(&server.stats.sessions_started), 0);
     })
@@ -2001,78 +2008,10 @@ async fn a_client_that_takes_the_session_over_gets_the_sound_and_clipboard_and_t
 // own kernel answers TCP's probes); the socket settings for it are checked in `listen`'s tests.
 
 use rmstsc_session::UdpOffer;
-use tokio::net::UdpSocket;
 
-/// A UDP relay in front of the server, on the port the client uses for TCP (the client sends its
-/// UDP to the address and port it reached over TCP): counts what passes each way and can drop
-/// everything, as a firewall would.
-struct UdpRelay {
-    up: Arc<AtomicU64>,
-    down: Arc<AtomicU64>,
-    /// Switched only by the tests in which the graphics go over UDP, which need H.264 (Windows).
-    #[cfg(windows)]
-    dropping: Arc<AtomicBool>,
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for UdpRelay {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-impl UdpRelay {
-    async fn start(listen: SocketAddr, server: SocketAddr) -> Self {
-        let front = UdpSocket::bind(listen).await.unwrap();
-        let back = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        back.connect(server).await.unwrap();
-        let (up, down, dropping) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
-        let (u, d, x) = (up.clone(), down.clone(), dropping.clone());
-        let task = tokio::spawn(async move {
-            let mut client = None;
-            let (mut from_client, mut from_server) = (vec![0u8; 65536], vec![0u8; 65536]);
-            loop {
-                tokio::select! {
-                    got = front.recv_from(&mut from_client) => {
-                        let Ok((n, peer)) = got else { continue };
-                        client = Some(peer);
-                        if !x.load(Ordering::SeqCst) {
-                            u.fetch_add(n as u64, Ordering::SeqCst);
-                            let _ = back.send(&from_client[..n]).await;
-                        }
-                    }
-                    got = back.recv(&mut from_server) => {
-                        let Ok(n) = got else { continue };
-                        if let Some(peer) = client && !x.load(Ordering::SeqCst) {
-                            d.fetch_add(n as u64, Ordering::SeqCst);
-                            let _ = front.send_to(&from_server[..n], peer).await;
-                        }
-                    }
-                }
-            }
-        });
-        Self {
-            up,
-            down,
-            #[cfg(windows)]
-            dropping,
-            task,
-        }
-    }
-
-    fn down(&self) -> u64 {
-        self.down.load(Ordering::SeqCst)
-    }
-
-    fn up(&self) -> u64 {
-        self.up.load(Ordering::SeqCst)
-    }
-
-    #[cfg(windows)]
-    fn set_dropping(&self, on: bool) {
-        self.dropping.store(on, Ordering::SeqCst);
-    }
-}
+// The UDP relay in front of the server is `rmstsc-chaos`'s `UdpChaos`, started on the port the
+// client uses for TCP (the client sends its UDP to the address and port it reached over TCP); its
+// silence drops everything both ways, as a firewall would.
 
 fn udp_target(addr: SocketAddr, server: &TestServer) -> Target {
     Target { udp: Some(UdpOffer::Default), ..h264_target(addr, server) }
@@ -2087,16 +2026,16 @@ async fn the_graphics_go_over_udp_when_the_client_offers_it() {
         let screen = Arc::new(pattern::PatternScreen::new(WIDTH, HEIGHT));
         let server = spawn_server(pattern_server_config(&screen)).await;
         let proxy = ChaosProxy::start(server.addr).await.unwrap();
-        let relay = UdpRelay::start(proxy.addr(), server.addr).await;
+        let relay = UdpChaos::start_at(proxy.addr(), server.addr).await.unwrap();
         let mut c = start_client(&udp_target(proxy.addr(), &server), Limits::default());
         wait_for(&mut c.rx, |e| matches!(e, SessionEvent::Connected)).await;
         let stats = server.stats.clone();
-        eventually("UDP carries data to the client", || relay.down() > 100_000).await;
-        let (frames, h264, down) = (ServerStats::get(&stats.h264_frames), ServerStats::get(&stats.h264_bytes), relay.down());
+        eventually("UDP carries data to the client", || relay.counters().to_client.bytes > 100_000).await;
+        let (frames, h264, down) = (ServerStats::get(&stats.h264_frames), ServerStats::get(&stats.h264_bytes), relay.counters().to_client.bytes);
         tokio::time::sleep(Duration::from_secs(2)).await;
         let frames = ServerStats::get(&stats.h264_frames) - frames;
-        let (h264, down) = (ServerStats::get(&stats.h264_bytes) - h264, relay.down() - down);
-        println!("in 2 s: {frames} frames, {h264} bytes of H.264 handed over, {down} bytes over UDP to the client, {} from it in all", relay.up());
+        let (h264, down) = (ServerStats::get(&stats.h264_bytes) - h264, relay.counters().to_client.bytes - down);
+        println!("in 2 s: {frames} frames, {h264} bytes of H.264 handed over, {down} bytes over UDP to the client, {} from it in all", relay.counters().to_upstream.bytes);
         assert!(frames >= 20, "frames flow: {frames} in 2 s");
         assert!(down >= h264 * 9 / 10, "the graphics go over UDP: {down} bytes over UDP for {h264} of H.264");
         assert_eq!(c.udp.get(), UdpState::InUse, "the client says its graphics come over UDP");
@@ -2124,12 +2063,12 @@ async fn rate_control_gets_round_trips(udp: bool) {
     assert_eq!(ServerStats::get(&stats.autodetect_probes), 0, "no probes without a client");
 
     let proxy = ChaosProxy::start(server.addr).await.unwrap();
-    let relay = if udp { Some(UdpRelay::start(proxy.addr(), server.addr).await) } else { None };
+    let relay = if udp { Some(UdpChaos::start_at(proxy.addr(), server.addr).await.unwrap()) } else { None };
     let target = if udp { udp_target(proxy.addr(), &server) } else { h264_target(proxy.addr(), &server) };
     let mut c = start_client(&target, Limits::default());
     wait_for(&mut c.rx, |e| matches!(e, SessionEvent::Connected)).await;
     if let Some(relay) = &relay {
-        eventually("UDP carries the graphics", || relay.down() > 50_000).await;
+        eventually("UDP carries the graphics", || relay.counters().to_client.bytes > 50_000).await;
     }
     eventually("rate control sees auto-detect's round trip", || ServerStats::get(&stats.rate_rtt_looks) > 0).await;
     // A few seconds of frames, so the figures settle and a bandwidth measurement can complete.
@@ -2213,15 +2152,15 @@ async fn when_udp_is_lost_the_session_ends_after_15_s_and_resumes_on_tcp() {
         let screen = Arc::new(pattern::PatternScreen::new(WIDTH, HEIGHT));
         let server = spawn_server(pattern_server_config(&screen)).await;
         let proxy = ChaosProxy::start(server.addr).await.unwrap();
-        let relay = UdpRelay::start(proxy.addr(), server.addr).await;
+        let relay = UdpChaos::start_at(proxy.addr(), server.addr).await.unwrap();
         let mut c = start_client(&udp_target(proxy.addr(), &server), Limits::default());
         wait_for(&mut c.rx, |e| matches!(e, SessionEvent::Connected)).await;
         let stats = server.stats.clone();
-        eventually("UDP carries the graphics", || relay.down() > 50_000).await;
+        eventually("UDP carries the graphics", || relay.counters().to_client.bytes > 50_000).await;
 
         // UDP stops getting through (both ways), with no sign on TCP. The graphics and their
         // acknowledgements were on UDP: the window fills, and the session ends after the limit.
-        relay.set_dropping(true);
+        relay.set_silence(true);
         let took = eventually_within("the session ends", Duration::from_secs(30), || {
             ServerStats::get(&stats.sessions_ended_frames_unacknowledged) == 1
         })
@@ -2233,10 +2172,10 @@ async fn when_udp_is_lost_the_session_ends_after_15_s_and_resumes_on_tcp() {
         // and its graphics go over TCP.
         let started = Instant::now();
         resumes_with_the_cookie(&mut c.rx, Duration::from_secs(20)).await;
-        let (frames, down) = (ServerStats::get(&stats.h264_frames), relay.down());
+        let (frames, down) = (ServerStats::get(&stats.h264_frames), relay.counters().to_client.bytes);
         eventually("frames flow again", || ServerStats::get(&stats.h264_frames) > frames + 20).await;
         println!("resumed and frames flowing {:?} after the session ended", started.elapsed());
-        assert_eq!(relay.down(), down, "nothing over UDP: the frames go over TCP");
+        assert_eq!(relay.counters().to_client.bytes, down, "nothing over UDP: the frames go over TCP");
         assert_eq!(ServerStats::get(&stats.sessions_started), 2);
         assert_eq!(ServerStats::get(&stats.sessions_resumed_with_cookie), 1);
         c.close.cancel();
@@ -2253,8 +2192,8 @@ async fn when_udp_is_blocked_from_the_start_the_session_runs_on_tcp() {
         let server = spawn_server(pattern_server_config(&screen)).await;
         let proxy = ChaosProxy::start(server.addr).await.unwrap();
         // A firewall that drops UDP without a word.
-        let relay = UdpRelay::start(proxy.addr(), server.addr).await;
-        relay.set_dropping(true);
+        let relay = UdpChaos::start_at(proxy.addr(), server.addr).await.unwrap();
+        relay.set_silence(true);
         let started = Instant::now();
         let mut c = start_client(&udp_target(proxy.addr(), &server), Limits::default());
         wait_for(&mut c.rx, |e| matches!(e, SessionEvent::Connected)).await;
@@ -2268,7 +2207,7 @@ async fn when_udp_is_blocked_from_the_start_the_session_runs_on_tcp() {
         assert!(matches!(c.udp.get(), UdpState::Failed(_)), "the client says why UDP failed: {:?}", c.udp.get());
         let acked = ServerStats::get(&stats.h264_frames_acknowledged);
         eventually("frames still flow", || ServerStats::get(&stats.h264_frames_acknowledged) > acked + 20).await;
-        assert_eq!(relay.down(), 0);
+        assert_eq!(relay.counters().to_client.bytes, 0);
         assert_eq!(ServerStats::get(&stats.sessions_started), 1, "one session throughout");
         assert_eq!(ServerStats::get(&stats.sessions_ended_frames_unacknowledged), 0);
         c.close.cancel();
@@ -2288,14 +2227,14 @@ async fn with_udp_off_nothing_is_offered() {
         })
         .await;
         let proxy = ChaosProxy::start(server.addr).await.unwrap();
-        let relay = UdpRelay::start(proxy.addr(), server.addr).await;
+        let relay = UdpChaos::start_at(proxy.addr(), server.addr).await.unwrap();
         let mut c = start_client(&udp_target(proxy.addr(), &server), Limits::default());
         wait_for(&mut c.rx, |e| matches!(e, SessionEvent::Connected)).await;
         for _ in 0..20 {
             wait_for(&mut c.rx, |e| matches!(e, SessionEvent::FrameReady)).await;
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
-        assert_eq!((relay.up(), relay.down()), (0, 0), "the client never tried UDP");
+        assert_eq!((relay.counters().to_upstream.bytes, relay.counters().to_client.bytes), (0, 0), "the client never tried UDP");
         assert_eq!(c.udp.get(), UdpState::NotOffered);
         c.close.cancel();
         assert_eq!(c.task.await.unwrap(), StopReason::UserClosed);
@@ -2912,7 +2851,7 @@ async fn a_client_that_comes_back_before_the_server_noticed_takes_the_session_ov
         .await;
         let stats = server.stats.clone();
         let proxy = ChaosProxy::start(server.addr).await.unwrap();
-        let relay = UdpRelay::start(proxy.addr(), server.addr).await;
+        let relay = UdpChaos::start_at(proxy.addr(), server.addr).await.unwrap();
         let live_display = {
             let held = held.clone();
             Highest::watch(move || held.load(Ordering::SeqCst))
@@ -2920,24 +2859,24 @@ async fn a_client_that_comes_back_before_the_server_noticed_takes_the_session_ov
         let t = Target { silence_timeout: Some(Duration::from_secs(3)), ..udp_target(proxy.addr(), &server) };
         let mut c = start_client(&t, Limits::default());
         wait_for(&mut c.rx, |e| matches!(e, SessionEvent::Connected)).await;
-        eventually("UDP carries the graphics", || relay.down() > 50_000).await;
+        eventually("UDP carries the graphics", || relay.counters().to_client.bytes > 50_000).await;
 
         // Nothing gets through either way, TCP or UDP, and nothing says so.
         proxy.set_blackhole(true);
-        relay.set_dropping(true);
+        relay.set_silence(true);
         let cut = Instant::now();
         wait_for(&mut c.rx, |e| matches!(e, SessionEvent::Reconnecting { .. })).await;
         println!("the client gave up on the silent link {:?} after the cut", cut.elapsed());
         proxy.set_blackhole(false);
-        relay.set_dropping(false);
+        relay.set_silence(false);
         wait_for(&mut c.rx, |e| matches!(e, SessionEvent::Connected)).await;
         println!("connected again {:?} after the cut", cut.elapsed());
         assert_eq!(ServerStats::get(&stats.sessions_started), 2);
         assert_eq!(ServerStats::get(&stats.logons_delayed), 0);
         assert_eq!(ServerStats::get(&stats.sessions_ended_frames_unacknowledged), 0, "the new connection came first");
 
-        let down = relay.down();
-        let took = eventually_within("the new session's graphics go over UDP", Duration::from_secs(20), || relay.down() > down + 50_000).await;
+        let down = relay.counters().to_client.bytes;
+        let took = eventually_within("the new session's graphics go over UDP", Duration::from_secs(20), || relay.counters().to_client.bytes > down + 50_000).await;
         println!("UDP carries the new session's graphics {took:?} after it connected");
         assert_eq!(held.load(Ordering::SeqCst), 1);
         assert_eq!(live_display.get(), 1, "the old session's capture ended before the new one began");
@@ -2955,14 +2894,14 @@ async fn after_a_cut_the_resumed_session_gets_udp_again() {
         let screen = Arc::new(pattern::PatternScreen::new(WIDTH, HEIGHT));
         let server = spawn_server(pattern_server_config(&screen)).await;
         let proxy = ChaosProxy::start(server.addr).await.unwrap();
-        let relay = UdpRelay::start(proxy.addr(), server.addr).await;
+        let relay = UdpChaos::start_at(proxy.addr(), server.addr).await.unwrap();
         let mut c = start_client(&udp_target(proxy.addr(), &server), Limits::default());
         wait_for(&mut c.rx, |e| matches!(e, SessionEvent::Connected)).await;
-        eventually("UDP carries the graphics", || relay.down() > 50_000).await;
+        eventually("UDP carries the graphics", || relay.counters().to_client.bytes > 50_000).await;
         proxy.kill_connections();
         resumes_with_the_cookie(&mut c.rx, Duration::from_secs(20)).await;
-        let down = relay.down();
-        let took = eventually_within("the new session's graphics go over UDP", Duration::from_secs(20), || relay.down() > down + 50_000).await;
+        let down = relay.counters().to_client.bytes;
+        let took = eventually_within("the new session's graphics go over UDP", Duration::from_secs(20), || relay.counters().to_client.bytes > down + 50_000).await;
         println!("UDP carries the resumed session's graphics {took:?} after it resumed");
         assert_eq!(ServerStats::get(&server.stats.sessions_resumed_with_cookie), 1);
         c.close.cancel();

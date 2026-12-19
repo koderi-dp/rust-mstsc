@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use ironrdp_client::config::{
     CapabilitiesV8Flags, CapabilitiesV10Flags, CapabilitiesV81Flags, CapabilitiesV103Flags, CapabilitiesV104Flags,
-    CapabilitySet, ClipboardType, Config, ConfigBuilder, Destination, UdpVersion,
+    CapabilitySet, ClipboardType, Config, ConfigBuilder, Destination, StreamConnector, UdpVersion,
 };
 use ironrdp_client::output_channel::output_channel;
 use ironrdp_client::rdp::{AutoReconnectDecision, DesktopUpdate, RdpClient, RdpInputEvent, RdpOutputEvent};
@@ -34,6 +34,7 @@ use crate::link::SharedLink;
 use crate::media::SharedMedia;
 use crate::udp::{SharedUdp, UdpState};
 use crate::pointer::{PointerEvent, PointerShape};
+use crate::quic::{OwnTransport, OwnTransportState};
 
 /// IronRDP's own cookie-reconnect budget; our supervisor applies the real policy
 /// on every prompt, so this only bounds IronRDP's internal counter.
@@ -159,7 +160,8 @@ pub struct Target {
     /// would be reconnected needlessly. IronRDP at the pinned commit exposes no client request that
     /// makes a healthy server answer (no Refresh Rect or Suppress Output input, no client-initiated
     /// echo), so no probe can tell the two cases apart. Set it only for links that really drop silently.
-    /// The connecting phase always has its own fixed timeout.
+    /// The connecting phase always has its own fixed timeout. Not applied to a connection inside
+    /// QUIC (the own transport), which is paused when silent and ended by its own idle time.
     pub silence_timeout: Option<Duration>,
     /// The local display's scale in percent (175 for 175%), sent at connect so the server draws text
     /// and controls at the same size, as mstsc does. `None` sends nothing (the server uses 100%).
@@ -187,6 +189,10 @@ pub struct Target {
     /// into the framebuffer (`None`, the default). The pipeline's pixels then reach only the sink;
     /// updates outside it still reach the framebuffer. See [`crate::graphics`].
     pub graphics: Option<GraphicsSinkFactory>,
+    /// Try the session inside QUIC to our server's QUIC port first, at every connection attempt,
+    /// and connect by TCP as without it when the handshake does not complete within its wait
+    /// (plan 7; see [`crate::quic`]). `None`, the default, connects by TCP only.
+    pub own_transport: Option<crate::quic::QuicOffer>,
 }
 
 /// Where the session's H.264 pictures are decoded. The CPU is the default: GPU decode with
@@ -250,7 +256,7 @@ pub enum UdpOffer {
 /// and no 10.7, and no `AVC420_ENABLED` in 8.1, as in mstsc.
 ///
 /// Source: static analysis of mstscax.dll 10.0.26100 (2026-12-10), recorded in task 2 of
-/// docs/superpowers/plans/2026-12-10-hardware-decode.md. IronRDP still drops the AVC sets when no
+/// docs/plans/03-hardware-decode.md. IronRDP still drops the AVC sets when no
 /// H.264 decoder is available.
 fn mstsc_graphics_capabilities() -> Vec<CapabilitySet> {
     let thin_client = CapabilitiesV104Flags::SMALL_CACHE | CapabilitiesV104Flags::AVC_THIN_CLIENT;
@@ -321,6 +327,8 @@ pub struct IronRdpEngine {
     /// With `Target::ask_about_certificate`: where the validation callback leaves a certificate it
     /// rejected, for the run to report.
     rejected: Option<RejectedSlot>,
+    /// With `Target::own_transport`: the QUIC connector, shared with every run.
+    own: Option<std::sync::Arc<OwnTransport>>,
 }
 
 /// Where an engine run's picture goes: the framebuffer, and with a graphics sink, the notice of
@@ -350,7 +358,7 @@ pub type SoundHandlerFactory = std::sync::Arc<dyn Fn() -> Box<dyn ironrdp_rdpsnd
 
 impl IronRdpEngine {
     pub fn new(target: &Target) -> anyhow::Result<Self> {
-        Self::build(target, None)
+        Self::build(target, None, None)
     }
 
     /// Asks for the session's audio whatever `target.sound` says, and hands it to handlers made by
@@ -358,10 +366,19 @@ impl IronRdpEngine {
     /// embedder that plays it itself. The audio comes on the `RDPSND` static channel; a server that
     /// offers the dynamic audio channel instead still reaches this computer's speakers.
     pub fn new_with_sound_handler(target: &Target, handler: SoundHandlerFactory) -> anyhow::Result<Self> {
-        Self::build(target, Some(handler))
+        Self::build(target, Some(handler), None)
     }
 
-    fn build(target: &Target, sound_handler: Option<SoundHandlerFactory>) -> anyhow::Result<Self> {
+    /// Connects over the streams `connector` opens instead of TCP, for every connection of every
+    /// run (IronRDP asks it again at each reconnect); where it returns none, by TCP as usual. A
+    /// supplied stream gets no TCP socket options, no link statistics and no UDP side channel.
+    /// For tests that bring their own transport (plan 7); the client's own QUIC connector is to be
+    /// built on it.
+    pub fn new_with_stream_connector(target: &Target, connector: StreamConnector) -> anyhow::Result<Self> {
+        Self::build(target, None, Some(connector))
+    }
+
+    fn build(target: &Target, sound_handler: Option<SoundHandlerFactory>, connector: Option<StreamConnector>) -> anyhow::Result<Self> {
         if target.accept_invalid_certificate {
             tracing::warn!("server certificate validation is DISABLED; the connection is open to man-in-the-middle attacks");
         }
@@ -414,6 +431,10 @@ impl IronRdpEngine {
             // The connection does not wait for the UDP setup; see `Target::udp`.
             .with_concurrent_udp_bootstrap(true)
             .with_clipboard(if target.clipboard.is_some() { ClipboardType::Enable } else { ClipboardType::Disable });
+        let embedder_connects = connector.is_some();
+        if let Some(connector) = connector {
+            builder = builder.with_stream_connector(connector);
+        }
         if let Some(make) = sound_handler {
             // Attached after IronRDP's own `RDPSND` channel, which it replaces (same type).
             builder = builder.with_sound(true).with_static_channel(move |_| Some(ironrdp_rdpsnd::client::Rdpsnd::new(make())));
@@ -453,17 +474,33 @@ impl IronRdpEngine {
         let decoder = ironrdp_client::h264::H264DecoderFactory::platform_default();
         // Every decoder is timed for the connection-info panel; it decodes as it would unwrapped.
         let media = SharedMedia::default();
-        builder = builder.with_h264_decoder(decoder.map(|d| crate::media::timed_factory(d, media.clone())));
+        let decoder = decoder.map(|d| crate::media::timed_factory(d, media.clone()));
+        builder = builder.with_h264_decoder(decoder.clone());
         if let Some(domain) = &target.domain {
             builder = builder.with_domain(domain.clone());
         }
+        // Frames on streams of their own (the own transport) need the sink, H.264 and a decoder; the
+        // sink adapter of each connection is then shared with their reader.
+        let own_frames = (target.own_transport.is_some() && !embedder_connects && target.h264 && target.graphics.is_some())
+            .then_some(decoder.clone())
+            .flatten()
+            .map(|decoders| crate::quic::frames::FrameSetup { decoders, sinks: crate::quic::frames::SinkSlot::default() });
         let mut graphics_frames = None;
         if let Some(sinks) = target.graphics.clone() {
             let slot = GraphicsFrameSlot::default();
             let frames = slot.clone();
             let media = media.clone();
+            let shared = own_frames.as_ref().map(|f| f.sinks.clone());
             let handlers = ironrdp_client::config::GraphicsHandlerFactory::new(move || {
-                Box::new(SinkAdapter::new(sinks.create(), frames.sender()).with_media(media.clone()))
+                let adapter = SinkAdapter::new(sinks.create(), frames.sender()).with_media(media.clone());
+                match &shared {
+                    Some(slot) => {
+                        let adapter = crate::graphics_adapter::SharedAdapter::new(adapter);
+                        slot.publish(adapter.clone());
+                        Box::new(crate::graphics_adapter::RdpSide(adapter))
+                    }
+                    None => Box::new(adapter),
+                }
             });
             builder = builder.with_graphics_handler(Some(handlers));
             graphics_frames = Some(slot);
@@ -477,6 +514,25 @@ impl IronRdpEngine {
         // It adds the pin exception and logs the fingerprint of every rejected leaf; asked to, it
         // also keeps a description of the leaf for the user.
         let rejected = (target.ask_about_certificate && validation == CertificateValidation::Strict).then(RejectedSlot::default);
+        // The own transport checks QUIC's certificate by the same rule, reporting a rejection to
+        // the same slot. A connector the embedder brings comes first.
+        let own = match target.own_transport.filter(|_| !embedder_connects) {
+            Some(offer) => {
+                let rejection = crate::quic::verify::Rejection::default();
+                let callback = (validation == CertificateValidation::Strict).then(|| {
+                    crate::quic::verify::noting(crate::pinning::validation_callback(target.pinned_cert_sha256, rejected.clone()), rejection.clone())
+                });
+                let tls = crate::quic::verify::tls_config(validation, &format!("{}:{}", target.host, offer.port), callback)?;
+                Some(std::sync::Arc::new(OwnTransport::new(offer, tls, rejection)?))
+            }
+            None => None,
+        };
+        if let Some(own) = &own {
+            builder = builder.with_stream_connector(own.connector());
+            if let Some(setup) = own_frames {
+                own.media().set_frames(setup);
+            }
+        }
         if validation == CertificateValidation::Strict {
             builder = builder.with_certificate_validation_callback(crate::pinning::validation_callback(
                 target.pinned_cert_sha256,
@@ -493,7 +549,63 @@ impl IronRdpEngine {
             udp: SharedUdp::default(),
             graphics_frames,
             rejected,
+            own,
         })
+    }
+
+    /// Takes the signal of route changes (the one given to the supervisor): with the own
+    /// transport, a route change ends the fallback to TCP that an unanswered handshake started.
+    #[must_use]
+    pub fn with_network_changes(self, network: crate::network::NetworkChanges) -> Self {
+        if let Some(own) = &self.own {
+            own.set_network_changes(network);
+        }
+        self
+    }
+
+    /// The times of the own transport's pause rule (the plan's by default; tests shorten them).
+    #[must_use]
+    pub fn with_pause_timing(self, timing: crate::quic::PauseTiming) -> Self {
+        if let Some(own) = &self.own {
+            own.set_pause_timing(timing);
+        }
+        self
+    }
+
+    /// Whether the client offers its keyboard and mouse on the input stream (on by default).
+    #[must_use]
+    pub fn with_own_input(self, on: bool) -> Self {
+        if let Some(own) = &self.own {
+            own.media().set_offer_input(on);
+        }
+        self
+    }
+
+    /// Whether the client offers frames on streams of their own when it has a graphics sink (on by
+    /// default). Off, the picture stays in RDP's graphics channel inside the session stream: the
+    /// plan's first stage, kept for comparing the two.
+    #[must_use]
+    pub fn with_own_frames(self, on: bool) -> Self {
+        if let Some(own) = &self.own {
+            own.media().set_offer_frames(on);
+        }
+        self
+    }
+
+    /// Tests only: answers the server's hello this much later.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_hello_reply_delay(self, delay: Duration) -> Self {
+        if let Some(own) = &self.own {
+            own.media().set_reply_delay(delay);
+        }
+        self
+    }
+
+    /// The own transport's choices, with `Target::own_transport`. Clone it before handing the
+    /// engine to the supervisor.
+    pub fn own_transport(&self) -> Option<OwnTransportState> {
+        self.own.as_ref().map(|own| own.state())
     }
 
     /// The framebuffer every engine run draws into. Clone it before handing the engine to the
@@ -574,6 +686,10 @@ pub(crate) fn classify_connect_error(error: &ConnectorError) -> ConnectFailure {
         _ => {}
     }
     let context = context_of(error);
+    // A certificate the client did not accept in QUIC's handshake fails the attempt as in RDP's TLS.
+    if io_error_in_chain(error).and_then(std::io::Error::get_ref).is_some_and(|e| e.is::<crate::quic::CertificateRejected>()) {
+        return ConnectFailure::Tls;
+    }
     if context == "TLS upgrade" {
         return ConnectFailure::Tls;
     }
@@ -661,6 +777,9 @@ impl Engine for IronRdpEngine {
     /// Shuts the session socket down: IronRDP sees a transport failure and, holding a reconnect
     /// cookie, asks to resume (`ReconnectPrompt`), exactly as after a dropped link.
     fn break_connection(&self) {
+        if self.own.as_ref().is_some_and(|own| own.break_current()) {
+            return;
+        }
         if !self.link.shutdown() {
             tracing::debug!("no session socket to shut down");
         }
@@ -680,6 +799,13 @@ impl Engine for IronRdpEngine {
         let udp = self.udp.clone();
         let graphics_frames = self.graphics_frames.clone();
         let rejected = self.rejected.clone();
+        let own = self.own.clone();
+        // With the own transport, keyboard and mouse are routed here, on the caller's runtime, so a
+        // key for the input stream never waits for IronRDP's thread (busy with a large paste, say).
+        let input = match &own {
+            Some(own) => crate::quic::media::route_input(own.media_shared(), input),
+            None => input,
+        };
         let (done_tx, done_rx) = oneshot::channel::<()>();
         // `RdpClient::run` is not `Send`, so each run lives on its own thread with a
         // current-thread runtime and a `LocalSet`.
@@ -689,8 +815,11 @@ impl Engine for IronRdpEngine {
                 Ok(rt) => {
                     let local = tokio::task::LocalSet::new();
                     let picture = Picture { framebuffer, graphics_frames };
-                    let run = drive(config, clipboard, silence_timeout, picture, rejected, udp.clone(), thread_events.clone(), input, close);
+                    let run = drive(config, clipboard, silence_timeout, picture, rejected, own.clone(), udp.clone(), thread_events.clone(), input, close);
                     let end = local.block_on(&rt, run);
+                    if let Some(own) = &own {
+                        own.end_run();
+                    }
                     // However the run ended, the duplicate must not keep its connection open. Before
                     // `Ended`: the supervisor may then start the next run, which attaches its own socket.
                     link.detach();
@@ -868,6 +997,7 @@ async fn drive(
     silence_timeout: Option<Duration>,
     Picture { framebuffer, graphics_frames }: Picture,
     rejected: Option<RejectedSlot>,
+    own: Option<std::sync::Arc<OwnTransport>>,
     udp: SharedUdp,
     events: mpsc::Sender<EngineEvent>,
     mut input_rx: mpsc::Receiver<SessionInput>,
@@ -906,6 +1036,13 @@ async fn drive(
     let mut connected = false;
     let mut prompt_pending = false;
     let mut deadline = Some(Instant::now() + CONNECT_TIMEOUT);
+    // `--silence-timeout` is not applied inside QUIC: there a silent connection is paused, and its
+    // own idle time ends it (plan 7, recommendation 8).
+    let silence = |own: &Option<std::sync::Arc<OwnTransport>>| if own.as_ref().is_some_and(|o| o.on_quic()) { None } else { silence_timeout };
+    // The own transport's pauses, and whether the last one was passed on (a resume is passed on
+    // only after it, and not once a reconnect prompt came in between).
+    let mut pauses = own.as_ref().map(|o| o.pauses());
+    let mut pause_forwarded = false;
     let (answered_tx, mut answered_rx) = mpsc::unbounded_channel::<()>();
     let mut frames = EverySecond::<SessionFrames>::new();
 
@@ -939,7 +1076,30 @@ async fn drive(
                     return None;
                 }
                 if !prompt_pending {
-                    deadline = if connected { silence_timeout.map(|d| Instant::now() + d) } else { Some(Instant::now() + CONNECT_TIMEOUT) };
+                    deadline = if connected { silence(&own).map(|d| Instant::now() + d) } else { Some(Instant::now() + CONNECT_TIMEOUT) };
+                }
+                continue;
+            }
+            Some(paused) = async {
+                match pauses.as_mut() {
+                    Some(rx) => match rx.changed().await {
+                        Ok(()) => Some(*rx.borrow_and_update()),
+                        Err(_) => std::future::pending().await,
+                    },
+                    None => std::future::pending().await,
+                }
+            } => {
+                let event = match (paused, pause_forwarded) {
+                    (true, false) if connected && !prompt_pending => Some(EngineEvent::Paused),
+                    (false, true) => Some(EngineEvent::Resumed),
+                    _ => None,
+                };
+                if let Some(event) = event {
+                    pause_forwarded = matches!(event, EngineEvent::Paused);
+                    if events.send(event).await.is_err() {
+                        run.abort();
+                        return None;
+                    }
                 }
                 continue;
             }
@@ -967,7 +1127,7 @@ async fn drive(
         };
         if event.is_some() && !prompt_pending {
             deadline = if connected {
-                silence_timeout.map(|d| Instant::now() + d)
+                silence(&own).map(|d| Instant::now() + d)
             } else {
                 Some(Instant::now() + CONNECT_TIMEOUT)
             };
@@ -980,11 +1140,17 @@ async fn drive(
                 // A certificate met by an earlier UDP or redirection handshake is not this one.
                 drop(rejected.as_ref().and_then(RejectedSlot::take));
                 connected = true;
-                deadline = silence_timeout.map(|d| Instant::now() + d);
+                deadline = silence(&own).map(|d| Instant::now() + d);
+                if let Some(own) = &own {
+                    own.media().logged_on();
+                }
                 Some(EngineEvent::Connected)
             }
             Action::Reconnected => {
                 drop(rejected.as_ref().and_then(RejectedSlot::take));
+                if let Some(own) = &own {
+                    own.media().logged_on();
+                }
                 Some(EngineEvent::Reconnected)
             }
             Action::Update(update) => {
@@ -1016,7 +1182,14 @@ async fn drive(
                 let _ = response.send(AutoReconnectDecision::Stop);
                 None
             }
+            Action::Prompt { response, .. } if let Some(end) = server_closed(own.as_deref()).await => {
+                // The server's QUIC close said how the session ended (RDP's own last messages did
+                // not arrive): a final ending is not resumed.
+                let _ = response.send(AutoReconnectDecision::Stop);
+                break end;
+            }
             Action::Prompt { attempt, response } => {
+                pause_forwarded = false;
                 let (tx, rx) = oneshot::channel();
                 prompt_pending = true;
                 deadline = None;
@@ -1049,6 +1222,7 @@ async fn drive(
                 udp.set_stats(stats);
                 None
             }
+            Action::End(SessionEnd::TransportLost) => break server_closed(own.as_deref()).await.unwrap_or(SessionEnd::TransportLost),
             Action::End(end) => break end,
             Action::Ignore => None,
         };
@@ -1062,6 +1236,15 @@ async fn drive(
     Some(end)
 }
 
+/// The ending the own transport's close code decides, where RDP's own last messages did not
+/// arrive; `None` without the own transport or a deciding code.
+async fn server_closed(own: Option<&OwnTransport>) -> Option<SessionEnd> {
+    match own {
+        Some(own) => own.ending().await,
+        None => None,
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -1072,7 +1255,7 @@ mod tests {
         Target { host: "h".into(), port: 3389, username: "u".into(), domain: None,
                  password: Secret::new("p".into()), width: 800, height: 600,
                  accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, ask_about_certificate: false,
-                 silence_timeout: None, scale_factor: None, sound: false, clipboard: None, udp: None, h264: false, decode: H264Decode::Cpu, graphics: None }
+                 silence_timeout: None, scale_factor: None, sound: false, clipboard: None, udp: None, h264: false, decode: H264Decode::Cpu, graphics: None, own_transport: None }
     }
     #[tokio::test] async fn the_session_socket_gets_keepalive_and_a_bound_on_unacknowledged_data() {
         let engine = IronRdpEngine::new(&target()).unwrap();
@@ -1123,7 +1306,7 @@ mod tests {
         let t = Target { host: "h".into(), port: 3389, username: "u".into(), domain: None,
                          password: s, width: 800, height: 600,
                          accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, ask_about_certificate: false, silence_timeout: None, scale_factor: None,
-                         sound: false, clipboard: None, udp: None, h264: false, decode: H264Decode::Cpu, graphics: None };
+                         sound: false, clipboard: None, udp: None, h264: false, decode: H264Decode::Cpu, graphics: None, own_transport: None };
         assert!(!format!("{t:?}").contains("hunter2"));
     }
     #[test] fn input_is_mapped_to_ironrdp_events() {
@@ -1168,18 +1351,33 @@ mod tests {
         let e = ConnectorError::custom("TLS upgrade", std::io::Error::other("certificate is not trusted"));
         assert_eq!(classify_connect_error(&e), ConnectFailure::Tls);
     }
+    #[test] fn a_certificate_rejected_in_quic_is_classified_as_tls_and_other_connector_errors_are_not() {
+        use ironrdp_connector::ConnectorErrorExt as _;
+        let rejected = std::io::Error::new(std::io::ErrorKind::InvalidData, crate::quic::CertificateRejected);
+        assert_eq!(classify_connect_error(&ConnectorError::custom("stream connector", rejected)), ConnectFailure::Tls);
+        let other = std::io::Error::new(std::io::ErrorKind::InvalidData, "something else");
+        assert_ne!(classify_connect_error(&ConnectorError::custom("stream connector", other)), ConnectFailure::Tls);
+    }
+    #[test] fn the_own_transport_supplies_the_stream_only_when_asked_for() {
+        let engine = IronRdpEngine::new(&target()).unwrap();
+        assert!(engine.config.stream_connector().is_none() && engine.own_transport().is_none());
+        let engine = IronRdpEngine::new(&Target { own_transport: Some(crate::QuicOffer { port: 4390 }), ..target() }).unwrap();
+        assert!(engine.config.stream_connector().is_some() && engine.own_transport().is_some());
+        // TCP keeps its socket options for the fallback.
+        assert!(engine.config.tcp_stream_hook().is_some());
+    }
     #[test] fn engine_builds_from_a_target() {
         let t = Target { host: "127.0.0.1".into(), port: 3389, username: "u".into(), domain: None,
                          password: Secret::new("p".into()), width: 800, height: 600,
                          accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, ask_about_certificate: false, silence_timeout: None, scale_factor: None,
-                         sound: false, clipboard: None, udp: None, h264: false, decode: H264Decode::Cpu, graphics: None };
+                         sound: false, clipboard: None, udp: None, h264: false, decode: H264Decode::Cpu, graphics: None, own_transport: None };
         assert!(IronRdpEngine::new(&t).is_ok());
     }
     fn secure_target() -> Target {
         Target { host: "h".into(), port: 3389, username: "u".into(), domain: None,
                  password: Secret::new("p".into()), width: 800, height: 600,
                  accept_invalid_certificate: false, allow_tls_only: false, pinned_cert_sha256: None, ask_about_certificate: false, silence_timeout: None, scale_factor: None,
-                         sound: false, clipboard: None, udp: None, h264: false, decode: H264Decode::Cpu, graphics: None }
+                         sound: false, clipboard: None, udp: None, h264: false, decode: H264Decode::Cpu, graphics: None, own_transport: None }
     }
     #[test] fn no_scale_factor_is_sent_by_default() {
         let e = IronRdpEngine::new(&secure_target()).unwrap();

@@ -12,3 +12,8 @@ socket2 = "=0.6.5"
 
 [lints]
 workspace = true
+
+# The relays as a program, for hand checks against a real server (plan 7's limited link).
+[[bin]]
+name = "rmstsc-chaos-relay"
+path = "src/bin/relay.rs"

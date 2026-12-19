@@ -96,6 +96,17 @@ pub struct Args {
     /// Accepted for compatibility: the UDP side channel is on by default.
     #[arg(long, hide = true, conflicts_with = "no_udp")]
     udp: bool,
+    /// Run the session inside QUIC to our own server (rmstsc-server) when it answers; otherwise
+    /// connect by TCP as without it, after a wait of 400 ms (1.5 s for a server that answered QUIC
+    /// before in this run). Off by default while the own transport is measured.
+    #[arg(long)]
+    own_transport: bool,
+    /// Connect by TCP only (the default for now).
+    #[arg(long, conflicts_with = "own_transport")]
+    no_own_transport: bool,
+    /// The server's QUIC port (default: the RDP port plus 1000).
+    #[arg(long, value_name = "PORT")]
+    quic_port: Option<u16>,
     /// Do not ask the server for H.264; it then sends ClearCodec and RemoteFX Progressive. By
     /// default H.264 is asked for, as mstsc does.
     #[arg(long)]
@@ -241,6 +252,8 @@ fn main() -> ExitCode {
         sound: !args.no_sound,
         clipboard: !args.no_clipboard,
         udp: !args.no_udp,
+        own_transport: args.own_transport && !args.no_own_transport,
+        quic_port: args.quic_port,
         asked,
         smoothing,
         env_password,
@@ -272,6 +285,15 @@ mod tests {
     use clap::Parser as _;
 
     use super::Args;
+
+    #[test]
+    fn the_own_transport_is_off_by_default_in_the_gui_args() {
+        let args = Args::try_parse_from(["rmstsc-gui"]).unwrap();
+        assert!(!args.own_transport && args.quic_port.is_none());
+        let args = Args::try_parse_from(["rmstsc-gui", "--own-transport", "--quic-port", "4391"]).unwrap();
+        assert!(args.own_transport && args.quic_port == Some(4391));
+        assert!(Args::try_parse_from(["rmstsc-gui", "--own-transport", "--no-own-transport"]).is_err());
+    }
 
     #[test]
     fn sound_and_clipboard_are_on_by_default_in_the_gui_args() {

@@ -16,7 +16,7 @@ use std::path::PathBuf;
 
 use anyhow::Context as _;
 use clap::Parser as _;
-use rmstsc_server::{AddressPolicy, CaptureError, DEFAULT_PORT, DisplaySource, Server, ServerConfig};
+use rmstsc_server::{AddressPolicy, CaptureError, DEFAULT_PORT, DisplaySource, OwnTransport, Server, ServerConfig};
 use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::prelude::*;
 
@@ -77,6 +77,16 @@ struct Args {
     /// not get through.
     #[arg(long)]
     no_udp: bool,
+    /// Also take RDP inside QUIC on UDP --quic-port (the own transport, for our client). Off by
+    /// default until it has been measured under loss.
+    #[arg(long, conflicts_with = "no_own_transport")]
+    own_transport: bool,
+    /// Do not take QUIC: no UDP port is opened for it (the default for now).
+    #[arg(long)]
+    no_own_transport: bool,
+    /// The UDP port for QUIC. Default: the RDP port plus 1000.
+    #[arg(long, value_name = "PORT")]
+    quic_port: Option<u16>,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -115,6 +125,10 @@ fn standalone(args: Args) -> anyhow::Result<()> {
     config.clipboard = !args.no_clipboard;
     config.sound = !args.no_sound;
     config.udp = !args.no_udp;
+    if args.own_transport && !args.no_own_transport {
+        let port = rmstsc_server::quic::port(args.port, args.quic_port)?;
+        config.own_transport = Some(OwnTransport::beside(&config.listen, port));
+    }
 
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     runtime.block_on(async move {
@@ -141,6 +155,14 @@ fn standalone(args: Args) -> anyhow::Result<()> {
                 "UDP is offered on port {port} for the graphics (inbound UDP {port} must be allowed; clients stay on TCP where it is not; --no-udp turns it off)."
             ),
             None => println!("UDP is not offered: everything goes over TCP."),
+        }
+        match server.quic_addrs().first() {
+            Some(addr) => println!(
+                "QUIC (the own transport) is taken on UDP port {} (inbound UDP {} must be allowed; --no-own-transport turns it off).",
+                addr.port(),
+                addr.port()
+            ),
+            None => println!("QUIC is not taken (--own-transport turns it on)."),
         }
         println!("A client that stops answering is noticed within about 15 s and its session ends; a client whose link dropped resumes it with the reconnect cookie.");
         if args.allow_any_address {

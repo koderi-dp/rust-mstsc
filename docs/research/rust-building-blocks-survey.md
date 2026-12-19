@@ -31,7 +31,7 @@ claims mean "not found in the sources read," not proof of absence.
 
 Why this matters for *our* goals: the sans-I/O design means **we own the
 transport, reconnect, and scheduling layer** — which is exactly where mstsc's
-stability/resilience lives (see `01-mstsc-reverse-engineering.md` §3–4). We get
+stability/resilience lives (see `research/mstsc-reverse-engineering.md` §3–4). We get
 a fuzzed, correct protocol core for free and spend our effort on the parts that
 actually differentiate: transport resilience, auto-reconnect UX, and the H.264
 pipeline.

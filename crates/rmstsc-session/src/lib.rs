@@ -10,6 +10,7 @@ mod link;
 pub mod media;
 mod network;
 mod pointer;
+mod quic;
 mod quant_stats;
 mod supervisor;
 pub mod udp;
@@ -25,6 +26,7 @@ pub use network::{NetworkChanges, watch_route};
 pub use rmstsc_platform::LinkStats;
 pub use input::{InputHandle, InputSource, SessionInput, input_channel};
 pub use pointer::{PointerEvent, PointerShape};
+pub use quic::{ChosenTransport, OwnTransportClose, OwnTransportCounts, OwnTransportState, PauseTiming, QuicOffer, QuicStats};
 pub use supervisor::{DisplayReset, RetryNow, SessionEvent, Supervisor};
 pub use udp::{SharedUdp, UdpRoundTrip, UdpState, UdpTraffic};
 mod ironrdp_engine;
@@ -32,6 +34,8 @@ mod pinning;
 
 pub use pinning::{format_sha256, parse_sha256_hex};
 pub use ironrdp_engine::{H264Decode, IronRdpEngine, Secret, SoundHandlerFactory, Target, UdpOffer};
+/// A connection over a stream the embedder opens (see [`IronRdpEngine::new_with_stream_connector`]).
+pub use ironrdp_client::config::{StreamConnector, SuppliedStream};
 
 /// For tests in other crates (feature `test-support`): the adapter the session puts between
 /// IronRDP's graphics pipeline and a [`GraphicsSink`], as an IronRDP handler.

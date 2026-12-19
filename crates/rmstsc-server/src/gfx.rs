@@ -17,7 +17,13 @@
 //! changed and the next frame is the newest picture; nothing stale waits in a queue. Before each
 //! frame, `rate::RateControl` looks at what the connection reports (the window, auto-detect's
 //! round trip and bandwidth, the acknowledgements' round trip) and tells an encoder whose
-//! quantiser is chosen per frame how much coarser motion frames must be.
+//! quantiser is chosen per frame how much coarser motion frames must be. On frame streams (the own
+//! transport) the carrier reports instead: whether the congestion window held the sender back,
+//! how long a frame kept the next one waiting, the bytes the client reported in the last second,
+//! the connection's round trip (in place of auto-detect's) and its loss (plan 7, recommendation
+//! 7). A restart after the frames went stale
+//! goes at motion quality with the offset at zero: the window is at its minimum then. Once a
+//! second the rate, the offset and the waits for the window are logged at debug level.
 //!
 //! A window that stays full for `liveness::STALL_LIMIT` (no frame acknowledged) means the client's
 //! pipeline is stuck or its graphics are lost (on the UDP side channel, say): the session is ended
@@ -32,16 +38,20 @@ use ironrdp_egfx::pdu::{
 };
 use ironrdp_egfx::server::GraphicsPipelineHandler;
 use ironrdp_server::autodetect::AutoDetectHandles;
-use ironrdp_server::{EgfxServerMessage, GfxContext, GfxServerFactory, GfxServerHandle, ServerEvent, ServerEventSender};
+use ironrdp_server::{GfxContext, GfxServerFactory, GfxServerHandle, ServerEvent, ServerEventSender};
 use rmstsc_platform::capture::{GpuFrame, Rect};
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, info, warn};
 
+use crate::carrier::{EgfxCarrier, Frame, FrameCarrier, FrameLink, StreamCarrier, flush};
 use crate::h264::{self, EncodeError, MOTION_QP, SHARP_QP, ScreenEncoder};
 use crate::liveness::{Ended, KillSwitch, STALL_LIMIT, Stall};
-use crate::rate::{Network, RateControl};
+use crate::rate::{self, Network, RateControl, Waits};
 use crate::refine::{Policy, Quality};
 use crate::stats::ServerStats;
+
+/// How soon the sharp pass is looked at again while the window holds captures back.
+const HELD_BACK_RETRY: Duration = Duration::from_millis(50);
 
 /// Where the connection's event sender is kept for the capture thread. The server hands it to the
 /// factory once, when it is built.
@@ -166,6 +176,8 @@ struct Summary {
 /// the picture) and the quality policy. Lives on the capture thread.
 pub(crate) struct H264Stream {
     pipeline: GfxServerHandle,
+    /// Where frames go: RDP's graphics channel unless the connection has its own.
+    carrier: Box<dyn FrameCarrier>,
     events: EventSlot,
     surface: Option<u16>,
     encoder: Box<dyn ScreenEncoder>,
@@ -175,6 +187,8 @@ pub(crate) struct H264Stream {
     /// Waiting for the acknowledgement window since the last frame (counted once per wait).
     waiting: bool,
     rate: RateControl,
+    /// On frame streams: how long captures waited for the client's room since the last frame.
+    waits: Waits,
     /// What the encoder is.
     description: h264::EncoderDescription,
     /// The connection's auto-detect measurements, when the server runs auto-detect.
@@ -184,6 +198,22 @@ pub(crate) struct H264Stream {
     unacknowledged: Stall,
     /// Ends the connection when the window stays full too long.
     kill: Option<Arc<KillSwitch>>,
+    /// The connection's frame epoch and numbers, and its frames on streams (QUIC only).
+    link: Option<Arc<FrameLink>>,
+    /// The next key frame is the carrier's restart.
+    restart_next: bool,
+    /// The once-a-second figures: when last logged, the waits for the window and the loss since.
+    figures: Figures,
+}
+
+/// What the once-a-second debug line adds up between lines.
+#[derive(Debug)]
+struct Figures {
+    since: Instant,
+    waits: u64,
+    lost_packets: u64,
+    /// The carrier's last report, on frame streams.
+    path: Option<rate::PathReport>,
 }
 
 impl H264Stream {
@@ -197,6 +227,7 @@ impl H264Stream {
         let description = encoder.describe();
         Ok(Self {
             description,
+            carrier: Box::new(EgfxCarrier::new(pipeline.clone(), events.clone())),
             pipeline,
             events,
             surface: None,
@@ -206,10 +237,14 @@ impl H264Stream {
             stats,
             waiting: false,
             rate: RateControl::default(),
+            waits: Waits::default(),
             autodetect: None,
             summary: Summary::default(),
             unacknowledged: Stall::new(STALL_LIMIT),
             kill: None,
+            link: None,
+            restart_next: false,
+            figures: Figures { since: Instant::now(), waits: 0, lost_packets: 0, path: None },
         })
     }
 
@@ -219,9 +254,69 @@ impl H264Stream {
         self
     }
 
+    /// Counts the surfaces it makes in `link`'s epoch, and may send frames on streams once the
+    /// connection's hellos agree on them.
+    pub fn with_frame_link(mut self, link: Option<Arc<FrameLink>>) -> Self {
+        self.link = link;
+        self
+    }
+
+    /// Moves the frames to streams of their own once the connection's hellos agree on them and
+    /// every frame sent in RDP's graphics channel has been acknowledged (so none of them can be
+    /// drawn after the first frame on a stream). `true` when it moved now: the whole picture must
+    /// follow as a key frame.
+    pub fn move_to_streams(&mut self) -> bool {
+        if self.carrier.on_streams() || self.surface.is_none() {
+            return false;
+        }
+        let Some((link, own)) = self.link.as_ref().and_then(|l| l.own().map(|own| (l.clone(), own))) else { return false };
+        if self.pipeline.lock().map_or(true, |p| p.frames_in_flight() > 0) {
+            return false;
+        }
+        self.carrier = Box::new(StreamCarrier::new(link, own));
+        self.policy.wait_for_acknowledgements();
+        self.waiting = false;
+        info!("the screen's frames go on streams of their own from now on");
+        true
+    }
+
+    /// Whether the frames are about to move to streams and only wait for the acknowledgement of
+    /// those already sent in RDP's channel: no new one may be sent there meanwhile, or on a screen
+    /// that keeps changing one would always be unacknowledged and the frames would never move.
+    pub fn waiting_to_move(&self) -> bool {
+        !self.carrier.on_streams() && self.surface.is_some() && self.link.as_ref().is_some_and(|l| l.own().is_some())
+    }
+
+    /// Takes in what the client reported since the last look (the sharp pass counts an area sharp
+    /// once its frame is shown); whether the whole picture must follow as a key frame: the client
+    /// asked for one, or it is heard again after its frames went stale (the restart).
+    pub fn client_feedback(&mut self) -> bool {
+        let now = Instant::now();
+        for report in self.carrier.take_reports() {
+            self.policy.reported(report.number, report.shown, now);
+            self.waits.decoded(Duration::from_micros(u64::from(report.decode_us)));
+        }
+        let asked = self.carrier.take_key_request();
+        let restart = self.carrier.restart_due();
+        self.restart_next |= restart;
+        asked || restart
+    }
+
+    /// The client stalled: on frame streams, the frames in flight are given up and the picture
+    /// restarts when it is heard again (see [`H264Stream::client_feedback`]).
+    pub fn give_up(&mut self) {
+        self.carrier.give_up();
+    }
+
+    /// Whether frames go on streams of their own.
+    pub fn on_streams(&self) -> bool {
+        self.carrier.on_streams()
+    }
+
     /// Stops counting a full window as stuck until the next look (the client shows nothing).
     pub fn pause_watch(&mut self) {
         self.unacknowledged.reset();
+        self.waits.forget();
     }
 
     /// Reads the connection's auto-detect measurements for rate control.
@@ -281,10 +376,16 @@ impl H264Stream {
             pipeline.set_output_dimensions(width, height);
         }
         let id = pipeline.create_surface(width, height).ok_or_else(|| SendError::Pipeline("no surface".into()))?;
+        if let Some(link) = &self.link {
+            link.surface_made();
+        }
         pipeline.map_surface_to_output(id, 0, 0);
         self.surface = Some(id);
         self.encoder.request_key_frame();
         self.policy = Policy::new(u32::from(width), u32::from(height));
+        if self.carrier.on_streams() {
+            self.policy.wait_for_acknowledgements();
+        }
         flush(&mut pipeline, &self.events)?;
         ServerStats::bump(&self.stats.h264_surfaces_created);
         debug!(surface = id, width, height, "made the graphics surface");
@@ -294,13 +395,24 @@ impl H264Stream {
     /// Whether the client's acknowledgement window is full: no frame may be encoded now.
     /// A window that has stayed full for the stall limit ends the session.
     pub fn window_full(&mut self) -> bool {
-        let full = self.pipeline.lock().is_ok_and(|p| p.should_backpressure());
+        let full = !self.carrier.ready();
+        // On frame streams the policy leaves out the time the screen is not looked at, whatever
+        // the client has no room for (frames or bytes).
+        if self.carrier.on_streams() {
+            let now = Instant::now();
+            if full { self.policy.not_looking(now) } else { self.policy.looking(now) }
+            self.waits.look(now, !full);
+        }
         if full && !self.waiting {
             self.waiting = true;
+            self.figures.waits += 1;
             ServerStats::bump(&self.stats.h264_window_full);
         }
+        self.log_figures(Instant::now());
+        // Inside QUIC a silent client is the stall rule's (`quic`), not this one's.
         if self.unacknowledged.observe(Instant::now(), full)
             && let Some(kill) = &self.kill
+            && !kill.is_quic()
             && kill.ended().is_none()
         {
             warn!(
@@ -312,9 +424,12 @@ impl H264Stream {
         full
     }
 
-    /// When the next sharp pass may run, if anything was sent coarse.
+    /// When the next sharp pass may run, if anything was sent coarse. Not while the congestion
+    /// window holds captures back on frame streams: the screen is then not looked at, so it would
+    /// seem still, and a large sharp frame would wait for a window that has no room.
     pub fn next_sharp(&self, now: Instant) -> Option<Instant> {
-        self.policy.sharp_at(now)
+        let due = self.policy.sharp_at(now)?;
+        Some(if self.carrier.held_back(now) { due.max(now + HELD_BACK_RETRY) } else { due })
     }
 
     /// Puts changed areas into the picture: `rects` from [`h264::even`], `data` one tight BGRA
@@ -332,12 +447,24 @@ impl H264Stream {
     /// or when the encoder needs one.
     pub fn send_changes(&mut self, rects: &[Rect], key: bool, picture: Option<GpuFrame<'_>>) -> Result<(), SendError> {
         let now = Instant::now();
-        let quality = self.policy.frame(rects, key, now);
+        let mut quality = self.policy.frame(rects, key, now);
         if key {
             self.encoder.request_key_frame();
         }
-        self.send(rects, quality, picture)?;
-        self.policy.sent(rects, quality, now);
+        // After a pause the window is at its minimum: the restart goes at motion quality, and the
+        // offset starts from zero whatever the figures said before.
+        let restart = key && std::mem::take(&mut self.restart_next);
+        if restart {
+            quality = Quality::Motion;
+            self.rate.restart();
+        }
+        let number = self.send(rects, quality, picture)?;
+        if restart {
+            // The whole picture through the smallest window: how long it takes says nothing about
+            // the motion frames after it.
+            self.waits.forget();
+        }
+        self.policy.sent_numbered(rects, quality, now, number);
         Ok(())
     }
 
@@ -347,21 +474,32 @@ impl H264Stream {
         if rects.is_empty() {
             return Ok(());
         }
-        let sent = self.send(&rects, Quality::Sharp, picture);
-        match sent {
-            Ok(()) => self.policy.sharp_sent(),
+        match self.send(&rects, Quality::Sharp, picture) {
+            Ok(number) => {
+                self.policy.sharp_sent_numbered(number, now);
+                Ok(())
+            }
             // Still coarse: due again after the next wait.
-            Err(_) => self.policy.sharp_failed(&rects, now),
+            Err(error) => {
+                self.policy.sharp_failed(&rects, now);
+                Err(error)
+            }
         }
-        sent
     }
 
-    /// What the connection reports now, for rate control.
-    fn network(&self) -> Network {
+    /// What the connection reports now, for rate control: on frame streams the carrier's figures.
+    fn network(&mut self) -> Network {
+        if let Some(path) = self.carrier.path_report() {
+            self.figures.lost_packets += path.lost_packets;
+            self.figures.path = Some(path);
+            return Network { waited: self.waits.waited(), ..Network::on_path(path) };
+        }
         let known = |value: u32| (value != u32::MAX).then_some(value);
         let load = |handle: &std::sync::Arc<std::sync::atomic::AtomicU32>| known(handle.load(std::sync::atomic::Ordering::Acquire));
-        let qoe = self.pipeline.lock().ok().and_then(|p| p.qoe_snapshot());
+        let ack_rtt = self.carrier.ack_rtt_ms();
         Network {
+            path: None,
+            waited: None,
             window_was_full: self.waiting,
             rtt_ms: self.autodetect.as_ref().and_then(|a| load(&a.rtt)),
             baseline_rtt_ms: self.autodetect.as_ref().and_then(|a| load(&a.baseline_rtt)),
@@ -369,13 +507,15 @@ impl H264Stream {
             // window of ordinary traffic counts our own frames (and nothing while they go over
             // UDP), so comparing them with it would always look like congestion.
             bandwidth_kbps: self.autodetect.as_ref().and_then(|a| load(&a.burst_bandwidth)),
-            ack_rtt_ms: qoe.as_ref().filter(|q| q.total_rtt_samples > 0).map(|q| q.avg_rtt_ms),
-            ack_rtt_min_ms: qoe.as_ref().filter(|q| q.total_rtt_samples > 0).map(|q| q.min_rtt_ms),
+            ack_rtt_ms: ack_rtt.map(|(avg, _)| avg),
+            ack_rtt_min_ms: ack_rtt.map(|(_, min)| min),
         }
     }
 
-    fn send(&mut self, rects: &[Rect], quality: Quality, picture: Option<GpuFrame<'_>>) -> Result<(), SendError> {
+    /// Encodes and sends a frame; its number on a carrier that numbers frames.
+    fn send(&mut self, rects: &[Rect], quality: Quality, picture: Option<GpuFrame<'_>>) -> Result<Option<u64>, SendError> {
         let surface = self.surface.ok_or_else(|| SendError::Pipeline("no surface yet".into()))?;
+        let captured = Instant::now();
         let timestamp = self.started.elapsed();
         let network = self.network();
         if let Some(rtt) = network.rtt_ms {
@@ -404,15 +544,22 @@ impl H264Stream {
             return Err(SendError::Pipeline("the encoder gave no frame".into()));
         }
         let regions = regions(rects, quality, self.encoder.size());
-        let mut pipeline = self.pipeline.lock().map_err(|_| SendError::Pipeline("lock poisoned".into()))?;
-        let millis = u32::try_from(timestamp.as_millis() % u128::from(u32::MAX)).unwrap_or(0);
-        pipeline
-            .try_send_avc420_frame(surface, &frame.data, &regions, millis)
-            .map_err(|e| SendError::Pipeline(e.to_string()))?;
-        flush(&mut pipeline, &self.events)?;
-        drop(pipeline);
+        let number = self.carrier.send(Frame {
+            surface,
+            data: &frame.data,
+            regions: &regions,
+            timestamp,
+            key: frame.key,
+            sharp: quality == Quality::Sharp,
+            captured,
+        })?;
+        if !self.carrier.on_streams() {
+            ServerStats::bump(&self.stats.h264_rdp_frames);
+            self.stats.h264_rdp_bytes.fetch_add(u64::try_from(frame.data.len()).unwrap_or(u64::MAX), std::sync::atomic::Ordering::Relaxed);
+        }
 
         self.waiting = false;
+        self.waits.sent(quality == Quality::Motion);
         let bytes = u64::try_from(frame.data.len()).unwrap_or(u64::MAX);
         self.rate.sent(Instant::now(), bytes);
         ServerStats::bump(&self.stats.h264_frames);
@@ -445,9 +592,35 @@ impl H264Stream {
             bytes,
             regions = regions.len(),
             encode_ms = frame.took.as_secs_f64() * 1000.0,
+            number,
             "sent an H.264 frame"
         );
-        Ok(())
+        Ok(number)
+    }
+
+    /// The once-a-second debug line: the rate sent, the offset, the waits for the window and, on
+    /// frame streams, what the carrier last reported and the packets lost in that second.
+    fn log_figures(&mut self, now: Instant) {
+        if now.saturating_duration_since(self.figures.since) < Duration::from_secs(1) {
+            return;
+        }
+        // Nothing on a still screen.
+        if self.rate.bits_per_second(now) > 0 || self.figures.waits > 0 {
+            let path = self.figures.path.filter(|_| self.carrier.on_streams());
+            let lost = self.figures.lost_packets;
+            debug!(
+                sent_kbps = self.rate.bits_per_second(now) / 1000,
+                offset = self.rate.offset(),
+                waits = self.figures.waits,
+                held_back = path.map(|p| p.held_back),
+                delivered_kbps = path.map(|p| p.delivered_bytes * 8 / 1000),
+                unacknowledged_bytes = path.map(|p| p.unacknowledged_bytes),
+                rtt_ms = path.map(|p| p.rtt.as_secs_f64() * 1000.0),
+                lost_packets = path.map(|_| lost),
+                "H.264 in the last second"
+            );
+        }
+        self.figures = Figures { since: now, waits: 0, lost_packets: 0, path: None };
     }
 }
 
@@ -498,22 +671,6 @@ fn regions(rects: &[Rect], quality: Quality, (width, height): (u32, u32)) -> Vec
             })
         })
         .collect()
-}
-
-/// Hands what the pipeline queued to the connection.
-fn flush(pipeline: &mut ironrdp_egfx::server::GraphicsPipelineServer, events: &EventSlot) -> Result<(), SendError> {
-    let messages = pipeline.drain_output();
-    if messages.is_empty() {
-        return Ok(());
-    }
-    let channel = pipeline.channel_id().ok_or_else(|| SendError::Pipeline("channel not open".into()))?;
-    let messages = ironrdp_dvc::encode_dvc_messages(channel, messages, ironrdp_svc::ChannelFlags::empty())
-        .map_err(|e| SendError::Pipeline(format!("encode: {e}")))?;
-    let events = events.lock().map_err(|_| SendError::Pipeline("lock poisoned".into()))?;
-    let sender = events.as_ref().ok_or_else(|| SendError::Pipeline("no connection to send to".into()))?;
-    sender
-        .send(ServerEvent::Egfx(EgfxServerMessage::SendMessages { messages }))
-        .map_err(|_| SendError::Pipeline("the connection ended".into()))
 }
 
 #[cfg(test)]

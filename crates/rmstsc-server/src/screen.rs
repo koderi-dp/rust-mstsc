@@ -51,6 +51,8 @@ const RETRY_INTERVAL: Duration = Duration::from_secs(1);
 /// How long a client must have asked for no output before capture pauses (mstsc pulses the
 /// request during its connect; see `DisplayContext::display_suppressed`).
 const SUPPRESS_AFTER: Duration = Duration::from_secs(1);
+/// How often a stalled client's capture loop looks whether it is heard again.
+const STALL_WAIT: Duration = Duration::from_millis(50);
 /// More rectangles than this in one frame are sent as their bounding box.
 pub(crate) const MAX_RECTS: usize = 16;
 /// How often to wake the display again while it is not on and the screen cannot be captured.
@@ -549,6 +551,7 @@ pub(crate) fn capture_loop(
     let mut full_frame = true;
     let mut sent_any = false;
     let mut suppressed_since: Option<Instant> = None;
+    let mut stalled = false;
     let mut unavailable = false;
     let mut pointer = PointerTracker::default();
     // While the client's pipeline takes H.264, the picture goes there instead of as bitmaps.
@@ -574,13 +577,35 @@ pub(crate) fn capture_loop(
         } else {
             suppressed_since = None;
         }
+        // A stalled client (inside QUIC: no packet from it for a few seconds) gets nothing encoded;
+        // when it is heard again its picture restarts with a whole frame (a key frame). On frame
+        // streams that is the carrier's restart: the frames in flight are given up now, and the
+        // key frame flagged "restart" follows when the carrier hears the client.
+        if kill.as_ref().is_some_and(|k| k.stalled()) {
+            if let Some(stream) = h264.as_mut() {
+                stream.pause_watch();
+                stream.give_up();
+            }
+            if !stalled {
+                debug!("the client is silent: nothing is encoded until it is heard again");
+            }
+            stalled = true;
+            if !sleep_unless_stopped(stop, STALL_WAIT) {
+                return;
+            }
+            continue;
+        }
+        if std::mem::take(&mut stalled) && !h264.as_ref().is_some_and(H264Stream::on_streams) {
+            debug!("the client is heard again: the whole picture follows");
+            full_frame = true;
+        }
         // H.264 once the client's pipeline is ready for it; bitmaps before, and again if it closes.
         if let Some((events, handle)) = &pipeline {
             let ready = H264Stream::pipeline_ready(handle);
             if ready && h264.is_none() {
                 let stream = open_encoder(&*capture, &output, shared.encoder)
                     .and_then(|encoder| H264Stream::new(handle.clone(), events.clone(), encoder, shared.stats.clone()))
-                    .map(|stream| stream.with_kill_switch(kill.clone()));
+                    .map(|stream| stream.with_kill_switch(kill.clone()).with_frame_link(kill.as_ref().and_then(|k| shared.connections.frame_link(k))));
                 match stream {
                     Ok(stream) => {
                         info!(encoder = %stream.describe().name, "the screen goes as H.264 over the graphics pipeline");
@@ -610,9 +635,16 @@ pub(crate) fn capture_loop(
                     continue;
                 }
             }
-            // No frame is encoded while the client's acknowledgement window is full; what changes
-            // meanwhile adds up, and the next frame has the newest picture.
-            if stream.window_full() {
+            // Frames move to streams of their own once the connection agrees on them; there the
+            // client reports each frame (for the sharp pass) and asks for a key frame when it
+            // could not decode one, and a restart after the frames went stale is a whole frame.
+            if stream.move_to_streams() || stream.client_feedback() {
+                full_frame = true;
+            }
+            // No frame is encoded while the client's acknowledgement window is full or the frames
+            // wait to move; what changes meanwhile adds up, and the next frame has the newest
+            // picture.
+            if stream.window_full() || stream.waiting_to_move() {
                 std::thread::sleep(Duration::from_millis(2));
                 continue;
             }
@@ -733,6 +765,7 @@ pub(crate) fn capture_loop(
         }
         if !batch.is_empty() {
             sent_any = true;
+            ServerStats::bump(&shared.stats.screen_batches);
             permit.send(batch);
         }
     }
@@ -839,19 +872,23 @@ mod tests {
         assert_eq!(b.data.len(), 24);
     }
 
-    /// The capture thread against a graphics pipeline driven here as a client would drive it: a
-    /// redraw request, and a client that resets its pipeline (advertises its capabilities again),
-    /// each restart the picture with a key frame, the reset on a new surface. (Our client sends
-    /// neither, so the end-to-end tests cannot show them.)
-    #[test]
-    fn a_redraw_request_and_a_pipeline_reset_each_restart_the_picture_with_a_key_frame() {
+    /// A graphics pipeline a test drives as a client would, ready for H.264, and `screen` for it.
+    struct Driven {
+        pipeline: ironrdp_server::GfxServerHandle,
+        slot: EventSlot,
+        events: mpsc::UnboundedReceiver<ironrdp_server::ServerEvent>,
+        shared: Arc<ScreenShared>,
+        /// The client's capabilities, encoded.
+        advertise: Vec<u8>,
+    }
+
+    fn driven(screen: crate::pattern::PatternScreen, width: u16, height: u16, connections: Arc<crate::liveness::Connections>) -> Driven {
         use ironrdp_dvc::DvcProcessor as _;
         use ironrdp_egfx::pdu::{CapabilitiesAdvertisePdu, CapabilitiesV107Flags, CapabilitySet, GfxPdu};
 
-        let (width, height) = (320u16, 240u16);
         let stats = Arc::new(ServerStats::default());
         let slot: EventSlot = Arc::default();
-        let (events_tx, mut events) = mpsc::unbounded_channel();
+        let (events_tx, events) = mpsc::unbounded_channel();
         *slot.lock().unwrap() = Some(events_tx);
         let factory = crate::gfx::GfxFactory {
             events: slot.clone(),
@@ -870,8 +907,6 @@ mod tests {
             assert!(p.is_ready() && p.supports_avc420());
         }
 
-        let screen = crate::pattern::PatternScreen::new(width, height);
-        screen.motion().store(false, Ordering::SeqCst);
         let shared = Arc::new(ScreenShared {
             access: Arc::new(screen),
             redraw: AtomicBool::new(false),
@@ -880,9 +915,25 @@ mod tests {
             last_size: Mutex::new(DesktopSize { width, height }),
             gfx_events: Some(slot.clone()),
             encoder: EncoderPreference::Auto,
-            stats: stats.clone(),
-            connections: Arc::default(),
+            stats,
+            connections,
         });
+        Driven { pipeline, slot, events, shared, advertise }
+    }
+
+    /// The capture thread against a graphics pipeline driven here as a client would drive it: a
+    /// redraw request, and a client that resets its pipeline (advertises its capabilities again),
+    /// each restart the picture with a key frame, the reset on a new surface. (Our client sends
+    /// neither, so the end-to-end tests cannot show them.)
+    #[test]
+    fn a_redraw_request_and_a_pipeline_reset_each_restart_the_picture_with_a_key_frame() {
+        use ironrdp_dvc::DvcProcessor as _;
+
+        let (width, height) = (320u16, 240u16);
+        let screen = crate::pattern::PatternScreen::new(width, height);
+        screen.motion().store(false, Ordering::SeqCst);
+        let Driven { pipeline, slot, mut events, shared, advertise } = driven(screen, width, height, Arc::default());
+        let stats = shared.stats.clone();
         let (tx, mut rx) = mpsc::channel(2);
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
@@ -925,5 +976,68 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         thread.join().unwrap();
         drain.join().unwrap();
+    }
+
+    /// The hellos agree on frame streams while the screen keeps changing, and the client, slower
+    /// than the pictures come, acknowledges a frame only once the next one is there: the frames
+    /// move to streams all the same (no new one goes into RDP's channel meanwhile).
+    #[test]
+    fn frames_move_to_streams_also_when_one_is_always_unacknowledged() {
+        use ironrdp_dvc::DvcProcessor as _;
+        use ironrdp_egfx::pdu::{FrameAcknowledgePdu, GfxPdu, QueueDepth};
+
+        let (width, height) = (320u16, 240u16);
+        let connections = Arc::new(crate::liveness::Connections::default());
+        let Driven { pipeline, slot, mut events, shared, .. } = driven(crate::pattern::PatternScreen::new(width, height), width, height, connections.clone());
+        let stats = shared.stats.clone();
+        let kill = Arc::new(KillSwitch::new(stats.clone()));
+        let link = Arc::new(crate::quic::LinkState::new(1));
+        connections.quic_opened(&link);
+        link.set_kill(&kill);
+
+        let (tx, mut rx) = mpsc::channel(2);
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let (stop, pipeline) = (stop.clone(), pipeline.clone());
+            std::thread::spawn(move || {
+                let links = SessionLinks { pipeline: Some((slot, pipeline)), autodetect: Default::default(), kill: Some(kill) };
+                capture_loop(&tx, &stop, &shared, DesktopSize { width, height }, &AtomicBool::new(false), links);
+            })
+        };
+        let drain = std::thread::spawn(move || while rx.blocking_recv().is_some() {});
+
+        let (frames_tx, mut on_streams) = mpsc::unbounded_channel();
+        let sent = || u32::try_from(ServerStats::get(&stats.h264_rdp_frames)).unwrap();
+        let (mut acknowledged, mut last_sent, mut agreed) = (0, Instant::now(), false);
+        let mut seen = 0;
+        let start = Instant::now();
+        let moved = loop {
+            while events.try_recv().is_ok() {}
+            if sent() > seen {
+                (seen, last_sent) = (sent(), Instant::now());
+            }
+            // The last one alone only after a long wait in which nothing followed it.
+            if acknowledged + 1 < seen || (acknowledged < seen && last_sent.elapsed() > Duration::from_secs(1)) {
+                let ack = GfxPdu::FrameAcknowledge(FrameAcknowledgePdu { queue_depth: QueueDepth::Unavailable, frame_id: acknowledged, total_frames_decoded: acknowledged + 1 });
+                pipeline.lock().unwrap().process(7, &ironrdp_pdu::ironrdp_core::encode_vec(&ack).unwrap()).unwrap();
+                acknowledged += 1;
+            }
+            if acknowledged >= 5 && !agreed {
+                agreed = true;
+                link.frames().set_own(crate::carrier::OwnFrames::new(frames_tx.clone(), stats.clone()));
+            }
+            if on_streams.try_recv().is_ok() {
+                break true;
+            }
+            if start.elapsed() > Duration::from_secs(10) {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        stop.store(true, Ordering::SeqCst);
+        thread.join().unwrap();
+        drain.join().unwrap();
+        assert!(agreed, "frames in RDP's channel first: {seen}");
+        assert!(moved, "no frame on a stream within 10 s; {seen} in RDP's channel, {acknowledged} acknowledged");
     }
 }

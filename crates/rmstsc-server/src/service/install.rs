@@ -9,7 +9,8 @@
 //!   `HKLM\SYSTEM\CurrentControlSet\Services\rmstsc-server`): automatic start, `LocalSystem`,
 //!   restart on failure, its command line this program with `service` and the options given;
 //! - with `--firewall` only: the inbound rules [`FIREWALL_TCP_RULE`] and, unless UDP is off,
-//!   [`FIREWALL_UDP_RULE`], for this program on the service's port;
+//!   [`FIREWALL_UDP_RULE`], for this program on the service's port; and with the own transport
+//!   on (`--own-transport`), [`FIREWALL_QUIC_RULE`] on the QUIC port ([`quic_port`]);
 //! - with `--allow-ctrl-alt-del` only: the machine's policy "software secure attention sequence"
 //!   (`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System`, value
 //!   `SoftwareSASGeneration`) set so that services may simulate Ctrl+Alt+Del (1, or 3 where ease
@@ -52,7 +53,7 @@
 //! certificate from the stores install added it to, the display directory if install made it, the
 //! class, then the record (kept with what is left if a step failed). Then, if
 //! [`SAS_POLICY_RECORD`] is in the data directory, it puts the policy back exactly as recorded (the
-//! value, or no value) and removes that record; with `--firewall`, the two rules by name; with
+//! value, or no value) and removes that record; with `--firewall`, the three rules by name; with
 //! `--remove-data`, the files the service makes in the data directory ([`DATA_FILES`]) and then
 //! the directory if that left it empty. The data directory is kept by default, since it holds the
 //! certificate whose fingerprint clients remember.
@@ -75,6 +76,8 @@ use super::{SERVICE_DESCRIPTION, SERVICE_DISPLAY_NAME, SERVICE_NAME};
 pub const FIREWALL_TCP_RULE: &str = "rmstsc-server-TCP-In";
 /// The inbound UDP rule `install --firewall` adds (the graphics' side channel).
 pub const FIREWALL_UDP_RULE: &str = "rmstsc-server-UDP-In";
+/// The inbound UDP rule `install --firewall` adds for QUIC when the own transport is on (plan 7).
+pub const FIREWALL_QUIC_RULE: &str = "rmstsc-server-QUIC-In";
 /// The files the service and its agents make in the data directory. The two records
 /// ([`SAS_POLICY_RECORD`], [`SESSIONS_RECORD`]) are not among them: uninstall removes each once
 /// what it names is undone, and keeps it while something is left.
@@ -392,20 +395,37 @@ pub fn service_spec(options: &InstallOptions) -> ServiceSpec {
     }
 }
 
-/// The firewall rules for `options` (TCP, and UDP unless it is off).
+/// The firewall rules for `options` (TCP, UDP unless it is off, and QUIC when the own transport
+/// is on), like each other: this program, inbound, Domain and Private networks unless the service
+/// takes clients from any address.
 pub fn firewall_rules(options: &InstallOptions) -> Vec<FirewallRule> {
-    let rule = |name: &str, protocol| FirewallRule {
+    let rule = |name: &str, protocol, port| FirewallRule {
         name: name.to_owned(),
         program: options.program.clone(),
         protocol,
-        port: options.port,
+        port,
         any_network: options.any_network,
     };
-    let mut rules = vec![rule(FIREWALL_TCP_RULE, Protocol::Tcp)];
+    let mut rules = vec![rule(FIREWALL_TCP_RULE, Protocol::Tcp, options.port)];
     if options.udp {
-        rules.push(rule(FIREWALL_UDP_RULE, Protocol::Udp));
+        rules.push(rule(FIREWALL_UDP_RULE, Protocol::Udp, options.port));
+    }
+    if let Some(port) = quic_port(options) {
+        rules.push(rule(FIREWALL_QUIC_RULE, Protocol::Udp, port));
     }
     rules
+}
+
+/// The UDP port the service takes QUIC on, as its command line says: with `--own-transport` (and
+/// not `--no-own-transport`), `--quic-port`'s value or the port plus 1000; otherwise none.
+pub fn quic_port(options: &InstallOptions) -> Option<u16> {
+    let args = &options.service_args;
+    let on = args.iter().any(|a| a == "--own-transport") && !args.iter().any(|a| a == "--no-own-transport");
+    if !on {
+        return None;
+    }
+    let given = args.windows(2).find(|w| w[0] == "--quic-port").and_then(|w| w[1].to_str()?.parse().ok());
+    crate::quic::port(options.port, given).ok()
 }
 
 /// Whether the service will serve Windows sessions (the default), as its command line says: not
@@ -993,7 +1013,7 @@ pub fn uninstall(target: &mut dyn InstallTarget, options: &UninstallOptions) -> 
         done.push(format!("restored the Ctrl+Alt+Del policy SoftwareSASGeneration: {restored}"));
     }
     if options.firewall {
-        for name in [FIREWALL_TCP_RULE, FIREWALL_UDP_RULE] {
+        for name in [FIREWALL_TCP_RULE, FIREWALL_UDP_RULE, FIREWALL_QUIC_RULE] {
             if target.remove_firewall_rule(name)? {
                 done.push(format!("removed the firewall rule {name}"));
             }

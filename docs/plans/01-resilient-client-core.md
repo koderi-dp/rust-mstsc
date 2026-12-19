@@ -1,6 +1,6 @@
 # Resilient Client Core Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** A headless Rust RDP client, built on IronRDP's client engine, that survives link drops with backoff, falls back to a credential reconnect when the server's reconnect cookie is gone, and stops for the right reasons; proven by automated fault-injection tests on x64 and ARM64 Windows.
 
@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust (edition 2024, toolchain 1.94.1 to match IronRDP), Windows-native TLS, tokio, tokio-util, IronRDP pinned by git commit, clap, serde_json, tracing, rcgen (tests), just.
 
-**Spec:** `docs/05-roadmap.md` (plan 1 and "Where IronRDP is weak"), `docs/04-spec-digest.md` (sections A.0, C.0, C.2, C.4), `docs/01-mstsc-reverse-engineering.md` (section 4).
+**Spec:** `docs/roadmap.md` (plan 1 and "Where IronRDP is weak"), `docs/research/rdp-spec-digest.md` (sections A.0, C.0, C.2, C.4), `docs/research/mstsc-reverse-engineering.md` (section 4).
 
 ## Global Constraints
 
@@ -808,7 +808,7 @@ Expected: 4 passed; both targets check clean.
 
 - [ ] **Step 5: Write `README.md`**
 
-Sections: what this is (one paragraph, linking `docs/05-roadmap.md`); build (`just check`, `just test`, `just e2e`); run (PowerShell example setting `$env:RMSTSC_PASSWORD` then `cargo run -p rmstsc -- <host> --user <name> --duration 60 --metrics metrics.json`); exit codes table; a manual check against a real Windows host: start a session, disable and re-enable the network adapter for 5 seconds, confirm the log shows `Reconnecting` then `Connected` and that `outages_ms` has one entry.
+Sections: what this is (one paragraph, linking `docs/roadmap.md`); build (`just check`, `just test`, `just e2e`); run (PowerShell example setting `$env:RMSTSC_PASSWORD` then `cargo run -p rmstsc -- <host> --user <name> --duration 60 --metrics metrics.json`); exit codes table; a manual check against a real Windows host: start a session, disable and re-enable the network adapter for 5 seconds, confirm the log shows `Reconnecting` then `Connected` and that `outages_ms` has one entry.
 
 - [ ] **Step 6: Commit**
 

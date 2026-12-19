@@ -15,6 +15,12 @@ pub enum EngineEvent {
     /// successful connection; a high value means the previous cookie attempts failed.
     ReconnectPrompt { attempt: u32, respond: oneshot::Sender<bool> },
     Reconnected,
+    /// The connection went silent (the own transport: no packet for a few seconds). It is kept:
+    /// nothing logs on and nothing counts against the reconnect limits. Input is dropped until
+    /// `Resumed`; a connection that stays silent ends as a lost transport (a `ReconnectPrompt`).
+    Paused,
+    /// Packets arrive again on the paused connection.
+    Resumed,
     /// The engine's framebuffer changed. Carries no pixels: they are in the framebuffer, so this
     /// notification can be dropped without losing anything.
     FrameReady,
