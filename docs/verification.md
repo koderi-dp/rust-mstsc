@@ -1423,6 +1423,11 @@ Python 3.13), before the scripts were removed:
 | The remote scripts of the old and the new, both run with the SSH step replaced by a recorder (deploy and its restore, motion, unblock, snapshot, the service's install and uninstall, the fingerprint, the cut's block and unblock, the log reads, Windows' session log) | 64 of 68 byte for byte the same; the other 4 differ only where an error message named a removed script. The comparison found the motion writer written with LF where the old wrote CRLF; fixed |
 | `python -m py_compile tools/lab.py`; `--help` of the tool and of each subcommand | Pass |
 
-Nothing was run against the test host. Not checked: any subcommand end to end, the summaries of
+Against the test host, read-only (after review, same day): `snapshot --name trial-lab-py-20261219`
+wrote 13 comparisons and 2 information files; `compare` of it with itself gave 13 of 13 the same,
+exit 0; `compare` with a snapshot the old `snapshot.ps1` took earlier that day read the old files
+and showed only real changes on the machine since (firewall rules, the console session).
+
+Not checked: any subcommand that changes the test host, the summaries of
 `cut`, `connect-times`, `headless`, `window` and `limited-link` against real client logs, the
 laptop's address watch (a local Windows PowerShell), and Ctrl+C during a cut.
