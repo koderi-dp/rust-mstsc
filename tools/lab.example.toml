@@ -1,0 +1,21 @@
+# Settings for tools/lab.py. Copy this file to lab.toml at the repository root (lab.toml is not
+# tracked) and put in the test host's details. The values here are placeholders.
+
+# The name ssh uses to reach the test host (a host name, or an alias from ~/.ssh/config).
+host = "testhost"
+
+# The address the clients connect to (the test host on the LAN).
+address = "192.0.2.10"
+
+# The account ssh logs on as; remote steps run as this account, so it must be an administrator.
+ssh_user = "Administrator"
+
+# The private key for ssh_user; ~ is the laptop's home folder. Windows OpenSSH reads it.
+ssh_key = "~/.ssh/testhost_ed25519"
+
+# The account the clients log on as, and whose console session the server captures.
+test_user = "test"
+
+# Optional: the file with that account's password on a line `pass:...`. Relative paths are
+# from the repository root. Default: rdp_host.txt at the repository root (not tracked).
+# password_file = "rdp_host.txt"

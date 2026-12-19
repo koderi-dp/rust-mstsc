@@ -21,6 +21,9 @@ Keep implementation checklists in GitHub and avoid parallel planning folders.
 Use one checkout and one active branch at a time. Keep build artifacts in
 its target directory. Only use a temporary short path for FTK1011, record it
 and clean it up after merge. Keep commits focused and go through a PR.
+Merge current master into the branch before opening the PR and again before
+merging it if master moved: CI tests a change once, on the PR, and master
+only rebuilds the cache.
 
 ## Engineering rules
 

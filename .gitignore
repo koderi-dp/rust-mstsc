@@ -6,3 +6,8 @@ metrics*.json
 /.claude/worktrees/
 /.claude/scheduled_tasks.lock
 /.claude/settings.local.json
+
+# The lab tool's settings and the test account's password (tools/lab.py)
+/lab.toml
+rdp_host.txt
+__pycache__/
