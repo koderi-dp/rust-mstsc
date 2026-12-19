@@ -12,7 +12,7 @@ implementation record](https://github.com/koderi-dp/rust-mstsc/pull/12).
 
 The original task references below correspond to the [Plan 7 record at
 merge](https://github.com/koderi-dp/rust-mstsc/blob/a4d27e3d02f7325193f73b20d8e42f45a9c21304/docs/plans/07-own-transport.md).
-Use the [hand checks](hand-checks/plan7.md) and verification log for current evidence.
+Use the [hand checks](hand-checks.md) and verification log for current evidence.
 
 ### Processes and threads
 
@@ -156,4 +156,4 @@ From `docs/verification.md`, with what this plan must reach. "Now" is the measur
   epochs, first sharp frames on constrained links and sound during large
   file transfers. Compare measured frame age with congestion feedback.
 - Recheck rustls provider selection and fork hooks when upgrading quinn.
-  Use the [fork inventory](ironrdp-fork.md) and run both transport suites.
+  Use the [fork inventory](ironrdp.md) and run both transport suites.

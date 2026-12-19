@@ -470,7 +470,7 @@ class ParserTests(unittest.TestCase):
 
 class GuardTests(unittest.TestCase):
     def test_no_machine_details(self):
-        for path in (TOOLS / "lab.py", TOOLS / "lab.example.toml", REPO / "docs" / "hand-checks" / "plan7.md"):
+        for path in (TOOLS / "lab.py", TOOLS / "lab.example.toml", REPO / "docs" / "hand-checks.md"):
             text = path.read_text(encoding="utf-8").lower()
             with self.subTest(path=path.name):
                 self.assertNotIn("nuck" + "10", text)

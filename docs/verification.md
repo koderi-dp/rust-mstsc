@@ -762,7 +762,7 @@ on, the ARM64 driver loaded anywhere.
 ## Plan 7, gate: `quinn` in our build (2026-12-15)
 
 The question before any product code of plan 7
-(`docs/QUIC.md`): does `quinn` work in our build, with the
+(`docs/quic.md`): does `quinn` work in our build, with the
 TLS provider we have, and do the things the design leans on. Snapdragon laptop (Windows 11
 ARM64), toolchain 1.100.1. `quinn` 0.11.12 as a test-only dependency of `rmstsc-session`, without
 default features, with `rustls-aws-lc-rs` and `runtime-tokio`. Tests in
@@ -1291,7 +1291,7 @@ themselves, `nuck10` by hand; Linux and Windows x64 (CI).
 
 ## Plan 7: the hand-check session prepared (2026-12-19)
 
-Scripts in `scripts/nuck10/` for the hand checks still open (`docs/hand-checks/plan7.md`), and a
+Scripts in `scripts/nuck10/` for the hand checks still open (`docs/hand-checks.md`), and a
 small program `rmstsc-chaos-relay` (`crates/rmstsc-chaos/src/bin/relay.rs`: the TCP and UDP chaos
 relays on loopback in front of a real server, with a rate limit, delay and queue). Nothing that
 changes `nuck10` was run.
@@ -1379,7 +1379,7 @@ attached: see "Running it on the test machine" in `reference.md`.
 ## Plan 7: the hand checks (2026-12-19)
 
 The laptop (ARM64, Wi-Fi, about 230 Mbit/s from `nuck10` by `scp`) against `nuck10`, with the
-scripts in `scripts/nuck10/` and the list in `docs/hand-checks/plan7.md`. Release builds. The
+scripts in `scripts/nuck10/` and the list in `docs/hand-checks.md`. Release builds. The
 session found four faults, fixed the same day: a screen that keeps changing went out sharp on a
 slow link, frames far too large for the link were not made coarser, the client's UDP socket had
 too small a receive buffer, and a paused client could break the handshake that was to bring it
@@ -1414,7 +1414,7 @@ Python's standard library, one subcommand per script (`python tools/lab.py --hel
 host's name, address, SSH account and key and the test account come from an untracked `lab.toml`
 (template `tools/lab.example.toml`), so the repository names no machine. Run folders moved to
 `target/lab-runs`, snapshots to `target/lab-snapshots`; what the tool creates on the test host
-keeps its old names. `docs/hand-checks/plan7.md` lists the new commands. On the laptop (ARM64,
+keeps its old names. `docs/hand-checks.md` lists the new commands. On the laptop (ARM64,
 Python 3.13), before the scripts were removed:
 
 | Check | Result |

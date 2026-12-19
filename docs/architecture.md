@@ -53,7 +53,7 @@ Crates under [crates](../crates/)
 
 ## Proposals and evidence
 
-[QUIC](QUIC.md) is available when both endpoints opt in. Treat the [GNOME design](GNOME.md) as a feasibility proposal.
+[QUIC](quic.md) is available when both endpoints opt in. Treat the [GNOME design](gnome.md) as a feasibility proposal.
 See [verification](verification.md) for what actually ran and the
 [historical design material](https://github.com/koderi-dp/rust-mstsc/tree/2d7af99a975fcdcacbb8450a36e672d5fde3816d/docs) for original plan context.
 

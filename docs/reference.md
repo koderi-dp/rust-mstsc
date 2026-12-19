@@ -97,7 +97,7 @@ Certificates in the window: when the server's certificate is not trusted by the 
 
 ## Server
 
-`rmstsc-server` (plan 5, `docs/ARCHITECTURE.md`) shares the desktop of the Windows session it runs in over RDP. Our client and mstsc connect to it, see the primary display, type and click, share the clipboard and hear the machine's sound. It is Windows only: its core names no OS types and reaches capture, input, the account check, display power, the encoder, clipboard and sound through interfaces that only `rmstsc-platform` implements, for Windows. On other systems it builds and its tests run, but it cannot share a screen.
+`rmstsc-server` (plan 5, `docs/architecture.md`) shares the desktop of the Windows session it runs in over RDP. Our client and mstsc connect to it, see the primary display, type and click, share the clipboard and hear the machine's sound. It is Windows only: its core names no OS types and reaches capture, input, the account check, display power, the encoder, clipboard and sound through interfaces that only `rmstsc-platform` implements, for Windows. On other systems it builds and its tests run, but it cannot share a screen.
 
 What it is not: it does not replace Windows' own Remote Desktop service (that is plan 6). It is an ordinary program inside a logged-on session, so:
 
@@ -167,7 +167,7 @@ Known limits (details and numbers in the plan's task notes):
 - OpenH264 is built from source, so it carries no patent licence from Cisco (that covers only Cisco's own binaries). It is the last fallback and the `--no-gpu-encode` encoder.
 - A listening server is an attack surface the client never was; it has had no review of its own. Keep it on networks that are your own (the default address filter does).
 
-Running it on the test machine (`nuck10`, which has no keyboard): log on to it with a Remote Desktop client through Windows' own Remote Desktop service, then, from a prompt inside that session (the test machine used the Administrator account), move the session to the physical console with `tscon <session id> /dest:console` (`query session` shows the id). The Remote Desktop client disconnects, and the session keeps running on the machine's display, unlocked: anyone at that display can use it. Start the server inside that session with a scheduled task set to run only when the user is logged on, started over SSH with `schtasks /run /tn <task name>`; a program started from SSH directly runs in session 0 and cannot capture the screen.
+Running it on the test host (which has no keyboard): log on to it with a Remote Desktop client through Windows' own Remote Desktop service, then, from a prompt inside that session (the test machine used the Administrator account), move the session to the physical console with `tscon <session id> /dest:console` (`query session` shows the id). The Remote Desktop client disconnects, and the session keeps running on the machine's display, unlocked: anyone at that display can use it. Start the server inside that session with a scheduled task set to run only when the user is logged on, started over SSH with `schtasks /run /tn <task name>`; a program started from SSH directly runs in session 0 and cannot capture the screen.
 
 ### The service: install, uninstall, recover (plan 6)
 
@@ -208,7 +208,7 @@ Between our client and our server the whole RDP session can run inside one QUIC 
 - The client waits 400 ms for QUIC (1.5 s for a server that answered it before), then connects by TCP and stays on TCP for that server for 5 minutes. The logon happens only after that choice.
 - A silent connection is paused after 3 s and kept for 75 s; a paused connection never logs on. A longer drop ends in an ordinary reconnect.
 - Metrics (`--metrics`): `transport` and `transports`, `round_trip_ms_min`, `round_trip_ms_last`, `bytes_in`, `bytes_out`, `lost_packets`, `pauses_ms`. In the window: the NETWORK rows of the info panel.
-- Measuring it under delay and loss: `just loss` (about 45 minutes). Hand checks against the test machine: `docs/hand-checks/plan7.md`.
+- Measuring it under delay and loss: `just loss` (about 45 minutes). Hand checks against the test machine: `docs/hand-checks.md`.
 
 ## Manual check against a real Windows host
 
