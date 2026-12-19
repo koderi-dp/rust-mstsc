@@ -23,8 +23,8 @@ printed. Targets: "Measurable targets" in `docs/plans/07-own-transport.md`.
 | 6 | Claude | `limited-link.ps1`, then `limited-link.ps1 -RateMbit 0` | Figures recorded; the picture at most a fifth over 5 Mbit/s; no reconnect |
 | 7 | Claude | `headless.ps1 -Seconds 120` | Prints "do the step now" |
 | 8 | You | Wi-Fi off, count 30 s, Wi-Fi on | Summary: no reconnect; resumed within 2 s of the laptop's address |
-| 9 | Claude | `headless.ps1 -Seconds 90` | As step 7 |
-| 10 | You | Plug in the cable, then Wi-Fi off; at the end Wi-Fi on, cable out | No reconnect; the stall under 2 s |
+| 9 | Claude | `headless.ps1 -Seconds 90` (skipped with step 10) | As step 7 |
+| 10 | You | Plug in the cable, then Wi-Fi off; at the end Wi-Fi on, cable out. **Skipped 2026-12-19:** the laptop has no network port, so the Wi-Fi to cable target stays unmeasured | No reconnect; the stall under 2 s |
 | 11 | Claude | `window.ps1` | The window shows the moving text; Transport `QUIC` |
 | 12 | You | Watch 10 s; tell Claude, who runs `motion.ps1 -Kind Scroll`; watch 10 s | Smooth, 60 per second by eye |
 | 13 | You | Copy text, an image and a file each way (laptop to window, window to laptop) | All arrive |
