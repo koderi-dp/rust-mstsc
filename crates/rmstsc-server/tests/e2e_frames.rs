@@ -306,10 +306,16 @@ async fn frames_move_from_rdps_channel_to_streams_when_the_hellos_come_late() {
         let on_streams = get(&stats.h264_stream_frames);
         assert!(on_streams == 0 || get(&stats.quic_hellos_received) == 1, "{on_streams} frames on streams before the client's hello");
         eventually("frames on streams", || get(&stats.stream_frames_shown) >= 10).await;
-        let rdp = get(&stats.h264_rdp_frames);
+        let (rdp, dropped) = (get(&stats.h264_rdp_frames), get(&stats.stream_frames_dropped));
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(get(&stats.h264_rdp_frames), rdp, "none in RDP's channel after the move");
-        assert_eq!(get(&stats.stream_frames_dropped), 0);
+        // On a slow machine Windows' decoder may give no picture for its very first frame: the
+        // client then asks for one key frame and drops what comes before it. Nothing else may be
+        // dropped, at the move or after it.
+        let asked = get(&stats.stream_key_frames_asked);
+        assert!(asked <= 1 && (dropped == 0 || asked == 1), "{dropped} frames dropped at the move, {asked} key frames asked for");
+        assert_eq!(get(&stats.stream_frames_dropped), dropped, "none dropped once the picture goes on");
+        assert!(get(&stats.h264_key_frames) >= 2 + asked, "the session and the move each start with a key frame");
         assert_eq!(canvas.lock().unwrap().stray, 0);
         println!("{rdp} frames in RDP's channel, then {} on streams", get(&stats.h264_stream_frames));
         stop(c).await;
