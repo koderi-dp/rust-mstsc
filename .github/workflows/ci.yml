@@ -18,6 +18,9 @@ on:
   # Run by hand from the Actions tab. Release binaries are built by release.yml on a version tag.
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -43,13 +46,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
-      # A pull request is checked out as its merge into master, and a push to master is a merge
-      # (or one squashed commit), so the first parent is what was there before. Anything not on
-      # the list below counts as code; when in doubt, everything runs.
+          persist-credentials: false
+          fetch-depth: 0
+      # A pull request is checked out as its merge into master, so its first parent is what was
+      # there before; a push is compared with what master was before it, all its commits.
+      # --no-renames lists both names of a moved file. Anything not on the list below counts as
+      # code; when in doubt (run by hand, a diff that fails), everything runs.
       - id: diff
+        env:
+          BEFORE: ${{ github.event.before }}
         run: |
-          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] || ! files=$(git diff --name-only HEAD^1 HEAD); then
+          base=HEAD^1
+          if [ "$GITHUB_EVENT_NAME" = push ]; then base="$BEFORE"; fi
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] || ! files=$(git diff --no-renames --name-only "$base" HEAD); then
             echo "code=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -70,6 +79,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: System packages
         run: |
@@ -113,6 +124,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Rust toolchain
         shell: bash
@@ -162,6 +175,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Rust toolchain
         shell: bash
