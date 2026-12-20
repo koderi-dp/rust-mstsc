@@ -1,7 +1,7 @@
 # Testing and acceptance
 
 Run from the root with the pinned Rust toolchain, Git and just 1.59+.
-See [prerequisites](reference.md#prerequisites) and [host pitfalls](DEVELOPMENT.md).
+See [prerequisites](reference.md#prerequisites) and [host pitfalls](development.md).
 On Windows install Git Bash, LLVM clang-cl and both MSVC targets.
 
 ```sh
@@ -34,8 +34,8 @@ commands, expected and observed behavior, skipped checks and cleanup.
 
 `just e2e` includes the client own_transport suite and server QUIC,
 fallback, pause, input and frame tests. Run `just loss` for the longer controlled QUIC comparison. Use the
-[Plan 7 lab procedure](hand-checks/plan7.md) only on an authorized test host.
-Check the [transport targets](QUIC.md#measurable-targets) against actual
+[Plan 7 lab procedure](hand-checks.md) only on an authorized test host.
+Check the [transport targets](quic.md#measurable-targets) against actual
 results and record incomplete checks separately.
 
 ## Privileged checks

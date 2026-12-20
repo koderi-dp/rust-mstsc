@@ -49,13 +49,13 @@ just e2e     # reconnect and server tests, partly through a fault-injecting prox
 
 ## Development
 
-[Open issues](https://github.com/koderi-dp/rust-mstsc/issues) · [Milestones](https://github.com/koderi-dp/rust-mstsc/milestones) · [Development guide](docs/DEVELOPMENT.md) · [Testing](docs/TESTING.md) · [Benchmarks](docs/BENCHMARKS.md)
+[Open issues](https://github.com/koderi-dp/rust-mstsc/issues) · [Milestones](https://github.com/koderi-dp/rust-mstsc/milestones) · [Development guide](docs/development.md) · [Testing](docs/testing.md) · [Benchmarks](docs/benchmarks.md)
 
 ## More
 
 - [Reference](docs/reference.md): prerequisites in detail, all options, certificates, exit codes,
   the server.
-- [Roadmap](docs/ROADMAP.md): what is planned and why.
+- [Roadmap](docs/roadmap.md): what is planned and why.
 - [Verification](docs/verification.md): what has been tested, on which machines.
 
 ## Licence

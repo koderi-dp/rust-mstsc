@@ -1,7 +1,7 @@
 # Development handoff
 
-Read [AGENTS.md](../AGENTS.md), the [roadmap](ROADMAP.md) and
-[architecture](ARCHITECTURE.md). Use the [reference](reference.md) for
+Read [AGENTS.md](../AGENTS.md), the [roadmap](roadmap.md) and
+[architecture](architecture.md). Use the [reference](reference.md) for
 prerequisites, client flags, service setup and recovery. Check live work first.
 
 ```sh
@@ -35,13 +35,13 @@ Close only with acceptance evidence. Keep issue status out of Markdown.
 
 ## Resuming work
 
-Plans 1–7 have landed. QUIC stays opt-in. See the [transport design](QUIC.md),
-[hand checks](hand-checks/plan7.md) and [GitHub milestone](https://github.com/koderi-dp/rust-mstsc/milestone/6)
+Plans 1–7 have landed. QUIC stays opt-in. See the [transport design](quic.md),
+[hand checks](hand-checks.md) and [GitHub milestone](https://github.com/koderi-dp/rust-mstsc/milestone/6)
 before changing transport defaults. Use `just sweep` with cargo-sweep for
 unused build output after checking its scope.
 
-Run [targeted checks](TESTING.md), review [fork constraints](IRONRDP.md),
-and use [benchmark procedures](BENCHMARKS.md) for performance changes.
+Run [targeted checks](testing.md), review [fork constraints](ironrdp.md),
+and use [benchmark procedures](benchmarks.md) for performance changes.
 Record reproducible evidence in [verification](verification.md).
 
 ## Build and runtime pitfalls
@@ -80,7 +80,7 @@ Record reproducible evidence in [verification](verification.md).
   either (current-thread runtime).
 - `rmstsc-server` must run in the user's interactive desktop session; from
   SSH (session 0) Direct3D 11 and the encoder work but screen capture does
-  not. On `nuck10` (no keyboard) the session is moved to the console with
+  not. On the test host (no keyboard) the session is moved to the console with
   `tscon` and the server started there by a scheduled task
   (`reference.md`).
 - Windows refuses Desktop Duplication with access denied both while the

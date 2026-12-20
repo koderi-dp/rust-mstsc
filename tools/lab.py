@@ -1461,7 +1461,7 @@ Changes on the test host:
 Undo: deploy --restore (puts both files back from before-plan7, removes the rule, starts the
 server again).
 
-Needs the test account logged on at the test host's console (see docs/hand-checks/plan7.md);
+Needs the test account logged on at the test host's console (see docs/hand-checks.md);
 the server cannot capture otherwise. Refuses while the service rmstsc-server is installed: both
 have the same process name.""",
     ),

@@ -1,7 +1,7 @@
 # rust-mstsc
 
-Start with [development](docs/DEVELOPMENT.md), [roadmap](docs/ROADMAP.md)
-and [verification](docs/TESTING.md). Read the relevant crate and existing
+Start with [development](docs/development.md), [roadmap](docs/roadmap.md)
+and [verification](docs/testing.md). Read the relevant crate and existing
 tests before changing behavior. Keep the README short.
 
 ## Work tracking
@@ -61,12 +61,12 @@ only rebuilds the cache.
   connection crates is not audited for secrets. `--log-graphics` raises only
   `ironrdp_egfx` to debug.
 
-- Use the pinned [IronRDP fork](docs/IRONRDP.md). Change and test the fork
+- Use the pinned [IronRDP fork](docs/ironrdp.md). Change and test the fork
   separately before updating the commit and lockfile here.
 - Keep system keys remote only while focused and fullscreen. Never send
   Escape system-wide from a test. Preserve strict certificate checks.
 - Add a failing regression test before fixing bugs. Never weaken a test to
-  obtain a pass. Run applicable checks from [testing](docs/TESTING.md).
+  obtain a pass. Run applicable checks from [testing](docs/testing.md).
   Report skipped hardware checks separately.
 - Keep privileged service, driver, signing and release operations separate
   from ordinary verification. Use an authorized lab with recovery prepared.

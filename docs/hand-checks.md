@@ -7,7 +7,7 @@ One session, laptop against the test host. **Operator** runs `python tools/lab.p
 (each subcommand's `--help` says what it changes on the test host and how to undo it); **You**
 do what needs a person, about 15 minutes in all. Every run writes its figures to
 `target/lab-runs/<time>-<what>/`. The password goes from `rdp_host.txt` straight into the
-client's `RMSTSC_PASSWORD`; it is never printed. Targets: "Measurable targets" in `docs/QUIC.md`.
+client's `RMSTSC_PASSWORD`; it is never printed. Targets: "Measurable targets" in `docs/quic.md`.
 
 ## Before
 
