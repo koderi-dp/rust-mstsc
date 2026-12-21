@@ -222,11 +222,52 @@ jobs:
         if: github.event_name != 'push'
 
 
+  macos-arm64:
+    # Build only, the two clients: nothing macOS-specific is written yet, so the client runs on the
+    # fallbacks of rmstsc-platform there (software decode, no clipboard, no system-key capture, no
+    # saved password). This job keeps that build from breaking. The server is not built: it is
+    # Windows only. Started by hand, it also makes a release build to download and try on a Mac.
+    name: macOS ARM64 (build the clients)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustc --version --verbose
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - run: cargo build --locked -p rmstsc -p rmstsc-gui
+
+      - name: Release build to download
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          cargo build --release --locked -p rmstsc -p rmstsc-gui
+          mkdir rmstsc-macos-arm64
+          cp target/release/rmstsc target/release/rmstsc-gui README.md LICENSE rmstsc-macos-arm64/
+          tar -czf rmstsc-macos-arm64.tar.gz rmstsc-macos-arm64
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: rmstsc-macos-arm64
+          path: rmstsc-macos-arm64.tar.gz
+          retention-days: 14
+
+
   ci:
     # Skipped jobs count as passed, so a change that builds nothing is green too.
     name: CI
     if: always()
-    needs: [changes, linux-x64, windows-x64, windows-arm64]
+    needs: [changes, linux-x64, windows-x64, windows-arm64, macos-arm64]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
