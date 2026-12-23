@@ -4,6 +4,8 @@
 
 use std::path::{Path, PathBuf};
 
+use rmstsc_render::ScaleMode;
+
 use crate::dialog::{ConnectRequest, ConnectionForm, DisplayChoice};
 
 pub struct Recent(Option<PathBuf>);
@@ -21,6 +23,14 @@ impl Recent {
         }
     }
 
+    /// The scaling was changed during the session; the rest stays as it was stored.
+    pub fn store_scale(&self, scale: ScaleMode) {
+        let Some((path, text)) = self.0.as_ref().and_then(|path| Some((path, std::fs::read_to_string(path).ok()?))) else { return };
+        if let Err(error) = write(path, &with_scale(&text, scale)) {
+            tracing::warn!(%error, "cannot remember the scaling for the next start");
+        }
+    }
+
     pub fn fill(&self, form: &mut ConnectionForm) {
         if let Some(text) = self.0.as_ref().and_then(|path| std::fs::read_to_string(path).ok()) {
             decode(&text, form);
@@ -35,6 +45,19 @@ fn write(path: &Path, text: &str) -> std::io::Result<()> {
     std::fs::write(path, text)
 }
 
+fn scale_name(scale: ScaleMode) -> &'static str {
+    match scale {
+        ScaleMode::Native => "native",
+        ScaleMode::Fit => "fit",
+        ScaleMode::Stretch => "stretch",
+    }
+}
+
+fn with_scale(text: &str, scale: ScaleMode) -> String {
+    let others = text.lines().filter(|line| !line.starts_with("scale=")).map(|line| format!("{line}\n"));
+    others.chain([format!("scale={}\n", scale_name(scale))]).collect()
+}
+
 fn encode(request: &ConnectRequest) -> String {
     let computer = if request.port == 3389 { request.host.clone() } else { format!("{}:{}", request.host, request.port) };
     let user = request.domain.as_ref().map_or_else(|| request.user.clone(), |domain| format!("{domain}\\{}", request.user));
@@ -42,7 +65,7 @@ fn encode(request: &ConnectRequest) -> String {
         DisplayChoice::FullScreen => "fullscreen".to_owned(),
         DisplayChoice::Fixed(width, height) => format!("{width}x{height}"),
     };
-    [("computer", computer), ("user", user), ("display", display)]
+    [("computer", computer), ("user", user), ("display", display), ("scale", scale_name(request.scale).to_owned())]
         .iter()
         .filter(|(_, value)| !value.contains(char::is_control))
         .map(|(key, value)| format!("{key}={value}\n"))
@@ -60,6 +83,10 @@ fn decode(text: &str, form: &mut ConnectionForm) {
                 if let Some((width, height)) = size.filter(|(w, h)| (200..=8192).contains(w) && (200..=8192).contains(h)) {
                     form.display = DisplayChoice::Fixed(width, height);
                 }
+            }
+            "scale" => {
+                let known = [ScaleMode::Native, ScaleMode::Fit, ScaleMode::Stretch].into_iter().find(|scale| scale_name(*scale) == value);
+                form.scale = known.unwrap_or(form.scale);
             }
             _ => {}
         }
@@ -89,9 +116,27 @@ mod tests {
     }
 
     #[test]
+    fn the_scaling_is_kept_also_when_changed_during_the_session() {
+        for scale in [ScaleMode::Native, ScaleMode::Fit, ScaleMode::Stretch] {
+            let mut first = form("pc.lan:3390", "me", DisplayChoice::FullScreen);
+            first.scale = scale;
+            let text = encode(&first.validate().unwrap());
+            let mut next = ConnectionForm::default();
+            decode(&text, &mut next);
+            assert_eq!(next.scale, scale);
+            for changed in [ScaleMode::Fit, ScaleMode::Native] {
+                let text = with_scale(&text, changed);
+                assert_eq!(text.matches("scale=").count(), 1);
+                decode(&text, &mut next);
+                assert_eq!((next.scale, next.computer.as_str(), next.display), (changed, "pc.lan:3390", DisplayChoice::FullScreen));
+            }
+        }
+    }
+
+    #[test]
     fn a_damaged_file_leaves_the_defaults() {
         let mut next = ConnectionForm::default();
-        decode("nonsense\ndisplay=0x0\ndisplay=ax9\nother=1\n", &mut next);
+        decode("nonsense\ndisplay=0x0\ndisplay=ax9\nscale=huge\nother=1\n", &mut next);
         assert_eq!((next.computer.as_str(), next.display), ("", ConnectionForm::default().display));
     }
 }

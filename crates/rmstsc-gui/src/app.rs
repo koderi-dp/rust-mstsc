@@ -577,6 +577,9 @@ impl App {
     fn toggle_smart_sizing(&mut self) {
         self.scale = if self.scale == ScaleMode::Native { ScaleMode::Fit } else { ScaleMode::Native };
         tracing::info!(scale = ?self.scale, "scale mode");
+        if self.session.is_some() && self.settings.env_password.is_none() {
+            self.recent.store_scale(self.scale);
+        }
         self.apply_size_cap();
         self.request_redraw();
     }
