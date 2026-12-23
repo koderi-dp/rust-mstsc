@@ -1464,6 +1464,7 @@ struct QuicClient {
     rx: tokio::sync::mpsc::Receiver<SessionEvent>,
     close: tokio_util::sync::CancellationToken,
     own: rmstsc_session::OwnTransportState,
+    display_reset: rmstsc_session::DisplayReset,
 }
 
 /// Our client to `tcp` (RDP's port), with QUIC on `quic`'s port of the same address, pinning
@@ -1505,8 +1506,10 @@ fn quic_client(
     let (tx, rx) = tokio::sync::mpsc::channel(1024);
     let close = tokio_util::sync::CancellationToken::new();
     let controller = rmstsc_resilience::ReconnectController::new(rmstsc_resilience::Backoff::default(), rmstsc_resilience::Limits::default());
-    tokio::spawn(rmstsc_session::Supervisor::new(engine, controller).run(tx, close.clone()));
-    QuicClient { rx, close, own }
+    let supervisor = rmstsc_session::Supervisor::new(engine, controller);
+    let display_reset = supervisor.display_reset();
+    tokio::spawn(supervisor.run(tx, close.clone()));
+    QuicClient { rx, close, own, display_reset }
 }
 
 /// The UDP relay to `quic`, following the client to a new socket as a NAT does (a paused client
@@ -1706,6 +1709,168 @@ async fn a_second_logon_of_the_same_account_over_quic_replaces_the_first() {
         bob.close.cancel();
         second.close.cancel();
         drop(termservice);
+    })
+    .await;
+}
+
+/// alice's client inside QUIC at `server`, showing its picture, and her connection on the server.
+async fn alice_inside_quic(server: &crate::service::tests::ServiceServer) -> (QuicClient, Arc<crate::quic::LinkState>) {
+    let mut c = quic_client(server.addr, server.quic.unwrap(), "alice", "right", server.sha256, rmstsc_session::PauseTiming::default(), None);
+    wait_for_event(&mut c.rx, |e| matches!(e, SessionEvent::Connected)).await;
+    wait_for_event(&mut c.rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+    assert_eq!(c.own.current(), Some(rmstsc_session::ChosenTransport::Quic));
+    let link = server.connections.quic_link(server.connections.latest_quic_tag()).unwrap();
+    (c, link)
+}
+
+/// alice logs on inside QUIC a second time while her first client is connected, with the first
+/// connection's writes held from before the second logon if `hold`, so RDP's reason cannot go out
+/// and IronRDP drops the connection when its 750 ms are over. The first client is told it was
+/// replaced and does not come back; the second gets its picture.
+async fn a_second_logon_replaces_the_first(server: &crate::service::tests::ServiceServer, hold: bool) {
+    let (mut first, link) = alice_inside_quic(server).await;
+    if hold {
+        link.fault.hold_writes();
+    }
+    let (mut second, _) = alice_inside_quic(server).await;
+    let end = connection_end(&mut first.rx).await;
+    assert!(matches!(end, SessionEvent::Stopped(StopReason::ServerClosed(ServerEndReason::Replaced))), "the replaced client is told and does not come back: {end:?}");
+    assert_eq!(link.fault.closed_with().map(crate::quic::CloseCode::code), Some(7), "closed as replaced");
+    wait_for_event(&mut second.rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(first.own.counts().handshakes_started, 1, "the replaced client did not try again");
+    assert_eq!(ServerStats::get(&server.stats.sessions_started), 2);
+    assert!(ended_so_far(&mut second.rx).is_none(), "the second client keeps its session");
+    first.close.cancel();
+    second.close.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_replaced_over_quic_is_told_so_when_its_rdp_reason_cannot_go_out() {
+    limit(async {
+        let fixture = Fixture::new("quic-takeover-held", CREDENTIALS_BOUND);
+        let server = fixture.quic_server("quic-takeover-held", vec![creds("alice")], crate::QuicLimits::default());
+        let termservice = PlayedTermService::start(fixture.stand_in(), Script { temporary: None, session: 2 });
+        a_second_logon_replaces_the_first(&server, true).await;
+        drop(termservice);
+    })
+    .await;
+}
+
+/// A server without Windows sessions (plan 5's way, the test pattern), alice's account the one
+/// `allowed` names. `fixture`'s service only runs the server here; it serves no session.
+fn plain_quic_server(fixture: &Fixture, name: &str, allowed: Arc<dyn crate::AllowedAccount>) -> crate::service::tests::ServiceServer {
+    crate::service::tests::spawn_server_configured(
+        &fixture.service,
+        name,
+        Authentication::SessionAccountForTests { accounts: vec![creds("alice")], sids: vec![("alice".into(), sid(1))], allowed },
+        |options| options.own_transport = true,
+        |config| {
+            config.display = crate::DisplaySource::TestPattern { width: WIDTH, height: HEIGHT };
+            config.attention = None;
+        },
+    )
+}
+
+/// Lets alice in, and can hold the writes of the connection whose logon it has just let in, at
+/// that moment: her credentials are accepted, and the server's word of it cannot go out.
+#[derive(Default)]
+struct AllowAlice {
+    hold_next: Mutex<Option<Arc<crate::liveness::Connections>>>,
+    held: Mutex<Option<Arc<crate::quic::LinkState>>>,
+}
+
+impl crate::AllowedAccount for AllowAlice {
+    fn allowed(&self) -> Option<Sid> {
+        Some(sid(1))
+    }
+
+    fn accepted(&self, _account: &Sid) {
+        if let Some(connections) = self.hold_next.lock().unwrap().take() {
+            let link = connections.quic_link(connections.latest_quic_tag()).unwrap();
+            link.fault.hold_writes();
+            *self.held.lock().unwrap() = Some(link);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_windows_sessions_a_replaced_client_is_told_so_too() {
+    limit(async {
+        for hold in [true, false] {
+            let name = format!("quic-plain-takeover-{hold}");
+            let fixture = Fixture::new(&name, CREDENTIALS_BOUND);
+            let server = plain_quic_server(&fixture, &name, Arc::new(AllowAlice::default()));
+            a_second_logon_replaces_the_first(&server, hold).await;
+        }
+    })
+    .await;
+}
+
+/// A second logon whose credentials are accepted but which never completes replaces nobody, and
+/// leaves nothing behind: when the first connection is lost later, its client reconnects.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_logon_accepted_but_not_completed_does_not_make_a_later_loss_final() {
+    limit(async {
+        let allowed = Arc::new(AllowAlice::default());
+        let fixture = Fixture::new("quic-unfinished-candidate", CREDENTIALS_BOUND);
+        let server = plain_quic_server(&fixture, "quic-unfinished-candidate", allowed.clone());
+        let (mut first, link) = alice_inside_quic(&server).await;
+
+        *allowed.hold_next.lock().unwrap() = Some(server.connections.clone());
+        let second = quic_client(server.addr, server.quic.unwrap(), "alice", "right", server.sha256, rmstsc_session::PauseTiming::default(), None);
+        let accepted = allowed.clone();
+        blocking(move || wait_until("the second logon's credentials are accepted", Duration::from_secs(20), || accepted.held.lock().unwrap().is_some())).await;
+        let candidate = allowed.held.lock().unwrap().clone().unwrap();
+        assert_ne!(candidate.tag(), link.tag());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(ServerStats::get(&server.stats.sessions_started), 1, "the first session goes on");
+        second.close.cancel();
+        candidate.fault.lose();
+        let stats = server.stats.clone();
+        blocking(move || wait_until("the second logon failed", Duration::from_secs(20), || ServerStats::get(&stats.logons_failed) == 1)).await;
+        assert_eq!(link.fault.closed_with(), None, "the first connection was not touched");
+        assert!(ended_so_far(&mut first.rx).is_none(), "the first client keeps its session");
+
+        // The server loses the first connection's stream; the QUIC connection still carries its
+        // close code to the client.
+        link.fault.lose();
+        let end = connection_end(&mut first.rx).await;
+        assert!(matches!(end, SessionEvent::Reconnecting { .. }), "an ordinary loss is reconnected: {end:?}");
+        assert_eq!(link.fault.closed_with().map(crate::quic::CloseCode::code), Some(0));
+        wait_for_event(&mut first.rx, |e| matches!(e, SessionEvent::Connected)).await;
+        wait_for_event(&mut first.rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+        first.close.cancel();
+    })
+    .await;
+}
+
+/// A client whose link went without the server noticing comes back and replaces its own old
+/// connection: the server closes that one as replaced, and the client's new connection goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_replaces_its_own_dead_connection_goes_on() {
+    limit(async {
+        let fixture = Fixture::new("quic-own-takeover", CREDENTIALS_BOUND);
+        let server = plain_quic_server(&fixture, "quic-own-takeover", Arc::new(AllowAlice::default()));
+        let (mut c, link) = alice_inside_quic(&server).await;
+        link.fault.hold_all();
+        // The client's engine breaks its connection and resumes with the cookie, as after a drop. A
+        // request while the supervisor is not listening is not remembered.
+        loop {
+            c.display_reset.request();
+            if tokio::time::timeout(Duration::from_millis(500), wait_for_event(&mut c.rx, |e| matches!(e, SessionEvent::Reconnecting { .. }))).await.is_ok() {
+                break;
+            }
+        }
+        let back = wait_for_event_returning(&mut c.rx, |e| matches!(e, SessionEvent::Connected | SessionEvent::Stopped(_))).await;
+        assert!(matches!(back, SessionEvent::Connected), "the client is back: {back:?}");
+        wait_for_event(&mut c.rx, |e| matches!(e, SessionEvent::FrameReady)).await;
+        assert_eq!(link.fault.closed_with().map(crate::quic::CloseCode::code), Some(7), "the old connection was replaced");
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(ended_so_far(&mut c.rx).is_none(), "the old connection's close does not end the new one");
+        assert_eq!(ServerStats::get(&server.stats.sessions_started), 2);
+        assert_eq!(c.own.current(), Some(rmstsc_session::ChosenTransport::Quic));
+        c.close.cancel();
     })
     .await;
 }
