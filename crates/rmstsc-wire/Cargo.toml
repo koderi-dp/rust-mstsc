@@ -1,6 +1,6 @@
 [package]
 name = "rmstsc-wire"
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 license.workspace = true
 description = "The protocol beside RDP inside the own transport's QUIC connection (plan 7): messages, limits, the version."
