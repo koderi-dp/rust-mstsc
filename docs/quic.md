@@ -96,7 +96,9 @@ types, encoding, size limits, the version. No I/O, std only plus `bytes`.
   for at most 1 s, until the client has acknowledged all of it, then closes the QUIC
   connection with a code that names the reason. The client classifies the end from RDP's own
   last messages as today and, where they did not arrive, from that code; so a logoff is shown
-  as a logoff and not retried.
+  as a logoff and not retried. A session another client's logon replaced closes with a code
+  of its own (7), whether or not RDP's reason went out, so the replaced client does not come
+  back and take the session again. The codes are listed in `rmstsc_server::quic::CloseCode`.
 - **A frame carrier** behind one interface in `gfx.rs`: `ready()`, `send(frame)`,
   acknowledgements in, "start over" out. Today's path through IronRDP is one implementation,
   the stream-per-frame path the second. The capture loop asks the carrier instead of IronRDP's

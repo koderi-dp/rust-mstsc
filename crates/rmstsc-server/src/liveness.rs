@@ -94,6 +94,8 @@ struct KillState {
     ended: Option<Ended>,
     /// The reason the client was told its session ends (see `SessionEnder::end_current_with`).
     told: Option<crate::EndReason>,
+    /// Another client's logon took the session over (see [`Connections::replaced_by_a_logon`]).
+    replaced: bool,
     /// The OS ended the connection with a timeout (counted once).
     timed_out: bool,
     /// A connection inside QUIC: its own rules notice a silent client.
@@ -185,6 +187,17 @@ impl KillSwitch {
     /// The reason the client was told, if any.
     pub fn told_reason(&self) -> Option<crate::EndReason> {
         self.state.lock().ok().and_then(|s| s.told)
+    }
+
+    /// Another client's logon took its session over.
+    pub fn mark_replaced(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.replaced = true;
+        }
+    }
+
+    pub fn replaced(&self) -> bool {
+        self.state.lock().is_ok_and(|s| s.replaced)
     }
 
     /// The error to fail with when killed; otherwise remembers who to wake.
@@ -411,12 +424,44 @@ impl Connections {
         self.state.lock().ok().and_then(|s| s.current.upgrade())
     }
 
+    /// A logon completed its authentication, result sent
+    /// (`ironrdp_server::ConnectionHandler::on_authenticated`). If a session is running, that logon
+    /// has just replaced it, so its connection is marked for its close code.
+    ///
+    /// The mark is never early or stale. The connection of a running session authenticated before
+    /// its session started, so this logon is another connection's; and once such a candidate is
+    /// authenticated, nothing can fail any more: IronRDP's accept loop gets it in the same poll
+    /// (no await, no error path in between), evicts the running session and never goes back to
+    /// it. A candidate that fails after its credentials were accepted (its result cannot be sent,
+    /// its time runs out) is reported as failed or not at all. If the session ended by itself
+    /// meanwhile, its close code is decided already and the mark has no effect.
+    ///
+    /// A connection replaced before its own session started is not marked: nothing here tells its
+    /// own logon from the other one's. Its client sees a lost connection, as before.
+    pub fn replaced_by_a_logon(&self) {
+        if let Some(kill) = self.current() {
+            kill.mark_replaced();
+        }
+    }
+
     /// A QUIC connection whose session stream is about to be handed to the server.
     pub fn quic_opened(&self, link: &Arc<crate::quic::LinkState>) {
         if let Ok(mut state) = self.state.lock() {
             state.links.retain(|l| l.strong_count() > 0);
             state.links.push(Arc::downgrade(link));
         }
+    }
+
+    /// The state of the QUIC connection tagged `tag`, while it is open.
+    #[cfg(test)]
+    pub fn quic_link(&self, tag: u64) -> Option<Arc<crate::quic::LinkState>> {
+        self.state.lock().ok()?.links.iter().filter_map(Weak::upgrade).find(|l| l.tag() == tag)
+    }
+
+    /// The tag of the QUIC connection opened last, 0 without one.
+    #[cfg(test)]
+    pub fn latest_quic_tag(&self) -> u64 {
+        self.state.lock().ok().and_then(|s| s.links.iter().filter_map(Weak::upgrade).map(|l| l.tag()).max()).unwrap_or(0)
     }
 
     /// What to do when a client stalls (let go of what it holds).

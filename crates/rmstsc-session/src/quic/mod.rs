@@ -13,7 +13,8 @@
 //! acknowledgements never wait for IronRDP's busy thread.
 //!
 //! When a connection ends without RDP's own last messages, the server's close code says why
-//! ([`OwnTransportClose`]); a logoff is then shown as a logoff and not retried.
+//! ([`OwnTransportClose`]); a logoff is then shown as a logoff and not retried, and
+//! a client another one replaced does not come back to take the session again.
 //!
 //! A connection that goes silent is paused, not reconnected ([`pause`]): the engine hears of it
 //! through [`OwnTransport::pauses`]. A route change gives the endpoint a new socket, so the
@@ -107,6 +108,7 @@ pub enum OwnTransportClose {
     WindowsGone,
     EndedByServer,
     ClientStalled,
+    Replaced,
     Refused,
     NoSessionStream,
     LogonTimedOut,
@@ -126,6 +128,7 @@ impl OwnTransportClose {
             4 => Self::WindowsGone,
             5 => Self::EndedByServer,
             6 => Self::ClientStalled,
+            7 => Self::Replaced,
             16 => Self::Refused,
             17 => Self::NoSessionStream,
             18 => Self::LogonTimedOut,
@@ -137,7 +140,7 @@ impl OwnTransportClose {
     }
 
     /// How the session ended, where this code decides it: the endings a TCP connection learns from
-    /// the server's Set Error Info (a logoff, a refused logon, a disconnect by Windows) are final;
+    /// the server's Set Error Info (a logoff, a refused logon, a disconnect by Windows, another client's logon) are final;
     /// the others leave the engine's own classification (a lost transport, reconnected).
     pub fn session_end(self) -> Option<SessionEnd> {
         match self {
@@ -145,6 +148,7 @@ impl OwnTransportClose {
             Self::LogonRefused => Some(SessionEnd::ServerClosed(ServerEndReason::LogonRefused)),
             // The server tells a TCP client both as an RPC-initiated disconnect.
             Self::DisconnectedByWindows | Self::WindowsGone => Some(SessionEnd::ServerClosed(ServerEndReason::Disconnected)),
+            Self::Replaced => Some(SessionEnd::ServerClosed(ServerEndReason::Replaced)),
             Self::SessionEnded
             | Self::EndedByServer
             | Self::ClientStalled
@@ -853,7 +857,9 @@ mod tests {
         assert_eq!(end(2), Some(SessionEnd::ServerClosed(ServerEndReason::LogonRefused)));
         assert_eq!(end(3), Some(SessionEnd::ServerClosed(ServerEndReason::Disconnected)));
         assert_eq!(end(4), Some(SessionEnd::ServerClosed(ServerEndReason::Disconnected)));
-        for code in [0, 5, 6, 16, 17, 18, 19, 20, 32, 7, 1000] {
+        assert_eq!(end(7), Some(SessionEnd::ServerClosed(ServerEndReason::Replaced)));
+        // A code this client does not know decides nothing.
+        for code in [0, 5, 6, 16, 17, 18, 19, 20, 32, 8, 1000] {
             assert_eq!(end(code), None, "code {code}");
         }
     }

@@ -31,6 +31,8 @@
 //! When the RDP session ends, however it ends, the server finishes the session stream, waits at
 //! most [`FINISH_WAIT`] for the client to acknowledge all of it, and closes the connection with a
 //! [`CloseCode`] naming why. A QUIC connection that closes ends the RDP session (its stream fails).
+//! A session another client's logon replaced ends with [`CloseCode::Replaced`], also when IronRDP
+//! dropped it before RDP's own reason could go out (it waits 750 ms for that).
 //!
 //! Nothing here names an OS type.
 
@@ -102,6 +104,10 @@ pub enum CloseCode {
     EndedByServer,
     /// The client stopped acknowledging graphics frames or reading.
     ClientStalled,
+    /// Another client logged on and took the session over (see
+    /// [`crate::liveness::Connections::replaced_by_a_logon`]). A client from before this code
+    /// does not know it and reconnects, as it did when it got [`CloseCode::SessionEnded`] here.
+    Replaced,
     /// Refused before the logon: too many connections waiting (the limits, or the logon
     /// throttle's queue).
     Refused,
@@ -119,7 +125,7 @@ pub enum CloseCode {
 }
 
 impl CloseCode {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 14] = [
         Self::SessionEnded,
         Self::LoggedOff,
         Self::LogonRefused,
@@ -127,6 +133,7 @@ impl CloseCode {
         Self::WindowsGone,
         Self::EndedByServer,
         Self::ClientStalled,
+        Self::Replaced,
         Self::Refused,
         Self::NoSessionStream,
         Self::LogonTimedOut,
@@ -145,6 +152,7 @@ impl CloseCode {
             Self::WindowsGone => 4,
             Self::EndedByServer => 5,
             Self::ClientStalled => 6,
+            Self::Replaced => 7,
             Self::Refused => 16,
             Self::NoSessionStream => 17,
             Self::LogonTimedOut => 18,
@@ -169,6 +177,7 @@ impl CloseCode {
             Self::WindowsGone => "Remote Desktop service gone",
             Self::EndedByServer => "ended by the server",
             Self::ClientStalled => "client stalled",
+            Self::Replaced => "replaced by another logon",
             Self::Refused => "refused",
             Self::NoSessionStream => "no session stream in time",
             Self::LogonTimedOut => "logon not finished in time",
@@ -199,6 +208,17 @@ impl CloseCode {
             Ended::ByService => Self::EndedByServer,
         }
     }
+
+    /// The code for the end of a session: what was `decided` before it ended, else what its
+    /// connection's kill switch knows, in this order: the reason its client was told, why the
+    /// server cut it, that another logon replaced it. Otherwise the session simply ended.
+    fn of_end(decided: Option<Self>, kill: Option<&KillSwitch>) -> Self {
+        let known = |kill: &KillSwitch| {
+            let told = kill.told_reason().map(Self::told);
+            told.or_else(|| kill.ended().map(Self::ended)).or_else(|| kill.replaced().then_some(Self::Replaced))
+        };
+        decided.or_else(|| kill.and_then(known)).unwrap_or(Self::SessionEnded)
+    }
 }
 
 /// Where a QUIC connection is on its way to a session.
@@ -223,11 +243,21 @@ pub(crate) struct LinkState {
     kill: Mutex<std::sync::Weak<KillSwitch>>,
     /// Its frames' epoch and numbers, and its frames on streams once agreed.
     frames: Arc<crate::carrier::FrameLink>,
+    #[cfg(test)]
+    pub fault: test_fault::Fault,
 }
 
 impl LinkState {
     pub fn new(tag: u64) -> Self {
-        Self { tag, phase: watch::Sender::new(Phase::Waiting), code: Mutex::new(None), kill: Mutex::default(), frames: Arc::default() }
+        Self {
+            tag,
+            phase: watch::Sender::new(Phase::Waiting),
+            code: Mutex::new(None),
+            kill: Mutex::default(),
+            frames: Arc::default(),
+            #[cfg(test)]
+            fault: test_fault::Fault::default(),
+        }
     }
 
     /// What its frame carriers share.
@@ -318,17 +348,9 @@ impl QuicStream {
         self.link.close_with(CloseCode::Refused);
     }
 
-    /// Why the connection is closed: decided before the session ended, or told to the client, or
-    /// why the server cut it; otherwise the session simply ended.
+    /// Why the connection is closed.
     fn close_code(&self) -> CloseCode {
-        if let Some(code) = self.link.code() {
-            return code;
-        }
-        let kill = self.kill.as_ref();
-        kill.and_then(|k| k.told_reason())
-            .map(CloseCode::told)
-            .or_else(|| kill.and_then(|k| k.ended()).map(CloseCode::ended))
-            .unwrap_or(CloseCode::SessionEnded)
+        CloseCode::of_end(self.link.code(), self.kill.as_deref())
     }
 
     /// An error of the stream, with the kind the server's hooks understand: a connection the
@@ -352,6 +374,10 @@ impl QuicStream {
 impl AsyncRead for QuicStream {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        #[cfg(test)]
+        if let Some(faulty) = this.link.fault.read(cx) {
+            return faulty;
+        }
         let Some(recv) = this.recv.as_mut() else { return Poll::Ready(Err(Self::gone())) };
         match AsyncRead::poll_read(Pin::new(recv), cx, buf) {
             Poll::Ready(Err(error)) => Poll::Ready(Err(this.map_error(error))),
@@ -363,6 +389,10 @@ impl AsyncRead for QuicStream {
 impl AsyncWrite for QuicStream {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
+        #[cfg(test)]
+        if let Some(faulty) = this.link.fault.write(cx) {
+            return faulty;
+        }
         let Some(send) = this.send.as_mut() else { return Poll::Ready(Err(Self::gone())) };
         match AsyncWrite::poll_write(Pin::new(send), cx, buf) {
             Poll::Ready(Err(error)) => Poll::Ready(Err(this.map_error(error))),
@@ -395,6 +425,8 @@ impl QuicStream {
     fn end(&mut self) {
         let Some(mut send) = self.send.take() else { return };
         let code = self.close_code();
+        #[cfg(test)]
+        self.link.fault.closing_with(code);
         let connection = self.connection.clone();
         debug!(tag = self.link.tag, code = code.code(), "the session is over; ending its QUIC connection");
         // On the endpoint's runtime: the RDP server's thread does not wait for the client. If that
@@ -773,6 +805,92 @@ async fn after_logon(connection: &quinn::Connection, peer: SocketAddr, link: &Li
     }
 }
 
+/// What a test does to one connection's session stream, below TLS, and what it was closed with.
+/// The QUIC connection itself stays as it is.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+pub(crate) mod test_fault {
+    use std::io;
+    use std::sync::Mutex;
+    use std::task::{Context, Poll, Waker};
+
+    use super::CloseCode;
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    enum Mode {
+        #[default]
+        None,
+        /// Writes wait for ever.
+        WritesHeld,
+        /// Reads and writes wait for ever: the server does not notice that its client went.
+        AllHeld,
+        /// Reads and writes fail as on a lost link.
+        Lost,
+    }
+
+    #[derive(Default)]
+    struct State {
+        mode: Mode,
+        read: Option<Waker>,
+        write: Option<Waker>,
+        closed_with: Option<CloseCode>,
+    }
+
+    #[derive(Default)]
+    pub(crate) struct Fault(Mutex<State>);
+
+    impl Fault {
+        fn set(&self, mode: Mode) {
+            let mut state = self.0.lock().unwrap();
+            state.mode = mode;
+            let wakers = [state.read.take(), state.write.take()];
+            drop(state);
+            wakers.into_iter().flatten().for_each(Waker::wake);
+        }
+
+        pub fn hold_writes(&self) {
+            self.set(Mode::WritesHeld);
+        }
+
+        pub fn hold_all(&self) {
+            self.set(Mode::AllHeld);
+        }
+
+        pub fn lose(&self) {
+            self.set(Mode::Lost);
+        }
+
+        /// The code the server ended the connection with, once it did.
+        pub fn closed_with(&self) -> Option<CloseCode> {
+            self.0.lock().unwrap().closed_with
+        }
+
+        pub(super) fn closing_with(&self, code: CloseCode) {
+            self.0.lock().unwrap().closed_with = Some(code);
+        }
+
+        pub(super) fn read(&self, cx: &Context<'_>) -> Option<Poll<io::Result<()>>> {
+            let mut state = self.0.lock().unwrap();
+            state.read = Some(cx.waker().clone());
+            match state.mode {
+                Mode::None | Mode::WritesHeld => None,
+                Mode::AllHeld => Some(Poll::Pending),
+                Mode::Lost => Some(Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()))),
+            }
+        }
+
+        pub(super) fn write(&self, cx: &Context<'_>) -> Option<Poll<io::Result<usize>>> {
+            let mut state = self.0.lock().unwrap();
+            state.write = Some(cx.waker().clone());
+            match state.mode {
+                Mode::None => None,
+                Mode::WritesHeld | Mode::AllHeld => Some(Poll::Pending),
+                Mode::Lost => Some(Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()))),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -788,6 +906,24 @@ mod tests {
         }
         assert_eq!(CloseCode::from_code(999), None);
         assert_eq!(CloseCode::SessionEnded.code(), 0, "an orderly end is QUIC's usual 0");
+    }
+
+    #[test]
+    fn a_reason_decided_otherwise_goes_before_the_replacement() {
+        let kill = || {
+            let kill = KillSwitch::new(Arc::default());
+            kill.mark_replaced();
+            kill
+        };
+        assert_eq!(CloseCode::of_end(None, None), CloseCode::SessionEnded);
+        assert_eq!(CloseCode::of_end(None, Some(&KillSwitch::new(Arc::default()))), CloseCode::SessionEnded);
+        assert_eq!(CloseCode::of_end(None, Some(&kill())), CloseCode::Replaced);
+        assert_eq!(CloseCode::of_end(Some(CloseCode::Refused), Some(&kill())), CloseCode::Refused);
+        let cut = kill();
+        cut.kill(Ended::ByService);
+        assert_eq!(CloseCode::of_end(None, Some(&cut)), CloseCode::EndedByServer);
+        cut.told(crate::EndReason::LoggedOff);
+        assert_eq!(CloseCode::of_end(None, Some(&cut)), CloseCode::LoggedOff);
     }
 
     #[test]

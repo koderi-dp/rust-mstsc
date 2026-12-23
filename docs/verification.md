@@ -1455,3 +1455,40 @@ On the laptop (Windows ARM64):
 
 Not checked: Linux, where the failure was seen; the change rests on the order now being fixed
 by the test rather than on this machine's timing.
+
+## A client replaced over QUIC is always told so (2026-12-23)
+
+`a_second_logon_of_the_same_account_over_quic_replaces_the_first` failed in CI: the replaced
+client reconnected instead of stopping. When a second logon takes the session over, IronRDP gives
+the first connection 750 ms to send RDP's reason and then drops it. If the reason could not go
+out, the QUIC connection closed with code 0 (session ended), which decides nothing for the client,
+so two devices could take the session from each other in turn.
+
+The server now closes a connection another logon replaced with code 7 (replaced), whether or not
+RDP's reason went out, and the client stops on it. The server learns it from IronRDP's report that
+a logon completed its authentication while another connection's session runs; nothing can fail
+between that report and the eviction. A client from before this change does not know code 7 and
+behaves as it did.
+
+On the laptop (Windows ARM64), on the commit that adds this section:
+
+| Check | Result |
+|---|---|
+| Seen to fail before the fix: the first connection's writes held from before the second logon, in Windows sessions and without them | `Reconnecting { attempt: 1, delay: 0ns }` instead of replaced |
+| Seen to fail before the fix: a client that replaces its own dead connection; the client's reading of code 7 | The old connection closed with 0, not 7; `None` instead of replaced |
+| A logon accepted but not completed, then an ordinary loss of the first connection | Reconnects, before the fix too; with the mark set also for failed logons (one run, to see the test fail) it stopped as replaced |
+| The held-writes test in Windows sessions and the unfinished-logon test, 10 times | 10 of 10 pass |
+| `cargo test -p rmstsc-server --lib` | 257 pass, 6 ignored |
+| `cargo test -p rmstsc-session --lib` | 135 pass |
+| `cargo test -p rmstsc-server --test e2e_own_transport --test e2e_quic -- --test-threads=1` | 11 and 12 pass |
+| `cargo clippy -p rmstsc-server -p rmstsc-session --all-targets -- -D warnings` | Clean |
+
+Known limits and what was not checked:
+
+- Plain TCP has no close code. The same gap may exist there, and closing it would need a change in
+  the fork.
+- The CI log did not show that the 750 ms ran out; the mechanism was shown by holding the first
+  connection's writes, which gives the same failure every time.
+- A connection replaced after its logon but before its own session started still closes with 0: the
+  server cannot tell its logon from the other one's there.
+- Linux, two real devices, and an older client against this server were not run.
