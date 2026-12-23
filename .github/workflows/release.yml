@@ -43,6 +43,10 @@ jobs:
           - name: Windows ARM64
             runner: windows-11-arm
             asset: rmstsc-windows-arm64
+          # Runs on rmstsc-platform's fallbacks: nothing macOS-specific is written yet.
+          - name: macOS ARM64
+            runner: macos-15
+            asset: rmstsc-macos-arm64
     steps:
       - uses: actions/checkout@v4
 
@@ -77,8 +81,8 @@ jobs:
 
       - run: cargo build --release --locked -p rmstsc -p rmstsc-gui
 
-      - name: Package and upload (Linux)
-        if: runner.os == 'Linux'
+      - name: Package and upload (Linux, macOS)
+        if: runner.os != 'Windows'
         run: |
           mkdir "${{ matrix.asset }}"
           cp target/release/rmstsc target/release/rmstsc-gui README.md LICENSE "${{ matrix.asset }}/"

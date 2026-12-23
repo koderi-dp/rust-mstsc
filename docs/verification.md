@@ -1431,3 +1431,27 @@ and showed only real changes on the machine since (firewall rules, the console s
 Not checked: any subcommand that changes the test host, the summaries of
 `cut`, `connect-times`, `headless`, `window` and `limited-link` against real client logs, the
 laptop's address watch (a local Windows PowerShell), and Ctrl+C during a cut.
+
+## A broken agent link's test no longer depends on timing (2026-12-21)
+
+`a_broken_link_is_reported_as_lost_and_a_new_agent_gets_a_key_frame` failed three times in CI
+on Linux with `Restarted` where it expected `Unavailable(Lost)`. Both are right: a break the
+link's reader sees before the next frame is asked for makes the service link to a new agent at
+once (`Restarted`); a break while a frame request is waiting ends that request (`Lost`). The test
+left the order to timing. Its first part now holds the first agent's frame request (a test screen
+whose capture waits the whole time it is given after its first picture) and cuts the link from a
+helper thread once the request has been written, so the break always comes while the request
+waits; the promptness bound is measured from the cut. The other order has its own test,
+`a_link_seen_broken_before_the_next_frame_is_asked_for_restarts_on_a_new_agent`. Test code only.
+
+On the laptop (Windows ARM64):
+
+| Check | Result |
+|---|---|
+| The old test with a wait for the service to see the link broken before `next_event` | Fails at the `Lost` assertion with `Restarted { .. size_changed: false }`, as in CI |
+| `cargo test -p rmstsc-server --lib -- link::tests::a_broken_link link::tests::a_link_seen_broken`, 40 times | 40 of 40 pass |
+| `cargo test -p rmstsc-server --lib link::tests` | 21 pass, 1 ignored |
+| `cargo clippy -p rmstsc-server --tests -- -D warnings` | Clean |
+
+Not checked: Linux, where the failure was seen; the change rests on the order now being fixed
+by the test rather than on this machine's timing.

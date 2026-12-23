@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -364,6 +364,59 @@ impl ScreenSource for SlowSource {
     }
 }
 
+/// The pattern whose capture gives its first picture and then nothing: each later wait for a
+/// frame takes the whole time it is given (the picture stays still), so a frame request stays
+/// waiting on the agent.
+struct HoldingScreen(PatternScreen);
+
+struct HoldingSource {
+    inner: Box<dyn ScreenSource>,
+}
+
+impl ScreenAccess for HoldingScreen {
+    fn primary_output(&self) -> Result<OutputInfo, CaptureError> {
+        self.0.primary_output()
+    }
+
+    fn open(&self) -> Result<Box<dyn ScreenSource>, CaptureError> {
+        Ok(Box::new(HoldingSource { inner: self.0.open()? }))
+    }
+
+    fn display_state(&self) -> Option<DisplayState> {
+        self.0.display_state()
+    }
+
+    fn wake_display(&self) -> io::Result<()> {
+        self.0.wake_display()
+    }
+
+    fn keep_display_on(&self) -> io::Result<Box<dyn std::any::Any>> {
+        self.0.keep_display_on()
+    }
+}
+
+impl ScreenSource for HoldingSource {
+    fn output(&self) -> OutputInfo {
+        self.inner.output()
+    }
+
+    fn next_event(&mut self, timeout: Duration) -> Result<SourceEvent, CaptureError> {
+        if !self.inner.has_image() {
+            return self.inner.next_event(timeout);
+        }
+        std::thread::sleep(timeout);
+        Ok(SourceEvent::NoChange)
+    }
+
+    fn has_image(&self) -> bool {
+        self.inner.has_image()
+    }
+
+    fn copy_to_memory(&mut self, rects: &[Rect]) -> Result<Vec<Vec<u8>>, CaptureError> {
+        self.inner.copy_to_memory(rects)
+    }
+}
+
 #[test]
 fn a_key_stroke_arrives_while_a_frame_wait_is_pending() {
     let sink = Arc::new(Mutex::new(RecordingSink::default()));
@@ -509,17 +562,36 @@ fn an_encode_error_reopens_the_encoder_on_the_agent_and_no_pixels_cross() {
 
 #[test]
 fn a_broken_link_is_reported_as_lost_and_a_new_agent_gets_a_key_frame() {
-    // The capture as the capture loop sees it.
-    let agents = TestAgents::pattern();
+    // The capture as the capture loop sees it. The link breaks while the service waits for the
+    // next frame: the first agent holds that request (its picture stays still), and the cut
+    // comes once the request has been written, so the wait ends with the break and not with an
+    // answer, and not before the request was sent (that order is the next test's).
+    let made = AtomicUsize::new(0);
+    let agents = TestAgents::new(move || {
+        let screen = PatternScreen::new(WIDTH, HEIGHT);
+        if made.fetch_add(1, Ordering::SeqCst) == 0 {
+            AgentServer::new(Arc::new(HoldingScreen(screen)))
+        } else {
+            AgentServer::new(Arc::new(screen))
+        }
+    });
     let agent = Agent::connect(agents.connector()).unwrap();
     let screen = agent.screen();
     let mut source = screen.open().unwrap();
     assert!(matches!(source.next_event(Duration::from_millis(100)), Ok(SourceEvent::Frame(_))));
-    agents.cut(0);
-    let started = Instant::now();
-    let lost = source.next_event(Duration::from_millis(100));
+    let asked = agents.requests.count(kind::NEXT_EVENT);
+    let cutter = {
+        let agents = agents.clone();
+        std::thread::spawn(move || {
+            wait_until("the next frame is asked for", Duration::from_secs(5), || agents.requests.count(kind::NEXT_EVENT) > asked);
+            agents.cut(0);
+            Instant::now()
+        })
+    };
+    let lost = source.next_event(Duration::from_secs(5));
+    let cut_at = cutter.join().unwrap();
     assert!(matches!(lost, Ok(SourceEvent::Unavailable(CaptureError::Lost))), "{lost:?}");
-    assert!(started.elapsed() < Duration::from_millis(500), "reported at once: {:?}", started.elapsed());
+    assert!(cut_at.elapsed() < Duration::from_millis(500), "reported at once: {:?}", cut_at.elapsed());
     assert!(!agent.is_linked());
     let restarted = source.next_event(Duration::from_millis(100));
     assert!(matches!(restarted, Ok(SourceEvent::Restarted { size_changed: false, .. })), "{restarted:?}");
@@ -560,6 +632,21 @@ fn a_broken_link_is_reported_as_lost_and_a_new_agent_gets_a_key_frame() {
     session.wait("frames flow from the new agent", true, |s| s.frames() >= frames + 5);
     drop(session);
     assert_eq!(agents.requests.count(kind::COPY), 0);
+}
+
+#[test]
+fn a_link_seen_broken_before_the_next_frame_is_asked_for_restarts_on_a_new_agent() {
+    let agents = TestAgents::pattern();
+    let agent = Agent::connect(agents.connector()).unwrap();
+    let mut source = agent.screen().open().unwrap();
+    assert!(matches!(source.next_event(Duration::from_millis(100)), Ok(SourceEvent::Frame(_))));
+    agents.cut(0);
+    wait_until("the link is seen as broken", Duration::from_secs(1), || !agent.is_linked());
+    let restarted = source.next_event(Duration::from_millis(100));
+    assert!(matches!(restarted, Ok(SourceEvent::Restarted { size_changed: false, .. })), "{restarted:?}");
+    assert_eq!(agents.connections(), 2, "a new agent");
+    assert!(agent.is_linked());
+    assert!(!source.has_image());
 }
 
 /// The service's half of a link, written by hand: hellos exchanged.
