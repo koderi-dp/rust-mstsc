@@ -160,9 +160,11 @@ async fn spawn_server(
     let pub_key = identity.pub_key.clone();
     drop(std::fs::remove_dir_all(&dir));
 
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?;
-    drop(listener);
+    // A test with UDP binds it on the server's own port, here or in the server.
+    let addr = match udp_bind {
+        Some(_) => SocketAddr::from(([127, 0, 0, 1], rmstsc_chaos::port_for_tcp_and_udp()?)),
+        None => TcpListener::bind("127.0.0.1:0").await?.local_addr()?,
+    };
     let udp_bind = udp_bind.map(|pick| pick(addr));
 
     // `RdpServer::run` is not `Send`, so the server lives on its own thread (as in IronRDP's example,

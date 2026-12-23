@@ -208,6 +208,30 @@ async fn expect_control(c: &mut Client, want: &str) -> SessionEvent {
     event
 }
 
+/// The client reconnects within `within`. A link that went quiet before it may pause the session
+/// first, and packets still on their way may resume it: `Paused`, then `InputReset` and `Resumed`,
+/// in that order, may come before `Reconnecting`. Nothing else may.
+async fn reconnects(c: &mut Client, within: Duration) {
+    let seen = std::sync::Mutex::new(Vec::new());
+    let wait = async {
+        loop {
+            let event = next_control(c).await;
+            let mut seen = seen.lock().unwrap();
+            let allowed = match (seen.last(), &event) {
+                (_, SessionEvent::Reconnecting { attempt: 1, .. }) => return,
+                (None | Some(SessionEvent::Resumed), SessionEvent::Paused) => true,
+                (Some(SessionEvent::Paused), SessionEvent::InputReset) => true,
+                (Some(SessionEvent::InputReset), SessionEvent::Resumed) => true,
+                _ => false,
+            };
+            assert!(allowed, "wanted Reconnecting, got {event:?} after {seen:?}");
+            seen.push(event);
+        }
+    };
+    let done = timeout(within, wait).await;
+    assert!(done.is_ok(), "no Reconnecting within {within:?}, only {:?}", seen.lock().unwrap());
+}
+
 /// Connected, and the first picture arrived.
 async fn connected(c: &mut Client) {
     loop {
@@ -614,7 +638,8 @@ async fn a_client_returning_from_a_refused_address_is_ended() {
         relay.change_address_to(SocketAddr::from((Ipv4Addr::new(127, 0, 0, 2), 0))).unwrap();
         eventually("the new address is refused", Duration::from_secs(10), || get(&server.stats.quic_paths_refused) == 1).await;
         eventually("the session's connection ended", Duration::from_secs(10), || get(&server.stats.connections_ended) == 1).await;
-        expect_control(&mut c, "Reconnecting").await;
+        // With the pause after 1 s the client may pause while the server's close is on its way.
+        reconnects(&mut c, Duration::from_secs(15)).await;
         stop(c).await;
     })
     .await;

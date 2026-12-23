@@ -639,12 +639,15 @@ async fn while_the_link_is_silent_nothing_is_encoded() {
         eventually("the frames in flight are stale", || get(&stats.stream_stale) > stale).await;
         let after = cut.elapsed();
         let early = get(&stats.h264_frames);
-        let limit = Duration::from_millis(400) + 2 * frame_time;
+        // Not the 250 ms themselves, which `carrier`'s tests hold with a clock of their own: here
+        // the limit is four measured round trips when that is more, and a busy machine's round trip
+        // and threads are slow. Still well before the stall of 3 s, which gives the frames up too.
+        let limit = Duration::from_millis(1500) + 2 * frame_time;
         assert!(after <= limit, "stale within {limit:?} of the silence: {after:?}");
-        tokio::time::sleep(Duration::from_secs(3).saturating_sub(cut.elapsed())).await;
+        tokio::time::sleep(Duration::from_millis(2600)).await;
         let late = get(&stats.h264_frames);
         relay.set_silence(false);
-        println!("a frame every {frame_time:?}; stale {after:?} after the silence began; frames encoded until then: {}, in the rest of the 3 s: {}", early - before, late - early);
+        println!("a frame every {frame_time:?}; stale {after:?} after the silence began; frames encoded until then: {}, in the 2.6 s after: {}", early - before, late - early);
         assert_eq!(late, early, "nothing is encoded once the frames in flight are stale");
         assert!(early - before <= 4, "at most the frames the client had room for: {}", early - before);
         eventually("the picture goes on", || get(&stats.h264_frames) > late + 5).await;
@@ -700,8 +703,9 @@ async fn a_slow_link_gets_fewer_frames_not_older_ones() {
         let free = Instant::now();
         tokio::time::sleep(Duration::from_secs(2)).await;
         let free = ages_after(&screen, &canvas, free);
-        let machine = free.get(free.len() / 2).copied().expect("frames shown on the free link");
-        println!("free link: {} frames in 2 s, age median {machine:?}, largest {:?}", free.len(), free.last());
+        let (median, largest) = (free.get(free.len() / 2).copied(), free.last().copied());
+        println!("free link: {} frames in 2 s, age median {median:?}, largest {largest:?}", free.len());
+        let (median, largest) = median.zip(largest).expect("frames shown on the free link");
         let round_trip = Duration::from_millis(20);
         relay.set_delay(round_trip / 2, round_trip / 2);
         relay.set_rate_limit(Some(1_000_000), Duration::from_millis(200));
@@ -726,8 +730,9 @@ async fn a_slow_link_gets_fewer_frames_not_older_ones() {
             get(&stats.stream_stale)
         );
         assert!(ages.len() >= 10, "frames are shown");
-        // Twice: a frame also waits for the one before it to be encoded and decoded.
-        let limit = Duration::from_millis(250) + round_trip + 2 * machine;
+        // The machine twice: a frame also waits for the one before it to be encoded and decoded.
+        // The oldest of some fifty frames is compared, so the machine's part is its worst once.
+        let limit = Duration::from_millis(250) + round_trip + largest + median;
         assert!(sorted.last().is_some_and(|a| *a <= limit), "every frame shown is younger than {limit:?}: largest {:?}", sorted.last());
         assert!(shown.windows(2).all(|w| w[0].1 <= w[1].1), "in order");
         stop(c).await;

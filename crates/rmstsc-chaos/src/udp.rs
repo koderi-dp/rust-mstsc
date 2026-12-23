@@ -262,13 +262,13 @@ impl UdpChaos {
             IpAddr::V4(_) => SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
             IpAddr::V6(_) => SocketAddr::from((Ipv6Addr::LOCALHOST, 0)),
         };
-        Self::start_at(listen, upstream).await
+        Self::start_on(std::net::UdpSocket::bind(listen)?, upstream)
     }
 
-    /// Listens on `listen` and relays to `upstream`; for a client that sends its UDP to a given
-    /// port, such as the one it reached over TCP.
-    pub async fn start_at(listen: SocketAddr, upstream: SocketAddr) -> io::Result<Self> {
-        let front = Arc::new(bind(listen)?);
+    /// [`UdpChaos::start`] on a socket already bound (see `ChaosProxy::start_with_udp`). Needs the
+    /// Tokio runtime.
+    pub(crate) fn start_on(front: std::net::UdpSocket, upstream: SocketAddr) -> io::Result<Self> {
+        let front = Arc::new(ready(front)?);
         let addr = front.local_addr()?;
         let back = Arc::new(bind(upstream_facing(upstream))?);
         let shutdown = CancellationToken::new();
@@ -423,9 +423,13 @@ fn upstream_facing(upstream: SocketAddr) -> SocketAddr {
     SocketAddr::new(ip, 0)
 }
 
-/// Binds a socket with large buffers. Needs the Tokio runtime.
+/// Binds a socket. Needs the Tokio runtime.
 fn bind(addr: SocketAddr) -> io::Result<UdpSocket> {
-    let socket = std::net::UdpSocket::bind(addr)?;
+    ready(std::net::UdpSocket::bind(addr)?)
+}
+
+/// `socket` with large buffers, for the Tokio runtime.
+fn ready(socket: std::net::UdpSocket) -> io::Result<UdpSocket> {
     let sock = socket2::SockRef::from(&socket);
     // Best effort: the OS may grant less.
     let _ = sock.set_recv_buffer_size(SOCKET_BUFFER);

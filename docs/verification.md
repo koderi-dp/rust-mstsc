@@ -1492,3 +1492,77 @@ Known limits and what was not checked:
 - A connection replaced after its logon but before its own session started still closes with 0: the
   server cannot tell its logon from the other one's there.
 - Linux, two real devices, and an older client against this server were not run.
+
+## Tests that failed by timing in CI (2026-12-23)
+
+What failed, why, and what changed. Test code only (`rmstsc-chaos` is test tooling).
+
+- **A client returning from a refused address** (Linux: wanted `Reconnecting`, got `Paused`). The
+  test pauses after 1 s without a packet, so the client may pause, and resume, while the server's
+  close is on its way. The test now allows `Paused`, `InputReset`, `Resumed` in that order before
+  `Reconnecting`, nothing else, and at most 15 s.
+- **Ten tests with RDP's UDP channel** (Windows ARM64: error 10013 when binding, or the graphics not
+  over UDP). TCP got a free port from Windows and UDP was then bound to the same number, by the
+  relay or, when the client asks, by the server. The two protocols have port spaces of their own,
+  and that number was not available for UDP. The tests now take a port that is free for both
+  (`rmstsc_chaos::bind_tcp_and_udp`): the number comes from UDP and is passed over when TCP cannot
+  have it. That the runner's ports lay in a range Windows reserves for UDP is the likely reason,
+  not a proven one: the log has only the error, and another program's exclusive socket gives it too.
+- **Nothing is encoded while the link is silent.** Fixed on 2026-12-19 for CI, but it still failed 6
+  of 18 runs with six copies at once: the frames were stale after 571 to 633 ms, the test allowed
+  400 ms and two frames. The product's limit is the larger of 250 ms and four round trips, and has
+  its own unit test. The test now allows 1.5 s and two frames, still before the 3 s stall that gives
+  frames up too, and looks for encoded frames in the 2.6 s after the frames went stale.
+- **A slow link gets fewer frames, not older ones.** Also fixed for CI on 2026-12-19, and still
+  failing here, 4 of 6 with six copies and 1 of 3 alone. It compared the oldest of about fifty
+  frames with twice the median age on the free link. It now adds the free link's oldest and median
+  age. This raises the bound the test is about, by the machine's own spread.
+
+On the laptop (Windows ARM64), on the commit that adds this section:
+
+| Check | Result |
+|---|---|
+| The refused address, before | 1 of 30 runs failed (ten copies at once) |
+| The refused address, after | 80 of 80 (ten copies), 20 of 20 alone |
+| Silent link, after | 18 of 18 (six copies), 20 of 20 |
+| Slow link, the test before and after, six copies at once, one run after the other | 6 of 18 failed; 18 of 18 pass |
+| Slow link, after, one copy | 20 of 20 |
+| The ten UDP tests of `e2e_server` | 20 of 20 runs |
+| The UDP tests of `e2e_reconnect` | 20 of 20 runs |
+| `e2e_pause`, `e2e_server`, whole files, `--test-threads=1` | 13 pass; 51 pass, 1 ignored |
+| `e2e_reconnect`, `own_transport`, `e2e_input` of `rmstsc-session`, whole files, `--test-threads=1` | All pass |
+| `e2e_frames`, whole file, `--test-threads=1`, three times | 10, 10 and 11 of 14 pass; see below |
+| `cargo test -p rmstsc-chaos` | 30 pass |
+| `cargo clippy -p rmstsc-chaos -p rmstsc-server -p rmstsc-session --all-targets -- -D warnings` | Clean |
+
+Seen to fail with the property broken, not committed:
+
+| Broken | Result |
+|---|---|
+| The refused address closed as a logoff | `wanted Reconnecting, got Stopped(ServerClosed(LoggedOff))` |
+| A session that only pauses and resumes | `no Reconnecting within 6s, only [Paused, InputReset, Resumed]` |
+| Encoding goes on after the frames went stale | 36 and 43 frames instead of none more |
+| Frames stale only after 2.6 s | `stale within 1.70165868s of the silence: 2.7587338s` |
+| No limit on unreported frames (window and count) | Oldest frame 899 and 1078 ms, limit 587 and 560 ms |
+| The server's UDP port taken | The seven tests that need UDP for the graphics fail |
+| The first port taken as it is | The port helper's own tests fail |
+
+With only the window's share removed and the count of four frames kept, the slow-link test passes.
+On a machine as busy as with six copies its limit grows to 0.85 to 1.4 s, so there it can miss the
+piled-up frames of about 1 s; alone it was 550 to 700 ms.
+
+Not checked, and found on the way:
+
+- Five tests of `e2e_frames` that need the GPU's encoder and judge its rate failed in those runs,
+  three or four each time. This change does not touch them; four of the five also fail on the commit
+  before it (cac92b5, the five run once). The laptop ran on battery at 16 %, the likely reason, not
+  checked on mains power. They skip themselves where there is no GPU encoder.
+- An earlier whole run of `e2e_server`, beside other test runs, failed once in
+  `our_client_decodes_the_pattern_encoded_by_the_gpu` (no sharp pass within 20 s); alone it passed.
+- Linux, and a Windows machine that reserves UDP ports.
+- `a_pause_inside_the_limit_tells_windows_nothing` failed 2 of 30 runs beside other tests, and was
+  left as it is. The log of one of them shows why: the server ended the connection right after the
+  logon with "expected client confirm active". IronRDP's acceptor, waiting for the client's Confirm
+  Active, tolerates input but no other data PDU. The client came back with its cookie a second later. That is in the fork.
+- The server offers UDP on its TCP port without trying to bind it. If the port is not available for
+  UDP, each connection logs a warning and its graphics stay on TCP.

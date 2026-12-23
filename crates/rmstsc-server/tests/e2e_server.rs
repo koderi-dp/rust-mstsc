@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use rmstsc_chaos::{ChaosProxy, UdpChaos};
+use rmstsc_chaos::ChaosProxy;
 use rmstsc_resilience::{Backoff, Limits, ReconnectController, StopReason};
 use rmstsc_server::{
     AddressPolicy, Authentication, Button, CaptureError, Credentials, DisplaySource, DisplayState, FrameInfo, Held as HeldInput, InjectedInput,
@@ -63,7 +63,8 @@ async fn try_spawn_server(tweak: impl FnOnce(&mut ServerConfig) + Send + 'static
         COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
     let mut config = ServerConfig::new(0, dir.clone());
-    config.listen = vec![SocketAddr::from(([127, 0, 0, 1], 0))];
+    // The server takes UDP on the port it listens on, and binds it only when a client asks.
+    config.listen = vec![SocketAddr::from(([127, 0, 0, 1], rmstsc_chaos::port_for_tcp_and_udp()?))];
     config.authentication = Authentication::FixedForTests {
         accounts: vec![account("user", "pass"), account("other", "pass2")],
         allowed_user: Some("user".to_owned()),
@@ -2009,9 +2010,9 @@ async fn a_client_that_takes_the_session_over_gets_the_sound_and_clipboard_and_t
 
 use rmstsc_session::UdpOffer;
 
-// The UDP relay in front of the server is `rmstsc-chaos`'s `UdpChaos`, started on the port the
-// client uses for TCP (the client sends its UDP to the address and port it reached over TCP); its
-// silence drops everything both ways, as a firewall would.
+// The UDP relay in front of the server is `rmstsc-chaos`'s `UdpChaos`, started with the proxy on
+// the port the client uses for TCP (the client sends its UDP to the address and port it reached
+// over TCP); its silence drops everything both ways, as a firewall would.
 
 fn udp_target(addr: SocketAddr, server: &TestServer) -> Target {
     Target { udp: Some(UdpOffer::Default), ..h264_target(addr, server) }
@@ -2025,8 +2026,7 @@ async fn the_graphics_go_over_udp_when_the_client_offers_it() {
     limit(async {
         let screen = Arc::new(pattern::PatternScreen::new(WIDTH, HEIGHT));
         let server = spawn_server(pattern_server_config(&screen)).await;
-        let proxy = ChaosProxy::start(server.addr).await.unwrap();
-        let relay = UdpChaos::start_at(proxy.addr(), server.addr).await.unwrap();
+        let (proxy, relay) = ChaosProxy::start_with_udp(server.addr).await.unwrap();
         let mut c = start_client(&udp_target(proxy.addr(), &server), Limits::default());
         wait_for(&mut c.rx, |e| matches!(e, SessionEvent::Connected)).await;
         let stats = server.stats.clone();
@@ -2062,8 +2062,8 @@ async fn rate_control_gets_round_trips(udp: bool) {
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(ServerStats::get(&stats.autodetect_probes), 0, "no probes without a client");
 
-    let proxy = ChaosProxy::start(server.addr).await.unwrap();
-    let relay = if udp { Some(UdpChaos::start_at(proxy.addr(), server.addr).await.unwrap()) } else { None };
+    let (proxy, relay) = ChaosProxy::start_with_udp(server.addr).await.unwrap();
+    let relay = udp.then_some(relay);
     let target = if udp { udp_target(proxy.addr(), &server) } else { h264_target(proxy.addr(), &server) };
     let mut c = start_client(&target, Limits::default());
     wait_for(&mut c.rx, |e| matches!(e, SessionEvent::Connected)).await;
@@ -2151,8 +2151,7 @@ async fn when_udp_is_lost_the_session_ends_after_15_s_and_resumes_on_tcp() {
     limit(async {
         let screen = Arc::new(pattern::PatternScreen::new(WIDTH, HEIGHT));
         let server = spawn_server(pattern_server_config(&screen)).await;
-        let proxy = ChaosProxy::start(server.addr).await.unwrap();
-        let relay = UdpChaos::start_at(proxy.addr(), server.addr).await.unwrap();
+        let (proxy, relay) = ChaosProxy::start_with_udp(server.addr).await.unwrap();
         let mut c = start_client(&udp_target(proxy.addr(), &server), Limits::default());
         wait_for(&mut c.rx, |e| matches!(e, SessionEvent::Connected)).await;
         let stats = server.stats.clone();
@@ -2190,9 +2189,8 @@ async fn when_udp_is_blocked_from_the_start_the_session_runs_on_tcp() {
     limit(async {
         let screen = Arc::new(pattern::PatternScreen::new(WIDTH, HEIGHT));
         let server = spawn_server(pattern_server_config(&screen)).await;
-        let proxy = ChaosProxy::start(server.addr).await.unwrap();
+        let (proxy, relay) = ChaosProxy::start_with_udp(server.addr).await.unwrap();
         // A firewall that drops UDP without a word.
-        let relay = UdpChaos::start_at(proxy.addr(), server.addr).await.unwrap();
         relay.set_silence(true);
         let started = Instant::now();
         let mut c = start_client(&udp_target(proxy.addr(), &server), Limits::default());
@@ -2226,8 +2224,7 @@ async fn with_udp_off_nothing_is_offered() {
             c.udp = false;
         })
         .await;
-        let proxy = ChaosProxy::start(server.addr).await.unwrap();
-        let relay = UdpChaos::start_at(proxy.addr(), server.addr).await.unwrap();
+        let (proxy, relay) = ChaosProxy::start_with_udp(server.addr).await.unwrap();
         let mut c = start_client(&udp_target(proxy.addr(), &server), Limits::default());
         wait_for(&mut c.rx, |e| matches!(e, SessionEvent::Connected)).await;
         for _ in 0..20 {
@@ -2850,8 +2847,7 @@ async fn a_client_that_comes_back_before_the_server_noticed_takes_the_session_ov
         })
         .await;
         let stats = server.stats.clone();
-        let proxy = ChaosProxy::start(server.addr).await.unwrap();
-        let relay = UdpChaos::start_at(proxy.addr(), server.addr).await.unwrap();
+        let (proxy, relay) = ChaosProxy::start_with_udp(server.addr).await.unwrap();
         let live_display = {
             let held = held.clone();
             Highest::watch(move || held.load(Ordering::SeqCst))
@@ -2893,8 +2889,7 @@ async fn after_a_cut_the_resumed_session_gets_udp_again() {
     limit(async {
         let screen = Arc::new(pattern::PatternScreen::new(WIDTH, HEIGHT));
         let server = spawn_server(pattern_server_config(&screen)).await;
-        let proxy = ChaosProxy::start(server.addr).await.unwrap();
-        let relay = UdpChaos::start_at(proxy.addr(), server.addr).await.unwrap();
+        let (proxy, relay) = ChaosProxy::start_with_udp(server.addr).await.unwrap();
         let mut c = start_client(&udp_target(proxy.addr(), &server), Limits::default());
         wait_for(&mut c.rx, |e| matches!(e, SessionEvent::Connected)).await;
         eventually("UDP carries the graphics", || relay.counters().to_client.bytes > 50_000).await;
