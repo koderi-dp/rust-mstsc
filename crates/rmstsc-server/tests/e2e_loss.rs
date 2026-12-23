@@ -201,7 +201,8 @@ fn localhost(port: u16) -> SocketAddr {
 async fn spawn_server(screen: ClockScreen) -> TestServer {
     let dir = std::env::temp_dir().join(format!("rmstsc-server-e2e-loss-{}-{}", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed)));
     let mut config = ServerConfig::new(0, dir.clone());
-    config.listen = vec![localhost(0)];
+    // The server takes UDP on the port it listens on, and binds it only when a client asks.
+    config.listen = vec![localhost(rmstsc_chaos::port_for_tcp_and_udp().unwrap())];
     config.authentication = Authentication::FixedForTests {
         accounts: vec![Credentials { username: "user".to_owned(), password: "pass".to_owned(), domain: None }],
         allowed_user: Some("user".to_owned()),
@@ -324,10 +325,9 @@ async fn connect(server: &TestServer, transport: Transport, round_trip: Duration
             (Relays { udp: Arc::new(udp), _tcp: None }, server.tcp.port(), Some(QuicOffer { port }), None)
         }
         Transport::TcpUdp => {
-            let tcp = ChaosProxy::start(server.tcp).await.unwrap();
-            tcp.set_delay(half, half);
             // The client sends its UDP to the port it reached over TCP.
-            let udp = UdpChaos::start_at(tcp.addr(), server.tcp).await.unwrap();
+            let (tcp, udp) = ChaosProxy::start_with_udp(server.tcp).await.unwrap();
+            tcp.set_delay(half, half);
             udp.set_delay(half, half);
             let port = tcp.addr().port();
             (Relays { udp: Arc::new(udp), _tcp: Some(tcp) }, port, None, Some(UdpOffer::Default))

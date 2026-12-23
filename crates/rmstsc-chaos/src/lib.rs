@@ -12,7 +12,7 @@ pub mod udp;
 
 pub use udp::{Dropped, Flow, UdpChaos, UdpCounters};
 
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr, TcpListener as StdTcpListener, UdpSocket as StdUdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -40,6 +40,36 @@ struct Shared {
     delay: Mutex<(Duration, Duration)>,
 }
 
+/// How many ports [`bind_tcp_and_udp`] tries. Windows hands them out one after the other, and what
+/// it reserves for one protocol is whole blocks of a hundred.
+const PORTS_TRIED: usize = 2000;
+
+/// A TCP listener and a UDP socket on one loopback port, for a test that needs both: a client sends
+/// its UDP to the port it reached over TCP. The two protocols have port spaces of their own, and a
+/// port the OS gives for one may be reserved (Windows: error 10013) or in use for the other; such a
+/// port is passed over.
+pub fn bind_tcp_and_udp() -> std::io::Result<(StdTcpListener, StdUdpSocket)> {
+    first_free_for_both(|| StdUdpSocket::bind((Ipv4Addr::LOCALHOST, 0)))
+}
+
+/// A loopback port free for TCP and for UDP, for a server that binds both itself, a moment later.
+pub fn port_for_tcp_and_udp() -> std::io::Result<u16> {
+    Ok(bind_tcp_and_udp()?.0.local_addr()?.port())
+}
+
+/// The first of `candidates` whose port is free for TCP too, with the listener on it.
+fn first_free_for_both(mut candidates: impl FnMut() -> std::io::Result<StdUdpSocket>) -> std::io::Result<(StdTcpListener, StdUdpSocket)> {
+    let mut tried = 1;
+    loop {
+        let udp = candidates()?;
+        match StdTcpListener::bind(udp.local_addr()?) {
+            Ok(tcp) => return Ok((tcp, udp)),
+            Err(error) if tried >= PORTS_TRIED => return Err(error),
+            Err(_) => tried += 1,
+        }
+    }
+}
+
 /// The bytes one client sent, up to `RECORD_LIMIT`.
 type Recording = Arc<Mutex<Vec<u8>>>;
 
@@ -59,7 +89,18 @@ pub struct ChaosProxy {
 impl ChaosProxy {
     /// Listens on 127.0.0.1:0 and forwards each connection to `upstream`.
     pub async fn start(upstream: SocketAddr) -> std::io::Result<Self> {
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        Self::start_on(TcpListener::bind("127.0.0.1:0").await?, upstream)
+    }
+
+    /// A TCP proxy and a UDP relay on one loopback port, both to `upstream`: what a client that
+    /// sends its UDP to the port it reached over TCP needs.
+    pub async fn start_with_udp(upstream: SocketAddr) -> std::io::Result<(Self, UdpChaos)> {
+        let (tcp, udp) = bind_tcp_and_udp()?;
+        tcp.set_nonblocking(true)?;
+        Ok((Self::start_on(TcpListener::from_std(tcp)?, upstream)?, UdpChaos::start_on(udp, upstream)?))
+    }
+
+    fn start_on(listener: TcpListener, upstream: SocketAddr) -> std::io::Result<Self> {
         let addr = listener.local_addr()?;
         let shutdown = CancellationToken::new();
         let shared = Arc::new(Shared {
@@ -315,5 +356,33 @@ where
             }
         }
         return Some(n);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_port_taken_for_tcp_is_passed_over() {
+        let (_taken, udp) = bind_tcp_and_udp().unwrap();
+        let taken = udp.local_addr().unwrap();
+        let mut candidates = vec![StdUdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(), udp];
+        let (tcp, udp) = first_free_for_both(|| Ok(candidates.pop().unwrap())).unwrap();
+        assert_ne!(udp.local_addr().unwrap(), taken);
+        assert_eq!(tcp.local_addr().unwrap(), udp.local_addr().unwrap());
+    }
+
+    #[test]
+    fn the_search_for_a_port_ends_with_the_error() {
+        let (_taken, udp) = bind_tcp_and_udp().unwrap();
+        let mut tried = 0;
+        let error = first_free_for_both(|| {
+            tried += 1;
+            udp.try_clone()
+        })
+        .unwrap_err();
+        assert_eq!((error.kind(), tried), (std::io::ErrorKind::AddrInUse, PORTS_TRIED));
     }
 }
