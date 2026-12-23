@@ -169,6 +169,8 @@ struct Asking {
 pub struct App {
     settings: Settings,
     store: Box<dyn CredentialStore>,
+    /// The last computer, for a dialog the command line does not fill.
+    recent: crate::recent::Recent,
     /// The certificates the user accepted, for this run and remembered.
     trust: CertificateTrust,
     /// Shown instead of the dialog while the user decides on a certificate.
@@ -291,6 +293,7 @@ impl App {
         Self {
             settings,
             store: rmstsc_platform::credential_store(),
+            recent: crate::recent::Recent::of_user(),
             trust: CertificateTrust::new(rmstsc_platform::certificate_store()),
             asking: None,
             rejected: None,
@@ -375,8 +378,11 @@ impl App {
             error,
             ..ConnectionForm::default()
         };
-        if let (Some(host), Some(user)) = (&s.host, &s.user)
-            && let Some(saved) = remember::prefill(self.store.as_ref(), &Self::credential_key(host, s.port, user))
+        if s.host.is_none() && s.user.is_none() {
+            self.recent.fill(&mut form);
+        }
+        if let Ok(filled) = form.validate()
+            && let Some(saved) = remember::prefill(self.store.as_ref(), &Self::credential_key(&filled.host, filled.port, &filled.user))
         {
             form.password = saved.to_string();
             form.remember = true;
@@ -435,6 +441,10 @@ impl App {
                 size
             }
         };
+        // Not for scripted runs, which pass the password in the environment.
+        if self.settings.env_password.is_none() {
+            self.recent.store(&request);
+        }
         self.scale = request.scale;
         self.session_size = (width, height);
         self.pan = (0.0, 0.0);
@@ -603,6 +613,21 @@ impl App {
         if let Some(session) = &self.session {
             session.close();
         }
+    }
+
+    fn minimise(&self, event_loop: &ActiveEventLoop) {
+        let Some(window) = &self.window else { return };
+        // macOS ignores minimising a full-screen window. Hiding the program (as Cmd+H does) leaves
+        // the full-screen space, and a click on its Dock icon brings the session back.
+        #[cfg(target_os = "macos")]
+        if window.fullscreen().is_some() {
+            use winit::platform::macos::ActiveEventLoopExtMacOS as _;
+            event_loop.hide_application();
+            return;
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = event_loop;
+        window.set_minimized(true);
     }
 
     fn keyboard(&mut self, event: &KeyEvent) {
@@ -818,11 +843,7 @@ impl App {
             }
             UiAction::Disconnect => self.disconnect(),
             UiAction::ToggleSmartSizing => self.toggle_smart_sizing(),
-            UiAction::Minimise => {
-                if let Some(window) = &self.window {
-                    window.set_minimized(true);
-                }
-            }
+            UiAction::Minimise => self.minimise(event_loop),
             UiAction::LeaveFullscreen => self.set_fullscreen(false),
             UiAction::TogglePin => self.pin_bar_pinned = !self.pin_bar_pinned,
             UiAction::ToggleInfo => self.info_open = !self.info_open,
@@ -1616,21 +1637,27 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         // egui sees every event first; what it uses (dialog typing, clicks on the card, scrollbars,
-        // the pin bar) does not reach the remote session.
+        // the pin bar) does not reach the remote session. Keys are the exception while the session
+        // is shown: egui claims every Tab and would move its focus to the pin bar's buttons, which
+        // then take all other keys too. It only sees releases then, so none stays down for it.
+        let session_shown = self.form.is_none() && self.asking.is_none();
+        let session_keys = session_shown && self.status.accepts_input() && self.recovering.is_none();
+        let key_pressed = matches!(&event, WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed);
+        let key_event = matches!(event, WindowEvent::KeyboardInput { .. });
         let used_by_ui = match (&mut self.egui, &self.window) {
             // Never feed the redraw itself back to egui: it answers "repaint" for almost every event,
             // so passing RedrawRequested made each frame request the next one (the idle dialog drew
             // about 460 frames per second).
-            (Some(egui), Some(window)) if !matches!(event, WindowEvent::RedrawRequested) => {
+            (Some(egui), Some(window)) if !matches!(event, WindowEvent::RedrawRequested) && !(session_keys && key_pressed) => {
                 let response = egui.state.on_window_event(window, &event);
                 if response.repaint {
                     window.request_redraw();
                 }
-                response.consumed
+                response.consumed && !(session_keys && key_event)
             }
             _ => false,
         };
-        let to_session = !used_by_ui && self.form.is_none() && self.asking.is_none();
+        let to_session = !used_by_ui && session_shown;
         match event {
             WindowEvent::CloseRequested => {
                 self.closing = true;

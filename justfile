@@ -201,3 +201,8 @@ windows-sessions-package: provider driver
     [ -n "$exe" ] || { echo "error: cargo named no rmstsc-server executable" >&2; exit 1; }
     cp "$exe" '{{package_dir}}/'
     echo "package: {{package_dir}}"; ls -R '{{package_dir}}'
+
+# macOS: the client as an application, target/release/rmstsc.app.
+[macos]
+app:
+    crates/rmstsc-gui/macos/bundle.sh

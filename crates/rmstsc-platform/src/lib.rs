@@ -111,14 +111,18 @@ pub fn clipboard(proxy: impl ironrdp_cliprdr::backend::ClipboardMessageProxy + '
 
 /// Sends system keys (the Windows key, Alt+Tab, ...) to `sink` instead of the local OS while the
 /// window is focused and full screen (`SystemKeyCapture::set_state`). Windows: a low-level
-/// keyboard hook on its own thread, removed on drop; one capture per process. Elsewhere: the
-/// fallback, keys stay local.
+/// keyboard hook on its own thread, removed on drop; one capture per process. macOS: an event tap,
+/// likewise, once the user allows it. Elsewhere: the fallback, keys stay local.
 pub fn system_key_capture(sink: KeySink) -> anyhow::Result<Box<dyn SystemKeyCapture>> {
     #[cfg(windows)]
     {
         Ok(Box::new(windows::keyboard_hook::create(sink)?))
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        Ok(Box::new(macos::system_keys::create(sink)?))
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         Ok(fallback_system_key_capture(sink))
     }
@@ -135,14 +139,18 @@ pub fn fallback_clipboard() -> Box<dyn ClipboardAdapter> {
     Box::new(fallback::NoClipboard)
 }
 
-/// The OS store for saved passwords: Windows Credential Manager on Windows, the fallback (stores
-/// nothing) elsewhere for now.
+/// The OS store for saved passwords: Windows Credential Manager on Windows, the login keychain on
+/// macOS, the fallback (stores nothing) elsewhere for now.
 pub fn credential_store() -> Box<dyn CredentialStore> {
     #[cfg(windows)]
     {
         Box::new(windows::credentials::CredentialManager)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        Box::new(macos::credentials::Keychain)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         fallback_credential_store()
     }
@@ -193,6 +201,19 @@ pub fn lock_keys() -> LockKeyState {
     #[cfg(not(windows))]
     {
         fallback::lock_keys()
+    }
+}
+
+/// Where the window keeps what it remembers between runs (no secrets). macOS only for now: `None`
+/// elsewhere remembers nothing.
+pub fn settings_dir() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::support_dir()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
     }
 }
 

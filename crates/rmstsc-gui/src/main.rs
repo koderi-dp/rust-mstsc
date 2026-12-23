@@ -23,6 +23,7 @@ mod path;
 mod remember;
 mod remote_keys;
 mod resize;
+mod recent;
 mod reveal;
 mod scrollbar;
 mod session;
@@ -209,6 +210,26 @@ fn exit_code(reason: StopReason) -> u8 {
     }
 }
 
+/// `~/Library/Logs/rmstsc.log`, begun anew, when macOS started the program from the Finder or the
+/// Dock: standard error then leads nowhere.
+#[cfg(target_os = "macos")]
+fn log_file() -> Option<std::fs::File> {
+    use std::os::fd::AsFd as _;
+    use std::os::unix::fs::MetadataExt as _;
+    let stderr = std::fs::File::from(std::io::stderr().as_fd().try_clone_to_owned().ok()?).metadata().ok()?;
+    let nowhere = std::fs::metadata("/dev/null").ok()?;
+    if stderr.rdev() != nowhere.rdev() {
+        return None;
+    }
+    let home = std::path::PathBuf::from(std::env::var_os("HOME")?);
+    std::fs::File::create(home.join("Library/Logs/rmstsc.log")).ok()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn log_file() -> Option<std::fs::File> {
+    None
+}
+
 fn main() -> ExitCode {
     // Before anything writes: give output that has nowhere to go the terminal's console, if any.
     let console = rmstsc_platform::console::attach_to_parent();
@@ -216,10 +237,14 @@ fn main() -> ExitCode {
     // Optional: lets scripted runs connect without the dialog.
     let env_password = std::env::var("RMSTSC_PASSWORD").ok().map(Secret::new);
     {
+        use tracing_subscriber::Layer as _;
         use tracing_subscriber::layer::SubscriberExt;
         use tracing_subscriber::util::SubscriberInitExt;
         tracing_subscriber::registry()
-            .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+            .with(match log_file() {
+                Some(file) => tracing_subscriber::fmt::layer().with_ansi(false).with_writer(std::sync::Mutex::new(file)).boxed(),
+                None => tracing_subscriber::fmt::layer().with_writer(std::io::stderr).boxed(),
+            })
             .with(rmstsc::logging::log_filter(args.log_graphics))
             .init();
     }

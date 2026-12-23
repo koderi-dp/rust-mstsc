@@ -24,8 +24,7 @@ pub struct FileCertificates {
 impl FileCertificates {
     /// The user's store; `None` without an absolute home directory.
     pub fn of_user() -> Option<Self> {
-        let home = PathBuf::from(std::env::var_os("HOME")?);
-        home.is_absolute().then(|| Self::at(home.join("Library/Application Support/rmstsc/trusted-certificates")))
+        super::support_dir().map(|dir| Self::at(dir.join("trusted-certificates")))
     }
 
     fn at(path: PathBuf) -> Self {

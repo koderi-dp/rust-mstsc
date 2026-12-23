@@ -37,6 +37,11 @@ tracing.workspace = true
 # The clipboard's change count, in the versions IronRDP's clipboard uses.
 objc2-app-kit = { version = "0.2", features = ["NSPasteboard"] }
 objc2-foundation = { version = "0.2", features = ["NSArray", "NSString"] }
+# Saved passwords in the keychain.
+security-framework = "3.7"
+# The event tap for system keys, in the versions wgpu uses.
+objc2-core-foundation = { version = "0.3.2", features = ["CFDictionary", "CFMachPort", "CFNumber", "CFRunLoop", "CFString"] }
+objc2-core-graphics = { version = "0.3.2", features = ["CGEvent", "CGEventTypes"] }
 
 [target.'cfg(windows)'.dependencies]
 keyring.workspace = true
