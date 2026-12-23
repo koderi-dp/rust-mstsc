@@ -57,7 +57,7 @@ Shutdown: Ctrl+C (or `--duration` expiring) asks the session to close and waits 
 cargo run --release -p rmstsc-gui
 ```
 
-Without arguments it opens the connection dialog (computer, user name, password, display size, scaling). The password is typed there, held only in memory, and saved only if "Remember password" is ticked, then only in Windows Credential Manager and only after a successful login. `cargo run --release -p rmstsc-gui -- <host> --user <name>` skips the dialog when a saved password exists or `RMSTSC_PASSWORD` is set.
+Without arguments it opens the connection dialog (computer, user name, password, display size, scaling). The password is typed there, held only in memory, and saved only if "Remember password" is ticked, then only in Windows Credential Manager (on macOS the login keychain) and only after a successful login. `cargo run --release -p rmstsc-gui -- <host> --user <name>` skips the dialog when a saved password exists or `RMSTSC_PASSWORD` is set.
 
 Options: `--port`, `--domain`, `--width` and `--height` (1280 x 800), `--fullscreen` (the session gets the monitor's resolution), `--scale native|fit|stretch` (native 1:1 with scrollbars is the default, as in mstsc), `--cert-sha256`, `--insecure-accept-any-certificate`, `--allow-tls-only`, `--no-sound`, `--no-clipboard`, `--no-udp`, `--no-h264`, `--no-gpu-compose`, `--no-gpu-decode`, `--dump-frames`, `--dump-at`, `--smooth-coarse`, `--smooth-threshold`, `--smooth-debug`, `--remote-keys`, `--debug-lose-device-at`, `--log-graphics`, `--log-info-panel` (diagnostic: logs the connection-info panel's rows every 5 s while connected, at info level; they hold sizes, rates and the certificate's mode, nothing secret). Exit codes are the same as below.
 

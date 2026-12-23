@@ -51,8 +51,8 @@ driver tests. See [service recovery](reference.md#the-service-install-uninstall-
 
 PRs and manual dispatch exercise Linux x64 and Windows x64 and ARM64. Linux
 runs workspace checks and Windows x64 lints the platform crate. Each runs
-tests and end-to-end checks. macOS ARM64 only builds the two clients: they
-run there on the platform crate's fallbacks, and no test has run on a Mac.
+tests and end-to-end checks. macOS ARM64 only builds the two clients;
+their tests are run by hand on a Mac.
 Started by hand, that job also offers a release build as a download. A
 successful build establishes only the capabilities exercised by that job.
 
