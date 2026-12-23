@@ -66,7 +66,9 @@ impl ConnectionHandler for Hooks {
     fn on_authenticated(&mut self, success: bool, _reason: Option<&str>) {
         // The reason is left out of the log: it comes from the authentication crates, whose
         // messages are not audited for what they may contain.
-        if !success {
+        if success {
+            self.connections.replaced_by_a_logon();
+        } else {
             ServerStats::bump(&self.stats.logons_failed);
             info!("a logon failed");
         }

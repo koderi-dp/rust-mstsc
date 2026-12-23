@@ -1831,6 +1831,8 @@ pub(crate) struct ServiceServer {
     pub(crate) stats: Arc<crate::ServerStats>,
     /// The QUIC endpoint, when the own transport is on.
     pub(crate) quic: Option<std::net::SocketAddr>,
+    /// The server's open connections, to reach one of them from a test.
+    pub(crate) connections: Arc<crate::liveness::Connections>,
     dir: PathBuf,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
 }
@@ -1886,15 +1888,15 @@ pub(crate) fn spawn_server_configured(
         runtime.block_on(async move {
             let server = crate::Server::bind(config).await.unwrap();
             service.attach(&server);
-            ready_tx.send((server.local_addrs()[0], server.certificate_sha256(), server.stats(), server.quic_addrs().first().copied())).unwrap();
+            ready_tx.send((server.local_addrs()[0], server.certificate_sha256(), server.stats(), server.quic_addrs().first().copied(), server.session_ender().connections)).unwrap();
             tokio::select! {
                 result = server.run() => result.unwrap(),
                 _ = shutdown_rx => {}
             }
         });
     });
-    let (addr, sha256, stats, quic) = ready_rx.recv().unwrap();
-    ServiceServer { addr, sha256, stats, quic, dir, shutdown: Some(shutdown) }
+    let (addr, sha256, stats, quic, connections) = ready_rx.recv().unwrap();
+    ServiceServer { addr, sha256, stats, quic, connections, dir, shutdown: Some(shutdown) }
 }
 
 /// Our client (the supervisor, which resumes with the cookie on its own after a drop), pinning
