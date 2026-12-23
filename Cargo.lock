@@ -5095,7 +5095,7 @@ dependencies = [
 
 [[package]]
 name = "rmstsc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -5111,7 +5111,7 @@ dependencies = [
 
 [[package]]
 name = "rmstsc-chaos"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "socket2",
  "tokio",
@@ -5120,7 +5120,7 @@ dependencies = [
 
 [[package]]
 name = "rmstsc-gui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -5154,7 +5154,7 @@ dependencies = [
 
 [[package]]
 name = "rmstsc-input"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ironrdp-input",
  "ironrdp-pdu",
@@ -5164,7 +5164,7 @@ dependencies = [
 
 [[package]]
 name = "rmstsc-platform"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "ironrdp-acceptor",
@@ -5186,7 +5186,7 @@ dependencies = [
 
 [[package]]
 name = "rmstsc-render"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytemuck",
  "ironrdp-egfx",
@@ -5199,11 +5199,11 @@ dependencies = [
 
 [[package]]
 name = "rmstsc-resilience"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "rmstsc-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5248,7 +5248,7 @@ dependencies = [
 
 [[package]]
 name = "rmstsc-session"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5288,7 +5288,7 @@ dependencies = [
 
 [[package]]
 name = "rmstsc-wire"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
 ]
