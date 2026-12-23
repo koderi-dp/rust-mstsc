@@ -25,6 +25,8 @@ pub mod sound;
 mod ui_font;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg(windows)]
 mod windows;
 
@@ -75,7 +77,7 @@ pub fn icon_font() -> Option<UiFont> {
     }
 }
 
-/// The OS clipboard for the session (Windows: IronRDP's `WinClipboard`). Call it on the window's
+/// The OS clipboard for the session (IronRDP's `WinClipboard` or `MacClipboard`). Call it on the window's
 /// thread, which must pump window messages; `proxy` carries the clipboard's messages to the
 /// session. Without an implementation, or if it cannot be set up (logged), the session runs
 /// without clipboard redirection.
@@ -90,7 +92,17 @@ pub fn clipboard(proxy: impl ironrdp_cliprdr::backend::ClipboardMessageProxy + '
             }
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        match macos::clipboard::create(proxy) {
+            Ok(clipboard) => Box::new(clipboard),
+            Err(e) => {
+                tracing::warn!(error = %e, "the clipboard cannot be shared with the session");
+                fallback_clipboard()
+            }
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         drop(proxy);
         fallback_clipboard()
@@ -138,13 +150,21 @@ pub fn credential_store() -> Box<dyn CredentialStore> {
 
 /// Where certificates the user chose to trust are remembered ("Don't ask again for this
 /// computer"): Windows Credential Manager on Windows, like saved passwords (per user, closed to
-/// other users); elsewhere, for now, memory for the life of the process.
+/// other users); on macOS a file only the user can read and write; elsewhere, for now, memory for
+/// the life of the process.
 pub fn certificate_store() -> Box<dyn CertificateStore> {
     #[cfg(windows)]
     {
         Box::new(windows::certificates::CredentialManagerCertificates)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        match macos::certificates::FileCertificates::of_user() {
+            Some(store) => Box::new(store),
+            None => Box::new(MemoryCertificateStore::default()),
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         Box::new(MemoryCertificateStore::default())
     }

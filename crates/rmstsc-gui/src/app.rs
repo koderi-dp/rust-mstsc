@@ -585,6 +585,12 @@ impl App {
     /// come back maximised and bounce straight into full screen again. Restored, leaving full
     /// screen returns the normal window it had before.
     fn maximised_to_fullscreen(&self) {
+        // Not on macOS: zooming a window is not full screen there, and winit answers `is_maximized` by
+        // changing the window's style mask for a moment, which AppKit refuses with an exception (it
+        // ends the program) while the window leaves full screen.
+        if cfg!(target_os = "macos") {
+            return;
+        }
         let Some(window) = &self.window else { return };
         if maximise_to_fullscreen(self.session.is_some(), window.is_maximized(), window.fullscreen().is_some()) {
             tracing::info!("maximised: full screen instead");
@@ -1689,6 +1695,8 @@ impl ApplicationHandler<UserEvent> for App {
         // Still hidden: the first frames could not be finished yet; try again (or time out).
         self.draw_while_hidden(event_loop);
         let next_reveal = self.reveal.wake(Instant::now());
+        // macOS: the clipboard has no notifications of its own.
+        let next_clipboard = self.session.as_ref().and_then(|_| self.clipboard.poll()).map(|after| Instant::now() + after);
         // Sleep until the next timed redraw (egui timers, the reconnect countdown), the history's
         // next sample (no redraw), the next `--dump-frames` time, the next `--remote-keys` event,
         // or the next event.
@@ -1699,7 +1707,7 @@ impl ApplicationHandler<UserEvent> for App {
         let next_dump = self.dump.as_ref().and_then(crate::dump::DumpPlan::next_due);
         let next_key = self.remote_keys.as_ref().and_then(crate::remote_keys::RemoteKeys::next_due);
         let next_loss = self.lose_device.as_ref().and_then(crate::dump::Schedule::next_due);
-        match self.wake_at.into_iter().chain(self.next_sample).chain(next_dump).chain(next_key).chain(next_loss).chain(next_reveal).min() {
+        match self.wake_at.into_iter().chain(self.next_sample).chain(next_dump).chain(next_key).chain(next_loss).chain(next_reveal).chain(next_clipboard).min() {
             Some(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),
             None => event_loop.set_control_flow(ControlFlow::Wait),
         }

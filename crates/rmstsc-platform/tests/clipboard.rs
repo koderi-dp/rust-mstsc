@@ -44,7 +44,14 @@ fn windows_clipboard_can_be_created_again_on_the_same_thread() {
     assert!(second.is_available());
 }
 
-#[cfg(not(windows))]
+/// Tests run off the main thread, the only one macOS' clipboard works on.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_macos_clipboard_is_refused_off_the_main_thread() {
+    assert!(!rmstsc_platform::clipboard(Ignore).is_available());
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 #[test]
 fn other_systems_use_the_fallback_for_now() {
     assert!(!rmstsc_platform::clipboard(Ignore).is_available());
