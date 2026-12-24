@@ -15,9 +15,9 @@ fn fallback_credential_store_stores_nothing() {
     store.forget(&key("example.invalid")).unwrap();
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
-fn windows_store_round_trips_and_forgets() {
+fn the_os_store_round_trips_and_forgets() {
     use rmstsc_platform::credential_store;
 
     /// Deletes the test entry even if an assertion fails.

@@ -12,6 +12,11 @@ pub trait ClipboardAdapter {
     /// A factory for the session: IronRDP builds a backend from it on every (re)connect. `None`
     /// when the clipboard is unavailable.
     fn backend_factory(&self) -> Option<Box<dyn CliprdrBackendFactory + Send>>;
+    /// Does the clipboard's pending work and says how soon to call this again while a session runs.
+    /// `None`: never, the OS notifies the clipboard itself (Windows). Call it on the window's thread.
+    fn poll(&self) -> Option<std::time::Duration> {
+        None
+    }
 }
 
 /// Whether this OS's clipboard can be shared by the standalone server.

@@ -5,9 +5,10 @@ It is built on [IronRDP](https://github.com/Devolutions/IronRDP).
 
 - Reconnects on its own after a lost link, and never retries a wrong password.
 - Window with keyboard, mouse, clipboard, audio and full screen, close to `mstsc`.
-- Saved passwords go only to Windows Credential Manager, and only if you ask.
+- Saved passwords go only to Windows Credential Manager or the macOS keychain, and only if you ask.
 - Windows x64 and ARM64 are the tested platforms. Linux builds and passes its tests; its
-  clipboard, saved passwords and system keys are not done yet.
+  clipboard, saved passwords and system keys are not done yet. On macOS (ARM64) the client has
+  them; it was tried on one Mac.
 
 ## Run
 

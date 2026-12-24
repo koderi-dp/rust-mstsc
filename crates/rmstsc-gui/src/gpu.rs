@@ -293,6 +293,22 @@ impl Gpu {
             // The window rebuilds the device; nothing drawn on this one would show.
             return None;
         }
+        // egui sends each texture change once, so it is applied even when the frame is skipped
+        // (macOS: the window is still occluded); otherwise the font atlas would stay missing.
+        for (id, deltas) in &ui.textures.set {
+            for delta in deltas {
+                self.egui.update_texture(&self.device, &self.queue, *id, delta);
+            }
+        }
+        let drawn = self.draw_frame(layout, dim, &ui);
+        for id in &ui.textures.free {
+            self.egui.free_texture(id);
+        }
+        drawn
+    }
+
+    /// The part of [`Self::draw`] that needs the window's surface; egui's textures are up to date.
+    fn draw_frame(&mut self, layout: Layout, dim: f32, ui: &UiFrame) -> Option<Duration> {
         let started = Instant::now();
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame) | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
@@ -311,11 +327,6 @@ impl Gpu {
         };
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        for (id, deltas) in &ui.textures.set {
-            for delta in deltas {
-                self.egui.update_texture(&self.device, &self.queue, *id, delta);
-            }
-        }
         let screen = egui_wgpu::ScreenDescriptor {
             size_in_pixels: [self.config.width, self.config.height],
             pixels_per_point: ui.pixels_per_point,
@@ -354,9 +365,6 @@ impl Gpu {
             self.egui.render(&mut pass, &ui.paint_jobs, &screen);
         }
         self.queue.submit(egui_commands.into_iter().chain([encoder.finish()]));
-        for id in &ui.textures.free {
-            self.egui.free_texture(id);
-        }
         self.queue.present(frame);
         Some(started.elapsed())
     }
